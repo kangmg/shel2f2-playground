@@ -1,0 +1,392 @@
+//! Per-atom parameter container, evaluation options and input validation (atomic units).
+
+use std::fmt;
+
+use super::topology::check_fragments_connected;
+use super::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
+
+/// Errors raised by shellff construction and evaluation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShellffError {
+    /// Inconsistent array sizes, non-finite numbers or parameters outside their valid range.
+    InvalidInput(String),
+    /// The charge/dipole equations could not be solved (singular or indefinite matrix).
+    SingularSystem(String),
+    /// No provisional parameters exist for this atomic number.
+    UnsupportedElement(i32),
+}
+
+impl fmt::Display for ShellffError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "shellff: invalid input: {msg}"),
+            Self::SingularSystem(msg) => write!(f, "shellff: singular system: {msg}"),
+            Self::UnsupportedElement(z) => {
+                write!(f, "shellff: no provisional parameters for Z={z}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ShellffError {}
+
+impl ShellffError {
+    /// The same error with the batch frame index prepended to its message.
+    pub fn in_frame(self, frame: usize) -> Self {
+        match self {
+            Self::InvalidInput(msg) => Self::InvalidInput(format!("frame {frame}: {msg}")),
+            Self::SingularSystem(msg) => Self::SingularSystem(format!("frame {frame}: {msg}")),
+            other => other,
+        }
+    }
+}
+
+/// Shielded Coulomb kernel J_ij.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoulombKernel {
+    /// Slater-Slater Coulomb integral; shares its length scale with penetration and overlap.
+    Slater,
+    /// `erf(g r)/r` (EEQ-like). Core penetration is a Slater-density term and is skipped.
+    Erf,
+}
+
+/// Linear solver for the stationarity equations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Solver {
+    /// Dense LU up to `dense_max_unknowns`, otherwise PCG. If PCG fails, dense LU is tried
+    /// for systems up to `dense_fallback_max_unknowns` (reported in `SolveStats::pcg_failed`);
+    /// larger systems return an error instead of an O(N^3) solve.
+    Auto,
+    /// Dense LU on the `(q, mu)` system (N + 3N unknowns).
+    Dense,
+    /// Jacobi-preconditioned CG on the symmetric `(S^-1/2 p, mu)` system.
+    Pcg,
+}
+
+/// Intramolecular covalent edge with constant softness `sigma` (= 1 / bond hardness).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bond {
+    pub i: usize,
+    pub j: usize,
+    pub sigma: f64,
+}
+
+/// Per-atom shellff parameters (atomic units).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShellSystem {
+    /// Effective core charge Z_i (number of valence electrons of the neutral atom).
+    pub z_val: Vec<f64>,
+    /// Fragment (covalently connected molecule or monatomic ion) id per atom.
+    pub frag: Vec<u32>,
+    /// Formal charges q^f; their sum over a fragment is the conserved fragment charge.
+    pub q_formal: Vec<f64>,
+    /// Electronegativity chi_i (from the isolated-fragment inversion).
+    pub chi: Vec<f64>,
+    /// Atomic hardness eta_i.
+    pub eta: Vec<f64>,
+    /// Slater exponent a_i of the valence density (bohr^-1).
+    pub slater_a: Vec<f64>,
+    /// Isotropic induced-dipole polarizability alpha_i (bohr^3).
+    pub alpha: Vec<f64>,
+    /// Charge-transfer class: -1 donor, +1 acceptor, 0 none.
+    pub ct_class: Vec<i8>,
+    /// Intermolecular softness amplitude c_i.
+    pub ct_c: Vec<f64>,
+    /// Charge-transfer channel bias delta_i.
+    pub ct_delta: Vec<f64>,
+    /// Isolated-fragment atomic chemical potential v_i^0 (reference point of the bias).
+    pub v0: Vec<f64>,
+    /// Exchange-repulsion amplitude K_i (hartree^1/2).
+    pub rep_k: Vec<f64>,
+    /// Homoatomic dispersion coefficient C6_i (hartree bohr^6).
+    pub c6: Vec<f64>,
+    /// sqrt(Q_i) of the C8 recursion `C8_ij = 3 C6_ij sqrt(Q_i Q_j)` (D3 `r2r4` convention).
+    pub sqrt_q: Vec<f64>,
+    /// Intramolecular edges.
+    pub bonds: Vec<Bond>,
+}
+
+/// Evaluation options (atomic units).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShellOptions {
+    /// Intermolecular softness switch: full below `r_on`, exactly zero beyond `r_off` (bohr).
+    pub r_on: f64,
+    pub r_off: f64,
+    /// Global Thole width.
+    pub a_thole: f64,
+    pub kernel: CoulombKernel,
+    /// Slater core-penetration terms between different fragments (Slater kernel only).
+    pub core_penetration: bool,
+    /// Thole induced dipoles.
+    pub dipoles: bool,
+    /// Intermolecular donor-acceptor edges. `false` gives the "no charge transfer" solution
+    /// that defines E_pol.
+    pub inter_ct: bool,
+    pub solver: Solver,
+    /// Largest unknown count solved by dense LU under `Solver::Auto`.
+    pub dense_max_unknowns: usize,
+    /// Largest unknown count for which `Solver::Auto` falls back to dense LU after a PCG
+    /// failure.
+    pub dense_fallback_max_unknowns: usize,
+    /// Verify on the dense path that the `(q, mu)` Hessian block is positive definite
+    /// (Cholesky), so that an indefinite system (polarization catastrophe at a non-physical
+    /// contact) is reported instead of returning a saddle point.
+    pub check_definite: bool,
+    /// Relative residual tolerance and iteration cap of the PCG solver.
+    pub pcg_tol: f64,
+    pub pcg_max_iter: usize,
+    /// Global dispersion scales.
+    pub s6: f64,
+    pub s8: f64,
+    /// Lower bound on `delta_acceptor - delta_donor` (hartree). The validated floor is 12 eV;
+    /// set to `f64::NEG_INFINITY` only for ablation studies.
+    pub min_ct_gap: f64,
+}
+
+impl Default for ShellOptions {
+    fn default() -> Self {
+        Self {
+            r_on: 3.0 * ANGSTROM_TO_BOHR,
+            r_off: 4.5 * ANGSTROM_TO_BOHR,
+            a_thole: 0.39,
+            kernel: CoulombKernel::Slater,
+            core_penetration: true,
+            dipoles: true,
+            inter_ct: true,
+            solver: Solver::Auto,
+            dense_max_unknowns: 160,
+            dense_fallback_max_unknowns: 2400,
+            check_definite: true,
+            pcg_tol: 1.0e-10,
+            pcg_max_iter: 2000,
+            s6: 1.0,
+            s8: 1.0,
+            min_ct_gap: 12.0 * EV_TO_HARTREE,
+        }
+    }
+}
+
+fn invalid<T>(msg: String) -> Result<T, ShellffError> {
+    Err(ShellffError::InvalidInput(msg))
+}
+
+impl ShellSystem {
+    pub fn n_atoms(&self) -> usize {
+        self.z_val.len()
+    }
+
+    /// Atom indices of every fragment, ordered by first appearance.
+    pub fn fragment_atoms(&self) -> Vec<Vec<usize>> {
+        let mut slot: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, &f) in self.frag.iter().enumerate() {
+            let k = *slot.entry(f).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[k].push(i);
+        }
+        groups
+    }
+
+    /// Parameters of the atoms in `atoms` only (bonds are remapped; bonds leaving the set
+    /// are dropped). Used for the isolated-fragment reference.
+    pub fn subsystem(&self, atoms: &[usize]) -> ShellSystem {
+        let pick = |v: &[f64]| atoms.iter().map(|&i| v[i]).collect::<Vec<f64>>();
+        let index: std::collections::HashMap<usize, usize> =
+            atoms.iter().enumerate().map(|(k, &a)| (a, k)).collect();
+        let local = |g: usize| index.get(&g).copied();
+        ShellSystem {
+            z_val: pick(&self.z_val),
+            frag: atoms.iter().map(|&i| self.frag[i]).collect(),
+            q_formal: pick(&self.q_formal),
+            chi: pick(&self.chi),
+            eta: pick(&self.eta),
+            slater_a: pick(&self.slater_a),
+            alpha: pick(&self.alpha),
+            ct_class: atoms.iter().map(|&i| self.ct_class[i]).collect(),
+            ct_c: pick(&self.ct_c),
+            ct_delta: pick(&self.ct_delta),
+            v0: pick(&self.v0),
+            rep_k: pick(&self.rep_k),
+            c6: pick(&self.c6),
+            sqrt_q: pick(&self.sqrt_q),
+            bonds: self
+                .bonds
+                .iter()
+                .filter_map(|b| match (local(b.i), local(b.j)) {
+                    (Some(i), Some(j)) => Some(Bond {
+                        i,
+                        j,
+                        sigma: b.sigma,
+                    }),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Every fragment as `(atom indices, subsystem)`, ordered by first appearance. Bonds are
+    /// distributed in one pass, so the cost is linear in the system size.
+    pub fn fragment_subsystems(&self) -> Vec<(Vec<usize>, ShellSystem)> {
+        let groups = self.fragment_atoms();
+        let mut owner = vec![(0usize, 0usize); self.n_atoms()];
+        for (g, atoms) in groups.iter().enumerate() {
+            for (k, &a) in atoms.iter().enumerate() {
+                owner[a] = (g, k);
+            }
+        }
+        let mut bonds: Vec<Vec<Bond>> = vec![Vec::new(); groups.len()];
+        for b in &self.bonds {
+            let ((gi, i), (gj, j)) = (owner[b.i], owner[b.j]);
+            if gi == gj {
+                bonds[gi].push(Bond {
+                    i,
+                    j,
+                    sigma: b.sigma,
+                });
+            }
+        }
+        groups
+            .into_iter()
+            .zip(bonds)
+            .map(|(atoms, bonds)| {
+                let pick = |v: &[f64]| atoms.iter().map(|&i| v[i]).collect::<Vec<f64>>();
+                let sub = ShellSystem {
+                    z_val: pick(&self.z_val),
+                    frag: atoms.iter().map(|&i| self.frag[i]).collect(),
+                    q_formal: pick(&self.q_formal),
+                    chi: pick(&self.chi),
+                    eta: pick(&self.eta),
+                    slater_a: pick(&self.slater_a),
+                    alpha: pick(&self.alpha),
+                    ct_class: atoms.iter().map(|&i| self.ct_class[i]).collect(),
+                    ct_c: pick(&self.ct_c),
+                    ct_delta: pick(&self.ct_delta),
+                    v0: pick(&self.v0),
+                    rep_k: pick(&self.rep_k),
+                    c6: pick(&self.c6),
+                    sqrt_q: pick(&self.sqrt_q),
+                    bonds,
+                };
+                (atoms, sub)
+            })
+            .collect()
+    }
+
+    /// Check array sizes, finiteness and the parameter constraints the functional relies on.
+    pub fn validate(&self, opts: &ShellOptions) -> Result<(), ShellffError> {
+        let n = self.n_atoms();
+        let real: [(&str, &[f64]); 12] = [
+            ("z_val", &self.z_val),
+            ("q_formal", &self.q_formal),
+            ("chi", &self.chi),
+            ("eta", &self.eta),
+            ("slater_a", &self.slater_a),
+            ("alpha", &self.alpha),
+            ("ct_c", &self.ct_c),
+            ("ct_delta", &self.ct_delta),
+            ("v0", &self.v0),
+            ("rep_k", &self.rep_k),
+            ("c6", &self.c6),
+            ("sqrt_q", &self.sqrt_q),
+        ];
+        for (name, v) in real {
+            if v.len() != n {
+                return invalid(format!("{name} has length {}, expected {n}", v.len()));
+            }
+            if v.iter().any(|x| !x.is_finite()) {
+                return invalid(format!("{name} contains non-finite values"));
+            }
+        }
+        if self.frag.len() != n || self.ct_class.len() != n {
+            return invalid(format!("frag/ct_class must have length {n}"));
+        }
+        if self.ct_class.iter().any(|c| !(-1..=1).contains(c)) {
+            return invalid("ct_class entries must be -1, 0 or +1".into());
+        }
+        for i in 0..n {
+            if self.slater_a[i] <= 0.0 || self.alpha[i] <= 0.0 || self.eta[i] <= 0.0 {
+                return invalid(format!("atom {i}: slater_a, alpha and eta must be > 0"));
+            }
+            // Self-repulsion of a Slater density; keeps the hardness matrix positive definite.
+            if opts.kernel == CoulombKernel::Slater
+                && self.eta[i] < 5.0 / 16.0 * self.slater_a[i] * (1.0 - 1.0e-12)
+            {
+                return invalid(format!("atom {i}: eta must be >= (5/16) slater_a"));
+            }
+            // Self-repulsion of the Gaussian behind erf(g r)/r: J_ii(r -> 0) = sqrt(2/pi) a.
+            if opts.kernel == CoulombKernel::Erf
+                && self.eta[i]
+                    < (2.0 / std::f64::consts::PI).sqrt() * self.slater_a[i] * (1.0 - 1.0e-12)
+            {
+                return invalid(format!(
+                    "atom {i}: eta must be >= sqrt(2/pi) slater_a for the erf kernel"
+                ));
+            }
+            if self.c6[i] < 0.0 || self.sqrt_q[i] < 0.0 {
+                return invalid(format!("atom {i}: c6 and sqrt_q must be >= 0"));
+            }
+        }
+        for b in &self.bonds {
+            if b.i >= n || b.j >= n || b.i == b.j {
+                return invalid(format!("bond ({}, {}) is out of range", b.i, b.j));
+            }
+            if self.frag[b.i] != self.frag[b.j] {
+                return invalid(format!("bond ({}, {}) joins two fragments", b.i, b.j));
+            }
+            if b.sigma <= 0.0 || !b.sigma.is_finite() {
+                return invalid(format!("bond ({}, {}): sigma must be > 0", b.i, b.j));
+            }
+        }
+        let bond_pairs: Vec<(usize, usize)> = self.bonds.iter().map(|b| (b.i, b.j)).collect();
+        check_fragments_connected(&self.frag, &bond_pairs)?;
+        for atoms in self.fragment_atoms() {
+            let total: f64 = atoms.iter().map(|&a| self.q_formal[a]).sum();
+            if (total - total.round()).abs() > 1.0e-8 {
+                return invalid(format!(
+                    "fragment {}: formal charges sum to {total:.6}, expected an integer",
+                    self.frag[atoms[0]]
+                ));
+            }
+        }
+        if !(opts.pcg_tol > 0.0 && opts.pcg_tol < 1.0) {
+            return invalid("pcg_tol must lie in (0, 1)".into());
+        }
+        if !(opts.r_on > 0.0 && opts.r_off > opts.r_on) {
+            return invalid("switch radii must satisfy 0 < r_on < r_off".into());
+        }
+        let active = |cls: i8| {
+            (0..n)
+                .filter(move |&i| self.ct_class[i] == cls && self.ct_c[i] != 0.0)
+                .map(|i| self.ct_delta[i])
+        };
+        let acc_min = active(1).fold(f64::INFINITY, f64::min);
+        let don_max = active(-1).fold(f64::NEG_INFINITY, f64::max);
+        if acc_min.is_finite() && don_max.is_finite() && acc_min - don_max < opts.min_ct_gap {
+            return invalid(format!(
+                "charge-transfer gap delta_acc - delta_don = {:.4} Eh is below the floor {:.4} Eh",
+                acc_min - don_max,
+                opts.min_ct_gap
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn coincident_atoms(i: usize, j: usize) -> ShellffError {
+    ShellffError::InvalidInput(format!(
+        "atoms {i} and {j} coincide (zero distance); check for duplicated atoms or \
+         overlapping molecules"
+    ))
+}
+
+pub(crate) fn check_positions(pos: &[[f64; 3]], n: usize) -> Result<(), ShellffError> {
+    if pos.len() != n {
+        return invalid(format!("positions have length {}, expected {n}", pos.len()));
+    }
+    if pos.iter().flatten().any(|x| !x.is_finite()) {
+        return invalid("positions contain non-finite values".into());
+    }
+    Ok(())
+}

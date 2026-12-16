@@ -1,0 +1,692 @@
+//! Intramolecular force field: Morse bonds, cosine-harmonic angles, Fourier torsions,
+//! out-of-plane terms, 1-4 / 1-5+ exchange repulsion and dispersion, and the bookkeeping of
+//! the intramolecular electrostatics (see the crate README, "Intramolecular terms").
+//!
+//! The topology and every parameter are fixed once from the reference geometry and the
+//! bond list; nothing is re-derived from an evaluated frame, so the energy is a smooth
+//! function of the coordinates with an exact analytic gradient.
+//!
+//! PROVISIONAL / UNFITTED: equilibrium bond lengths and angles are those of the reference
+//! geometry, force constants and torsion barriers follow generic UFF-style rules (element,
+//! hybridisation, bond order from the reference bond length). [`IntraParams`] exposes every
+//! term so that a fitted per-molecule library entry can replace the generic values
+//! (`set_bond`, `set_angle`, `set_torsion`). Keep the rules identical to
+//! `services/microsolv/microsolv/shellff.py`.
+
+use super::kernels::{erf_coulomb, slater_slater};
+use super::pairwise::pair_energy;
+use super::params::{CoulombKernel, ShellOptions, ShellSystem, ShellffError};
+use super::provisional::covalent_radius;
+use super::topology::{neighbour_lists, pairs_within};
+use super::units::ANGSTROM_TO_BOHR;
+
+/// 1 kcal/mol in hartree.
+pub const KCAL_PER_MOL: f64 = 1.0 / 627.509_474;
+/// UFF bond force constant `k = 664.12 Z*_i Z*_j / r0^3` (kcal/mol/A^2, r0 in A).
+pub const BOND_K_PREFACTOR: f64 = 664.12;
+/// Morse well depth of a single bond (hartree, ~100 kcal/mol), multiplied by the Pauling
+/// bond order (1 to 3) estimated from the reference bond length; with `k` it fixes the
+/// width.
+pub const MORSE_DE: f64 = 0.16;
+/// Angle force constant for two heavy end atoms (hartree/rad^2, ~100 kcal/mol/rad^2); each
+/// hydrogen end atom scales it by [`ANGLE_H_FACTOR`].
+pub const ANGLE_K: f64 = 0.16;
+pub const ANGLE_H_FACTOR: f64 = 0.82;
+/// Reference angles above this use the linear form `k (1 + cos theta)` (radians).
+pub const LINEAR_ANGLE: f64 = 170.0 * std::f64::consts::PI / 180.0;
+/// Torsion about an sp2-sp3 bond: `V` (kcal/mol), periodicity 6.
+pub const TORSION_SP2_SP3: f64 = 1.0;
+/// Torsion about an sp2-sp2 bond: `V = TORSION_SP2_SP2 (1 + 4.18 ln BO)` kcal/mol, n = 2.
+pub const TORSION_SP2_SP2: f64 = 5.0;
+/// Torsion about a bond between two sp3 chalcogens (O-O, S-S): n = 2, minimum at 90 deg.
+pub const TORSION_CHALCOGEN: f64 = 2.0;
+/// Pauling bond-order length scale (A): `BO = exp((r_single - r) / 0.3)`.
+pub const BOND_ORDER_LENGTH: f64 = 0.3;
+/// Out-of-plane force constants (hartree) for sp2 centres; the larger one applies to
+/// carbonyl-like carbons (a one-coordinate O, S or N neighbour).
+pub const IMPROPER_K: f64 = 0.02;
+pub const IMPROPER_K_CARBONYL: f64 = 0.08;
+
+/// UFF effective charge `Z*` of the bond force-constant rule.
+fn uff_charge(z: i32) -> f64 {
+    match z {
+        1 => 0.712,
+        5 => 1.755,
+        6 => 1.912,
+        7 => 2.544,
+        8 => 2.300,
+        9 => 1.735,
+        15 => 2.863,
+        16 => 2.703,
+        17 => 2.348,
+        35 => 2.519,
+        _ => 2.0,
+    }
+}
+
+/// sp3 torsion barrier `V_i` (kcal/mol) in the UFF form: the bond barrier is
+/// `sqrt(V_j V_k)`. Carbon is the UFF value; N, O and S are set so that the rule gives the
+/// experimental methyl-rotor barriers of CH3NH2 (2.0), CH3OH (1.1) and CH3SH (1.3 kcal/mol),
+/// which UFF's own values (0.450, 0.018, 0.484) underestimate several-fold.
+fn sp3_barrier(z: i32) -> f64 {
+    match z {
+        6 => 2.119,
+        7 => 1.8,
+        8 => 0.5,
+        15 => 1.0, // UNFITTED placeholder
+        16 => 0.76,
+        _ => 0.0,
+    }
+}
+
+/// Hybridisation class used by the angle, torsion and out-of-plane rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hybridisation {
+    /// Terminal atom or monatomic ion: never the centre of a torsion.
+    Terminal,
+    Sp,
+    Sp2,
+    Sp3,
+}
+
+/// Hybridisation from element and coordination number. Three-coordinate N and two-coordinate
+/// O / S next to a pi centre (amide, aniline, nitro, ester, phenol, enol) count as sp2
+/// because their lone pair conjugates.
+pub fn hybridisation(z: &[i32], neighbours: &[Vec<usize>]) -> Vec<Hybridisation> {
+    use Hybridisation::{Sp, Sp2, Sp3, Terminal};
+    let n = z.len();
+    let base: Vec<Hybridisation> = (0..n)
+        .map(|i| {
+            let c = neighbours[i].len();
+            match (z[i], c) {
+                (_, 0) => Terminal,
+                (6, 1 | 2) | (7, 1) => Sp,
+                (6, 3) | (7, 2) | (8 | 16, 1) => Sp2,
+                (5 | 6 | 7 | 8 | 15 | 16, _) => Sp3,
+                _ => Terminal,
+            }
+        })
+        .collect();
+    let pi_centre = |j: usize| matches!((z[j], base[j]), (6 | 7, Sp | Sp2) | (8 | 16, Sp2));
+    (0..n)
+        .map(|i| {
+            let c = neighbours[i].len();
+            let conjugating = matches!((z[i], c), (7, 3) | (8 | 16, 2));
+            if conjugating && neighbours[i].iter().any(|&j| pi_centre(j)) {
+                Sp2
+            } else {
+                base[i]
+            }
+        })
+        .collect()
+}
+
+/// Morse bond `de (1 - exp(-beta (r - r0)))^2` with `beta = sqrt(k / (2 de))`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BondTerm {
+    pub i: usize,
+    pub j: usize,
+    /// Equilibrium length (bohr).
+    pub r0: f64,
+    /// Harmonic force constant at the minimum (hartree/bohr^2).
+    pub k: f64,
+    /// Well depth (hartree).
+    pub de: f64,
+}
+
+/// Angle `i - j - k` (centre `j`): `k_theta / (2 sin^2 theta0) (cos theta - cos theta0)^2`,
+/// or `k_theta (1 + cos theta)` for linear reference angles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngleTerm {
+    pub i: usize,
+    pub j: usize,
+    pub k: usize,
+    /// Equilibrium angle (rad).
+    pub theta0: f64,
+    /// Force constant (hartree/rad^2).
+    pub k_theta: f64,
+    pub linear: bool,
+}
+
+/// Torsion `i - j - k - l`: `v/2 (1 + sign cos(n phi))`. `sign = +1` puts the maximum at
+/// `phi = 0` (staggered minimum for n = 3), `sign = -1` the minimum (planar for n = 2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TorsionTerm {
+    pub i: usize,
+    pub j: usize,
+    pub k: usize,
+    pub l: usize,
+    pub n: u32,
+    /// Barrier contribution of this term (hartree).
+    pub v: f64,
+    pub sign: f64,
+}
+
+/// Out-of-plane term of a three-coordinate sp2 centre: `k/2 s^2` with
+/// `s = (u_a x u_b) . u_c` and `u` the unit vectors from the centre to its neighbours
+/// (`s = 0` when the centre is planar). Smooth for every geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImproperTerm {
+    pub centre: usize,
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub k: f64,
+}
+
+/// Atom pair with a weight: non-bonded pairs carry the exchange-repulsion/dispersion scale,
+/// electrostatic exclusions the weight of the reference-charge counter-term.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeightedPair {
+    pub i: usize,
+    pub j: usize,
+    pub weight: f64,
+}
+
+/// Options of the provisional intramolecular model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IntraOptions {
+    /// Scale of exchange repulsion and dispersion for 1-4 pairs (1-5+ pairs use 1).
+    pub scale14_nb: f64,
+    /// Scale of the reference-charge Coulomb interaction of 1-4 pairs (1-2 and 1-3 pairs are
+    /// excluded, 1-5+ pairs are complete).
+    pub scale14_es: f64,
+}
+
+impl Default for IntraOptions {
+    fn default() -> Self {
+        Self {
+            scale14_nb: 0.5,
+            scale14_es: 0.5,
+        }
+    }
+}
+
+/// Intramolecular energies (hartree).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IntraEnergies {
+    pub bond: f64,
+    pub angle: f64,
+    pub torsion: f64,
+    pub improper: f64,
+    pub exchange_repulsion: f64,
+    pub dispersion: f64,
+    /// Intramolecular electrostatics: isolated-fragment charge functional minus the
+    /// reference-charge Coulomb energy of the excluded pairs, relative to the reference
+    /// geometry. Filled in by `ShellffModel`; [`IntraParams::evaluate`] returns only the
+    /// exclusion part.
+    pub electrostatic: f64,
+}
+
+impl IntraEnergies {
+    pub fn total(&self) -> f64 {
+        self.bond
+            + self.angle
+            + self.torsion
+            + self.improper
+            + self.exchange_repulsion
+            + self.dispersion
+            + self.electrostatic
+    }
+}
+
+/// All intramolecular terms of a system (atomic units).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IntraParams {
+    pub bonds: Vec<BondTerm>,
+    pub angles: Vec<AngleTerm>,
+    pub torsions: Vec<TorsionTerm>,
+    pub impropers: Vec<ImproperTerm>,
+    /// 1-4 (scaled) and 1-5+ pairs inside fragments.
+    pub nb_pairs: Vec<WeightedPair>,
+    /// 1-2, 1-3 and (if scaled) 1-4 pairs whose reference-charge Coulomb energy
+    /// `weight q0_i q0_j J_ij(r)` is removed from the intramolecular electrostatics.
+    pub es_exclusions: Vec<WeightedPair>,
+    /// Reference (isolated-molecule) charges q0 used by the exclusion term.
+    pub q_ref: Vec<f64>,
+    /// Intramolecular electrostatic energy at the reference geometry (hartree), subtracted
+    /// so that the term vanishes there.
+    pub es_offset: f64,
+}
+
+type V3 = [f64; 3];
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn axpy(grad: &mut [V3], i: usize, scale: f64, v: V3) {
+    for k in 0..3 {
+        grad[i][k] += scale * v[k];
+    }
+}
+
+fn angle_between(pos: &[V3], i: usize, j: usize, k: usize) -> f64 {
+    let (u, v) = (sub(pos[i], pos[j]), sub(pos[k], pos[j]));
+    (dot(u, v) / (dot(u, u) * dot(v, v)).sqrt())
+        .clamp(-1.0, 1.0)
+        .acos()
+}
+
+/// Dihedral angle `phi` of `i - j - k - l` in (-pi, pi] and `d phi / d r` of the four atoms;
+/// `None` if three consecutive atoms are collinear (the angle is undefined there).
+pub fn dihedral(pos: &[V3], i: usize, j: usize, k: usize, l: usize) -> Option<(f64, [V3; 4])> {
+    let b1 = sub(pos[j], pos[i]);
+    let b2 = sub(pos[k], pos[j]);
+    let b3 = sub(pos[l], pos[k]);
+    let m = cross(b1, b2);
+    let n = cross(b2, b3);
+    let (m2, n2, b22) = (dot(m, m), dot(n, n), dot(b2, b2));
+    let tiny = 1.0e-18 * b22 * b22;
+    if m2 <= tiny * dot(b1, b1).max(1.0) || n2 <= tiny * dot(b3, b3).max(1.0) {
+        return None;
+    }
+    let b2n = b22.sqrt();
+    let phi = (b2n * dot(b1, n)).atan2(dot(m, n));
+    let gi = m.map(|x| -b2n / m2 * x);
+    let gl = n.map(|x| b2n / n2 * x);
+    let (s1, s3) = (dot(b1, b2) / b22, dot(b3, b2) / b22);
+    let mut gj = [0.0; 3];
+    let mut gk = [0.0; 3];
+    for x in 0..3 {
+        gj[x] = -(1.0 + s1) * gi[x] + s3 * gl[x];
+        gk[x] = s1 * gi[x] - (1.0 + s3) * gl[x];
+    }
+    Some((phi, [gi, gj, gk, gl]))
+}
+
+impl IntraParams {
+    /// Bonded terms, intramolecular exchange repulsion/dispersion and the exclusion part of
+    /// the electrostatics (returned in `electrostatic`) at `pos` (bohr); `dE/dR` is added to
+    /// `grad`.
+    pub fn evaluate(
+        &self,
+        sys: &ShellSystem,
+        pos: &[V3],
+        opts: &ShellOptions,
+        grad: &mut [V3],
+    ) -> IntraEnergies {
+        let mut out = IntraEnergies::default();
+        for b in &self.bonds {
+            let d = sub(pos[b.i], pos[b.j]);
+            let r = dot(d, d).sqrt();
+            let beta = (b.k / (2.0 * b.de)).sqrt();
+            let e = (-beta * (r - b.r0)).exp();
+            out.bond += b.de * (1.0 - e) * (1.0 - e);
+            let radial = 2.0 * b.de * beta * e * (1.0 - e) / r;
+            axpy(grad, b.i, radial, d);
+            axpy(grad, b.j, -radial, d);
+        }
+        for a in &self.angles {
+            let (u, v) = (sub(pos[a.i], pos[a.j]), sub(pos[a.k], pos[a.j]));
+            let (ru, rv) = (dot(u, u).sqrt(), dot(v, v).sqrt());
+            let c = dot(u, v) / (ru * rv);
+            let de_dc = if a.linear {
+                out.angle += a.k_theta * (1.0 + c);
+                a.k_theta
+            } else {
+                let (s0, c0) = a.theta0.sin_cos();
+                let kc = a.k_theta / (s0 * s0);
+                out.angle += 0.5 * kc * (c - c0) * (c - c0);
+                kc * (c - c0)
+            };
+            for x in 0..3 {
+                let gi = de_dc * (v[x] / (ru * rv) - c * u[x] / (ru * ru));
+                let gk = de_dc * (u[x] / (ru * rv) - c * v[x] / (rv * rv));
+                grad[a.i][x] += gi;
+                grad[a.k][x] += gk;
+                grad[a.j][x] -= gi + gk;
+            }
+        }
+        for t in &self.torsions {
+            let Some((phi, dphi)) = dihedral(pos, t.i, t.j, t.k, t.l) else {
+                continue;
+            };
+            let nf = f64::from(t.n);
+            out.torsion += 0.5 * t.v * (1.0 + t.sign * (nf * phi).cos());
+            let de_dphi = -0.5 * t.v * t.sign * nf * (nf * phi).sin();
+            for (atom, g) in [t.i, t.j, t.k, t.l].into_iter().zip(dphi) {
+                axpy(grad, atom, de_dphi, g);
+            }
+        }
+        for t in &self.impropers {
+            let d = [t.a, t.b, t.c].map(|x| sub(pos[x], pos[t.centre]));
+            let len = d.map(|v| dot(v, v).sqrt());
+            let u = [0, 1, 2].map(|x| d[x].map(|c| c / len[x]));
+            let s = dot(cross(u[0], u[1]), u[2]);
+            out.improper += 0.5 * t.k * s * s;
+            let ds_du = [cross(u[1], u[2]), cross(u[2], u[0]), cross(u[0], u[1])];
+            for (x, atom) in [t.a, t.b, t.c].into_iter().enumerate() {
+                // d s / d r = (1 - u u^T) (d s / d u) / |d|
+                let along = dot(ds_du[x], u[x]);
+                let mut g = [0.0; 3];
+                for c in 0..3 {
+                    g[c] = t.k * s * (ds_du[x][c] - along * u[x][c]) / len[x];
+                }
+                axpy(grad, atom, 1.0, g);
+                axpy(grad, t.centre, -1.0, g);
+            }
+        }
+        for p in &self.nb_pairs {
+            let d = sub(pos[p.i], pos[p.j]);
+            let r = dot(d, d).sqrt();
+            let (e_xr, e_disp, radial) = pair_energy(sys, opts, p.i, p.j, r);
+            out.exchange_repulsion += p.weight * e_xr;
+            out.dispersion += p.weight * e_disp;
+            axpy(grad, p.i, p.weight * radial / r, d);
+            axpy(grad, p.j, -p.weight * radial / r, d);
+        }
+        for p in &self.es_exclusions {
+            let d = sub(pos[p.i], pos[p.j]);
+            let r = dot(d, d).sqrt();
+            let (coul, dcoul) = match opts.kernel {
+                CoulombKernel::Slater => slater_slater(sys.slater_a[p.i], sys.slater_a[p.j], r),
+                CoulombKernel::Erf => erf_coulomb(sys.slater_a[p.i], sys.slater_a[p.j], r),
+            };
+            let qq = -p.weight * self.q_ref[p.i] * self.q_ref[p.j];
+            out.electrostatic += qq * coul;
+            axpy(grad, p.i, qq * dcoul / r, d);
+            axpy(grad, p.j, -qq * dcoul / r, d);
+        }
+        out
+    }
+
+    fn missing(kind: &str, atoms: &[usize]) -> ShellffError {
+        ShellffError::InvalidInput(format!(
+            "no {kind} term on atoms {atoms:?} in this topology"
+        ))
+    }
+
+    /// Replace the parameters of the bond `i - j` (atomic units; `None` keeps a value).
+    pub fn set_bond(
+        &mut self,
+        i: usize,
+        j: usize,
+        r0: Option<f64>,
+        k: Option<f64>,
+        de: Option<f64>,
+    ) -> Result<(), ShellffError> {
+        let term = self
+            .bonds
+            .iter_mut()
+            .find(|b| (b.i, b.j) == (i, j) || (b.i, b.j) == (j, i))
+            .ok_or_else(|| Self::missing("bond", &[i, j]))?;
+        let (r0, k, de) = (
+            r0.unwrap_or(term.r0),
+            k.unwrap_or(term.k),
+            de.unwrap_or(term.de),
+        );
+        if !(r0 > 0.0 && k > 0.0 && de > 0.0 && (r0 + k + de).is_finite()) {
+            return Err(ShellffError::InvalidInput(
+                "bond r0, k and de must be finite and > 0".into(),
+            ));
+        }
+        (term.r0, term.k, term.de) = (r0, k, de);
+        Ok(())
+    }
+
+    /// Replace the parameters of the angle `i - j - k` (rad, hartree/rad^2).
+    pub fn set_angle(
+        &mut self,
+        i: usize,
+        j: usize,
+        k: usize,
+        theta0: Option<f64>,
+        k_theta: Option<f64>,
+    ) -> Result<(), ShellffError> {
+        let term = self
+            .angles
+            .iter_mut()
+            .find(|a| a.j == j && ((a.i, a.k) == (i, k) || (a.i, a.k) == (k, i)))
+            .ok_or_else(|| Self::missing("angle", &[i, j, k]))?;
+        let (theta0, k_theta) = (
+            theta0.unwrap_or(term.theta0),
+            k_theta.unwrap_or(term.k_theta),
+        );
+        if !(theta0 > 0.0
+            && theta0 <= std::f64::consts::PI
+            && k_theta >= 0.0
+            && k_theta.is_finite())
+        {
+            return Err(ShellffError::InvalidInput(
+                "angle theta0 must lie in (0, pi] and k_theta must be finite and >= 0".into(),
+            ));
+        }
+        term.theta0 = theta0;
+        term.k_theta = k_theta;
+        term.linear = theta0 > LINEAR_ANGLE;
+        Ok(())
+    }
+
+    /// Replace every torsion term on `i - j - k - l` by the Fourier series `terms`
+    /// (`(n, v, sign)`, `v` in hartree).
+    pub fn set_torsion(
+        &mut self,
+        i: usize,
+        j: usize,
+        k: usize,
+        l: usize,
+        terms: &[(u32, f64, f64)],
+    ) -> Result<(), ShellffError> {
+        let same = |t: &TorsionTerm| {
+            (t.i, t.j, t.k, t.l) == (i, j, k, l) || (t.i, t.j, t.k, t.l) == (l, k, j, i)
+        };
+        if !self.torsions.iter().any(same) {
+            return Err(Self::missing("torsion", &[i, j, k, l]));
+        }
+        if terms
+            .iter()
+            .any(|&(n, v, sign)| n == 0 || n > 12 || !v.is_finite() || sign.abs() != 1.0)
+        {
+            return Err(ShellffError::InvalidInput(
+                "torsion terms need 1 <= n <= 12, finite v and sign = +-1".into(),
+            ));
+        }
+        self.torsions.retain(|t| !same(t));
+        self.torsions
+            .extend(terms.iter().map(|&(n, v, sign)| TorsionTerm {
+                i,
+                j,
+                k,
+                l,
+                n,
+                v,
+                sign,
+            }));
+        Ok(())
+    }
+}
+
+/// Build the PROVISIONAL intramolecular model from elements, the reference geometry (bohr),
+/// the bond list and the reference charges. `es_offset` is left at zero; `ShellffModel`
+/// fills it in.
+pub fn provisional_intra(
+    z: &[i32],
+    ref_pos: &[V3],
+    bonds: &[(usize, usize)],
+    q_ref: &[f64],
+    iopts: &IntraOptions,
+) -> Result<IntraParams, ShellffError> {
+    let n = z.len();
+    if !(0.0..=1.0).contains(&iopts.scale14_nb) || !(0.0..=1.0).contains(&iopts.scale14_es) {
+        return Err(ShellffError::InvalidInput(
+            "1-4 scale factors must lie in [0, 1]".into(),
+        ));
+    }
+    let neighbours = neighbour_lists(n, bonds);
+    let hyb = hybridisation(z, &neighbours);
+    let dist = |i: usize, j: usize| {
+        let d = sub(ref_pos[i], ref_pos[j]);
+        dot(d, d).sqrt()
+    };
+    let mut out = IntraParams {
+        q_ref: q_ref.to_vec(),
+        ..IntraParams::default()
+    };
+
+    let kcal_per_a2 = KCAL_PER_MOL / (ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR);
+    let bond_order = |i: usize, j: usize| -> Result<f64, ShellffError> {
+        let single = covalent_radius(z[i])? + covalent_radius(z[j])?;
+        Ok(
+            ((single - dist(i, j) / ANGSTROM_TO_BOHR) / BOND_ORDER_LENGTH)
+                .exp()
+                .clamp(1.0, 3.0),
+        )
+    };
+    for i in 0..n {
+        for &j in neighbours[i].iter().filter(|&&j| j > i) {
+            let r0 = dist(i, j);
+            let r0_ang = r0 / ANGSTROM_TO_BOHR;
+            out.bonds.push(BondTerm {
+                i,
+                j,
+                r0,
+                k: BOND_K_PREFACTOR * uff_charge(z[i]) * uff_charge(z[j]) / r0_ang.powi(3)
+                    * kcal_per_a2,
+                de: MORSE_DE * bond_order(i, j)?,
+            });
+        }
+    }
+
+    let end_factor = |a: usize| if z[a] == 1 { ANGLE_H_FACTOR } else { 1.0 };
+    for (j, nb) in neighbours.iter().enumerate() {
+        for (x, &i) in nb.iter().enumerate() {
+            for &k in &nb[x + 1..] {
+                let theta0 = angle_between(ref_pos, i, j, k);
+                out.angles.push(AngleTerm {
+                    i,
+                    j,
+                    k,
+                    theta0,
+                    k_theta: ANGLE_K * end_factor(i) * end_factor(k),
+                    linear: theta0 > LINEAR_ANGLE,
+                });
+            }
+        }
+    }
+
+    use Hybridisation::{Sp2, Sp3};
+    for j in 0..n {
+        for &k in neighbours[j].iter().filter(|&&k| k > j) {
+            if !matches!(hyb[j], Sp2 | Sp3) || !matches!(hyb[k], Sp2 | Sp3) {
+                continue;
+            }
+            let quads: Vec<(usize, usize)> = neighbours[j]
+                .iter()
+                .filter(|&&i| i != k)
+                .flat_map(|&i| {
+                    neighbours[k]
+                        .iter()
+                        .filter(move |&&l| l != j && l != i)
+                        .map(move |&l| (i, l))
+                })
+                .filter(|&(i, l)| {
+                    angle_between(ref_pos, i, j, k) <= LINEAR_ANGLE
+                        && angle_between(ref_pos, j, k, l) <= LINEAR_ANGLE
+                })
+                .collect();
+            if quads.is_empty() {
+                continue;
+            }
+            let chalcogen = |a: usize| matches!(z[a], 8 | 16);
+            let (periodicity, barrier, sign) = match (hyb[j], hyb[k]) {
+                (Sp3, Sp3) if chalcogen(j) && chalcogen(k) => (2, TORSION_CHALCOGEN, 1.0),
+                (Sp3, Sp3) => (3, (sp3_barrier(z[j]) * sp3_barrier(z[k])).sqrt(), 1.0),
+                (Sp2, Sp2) => {
+                    let order = bond_order(j, k)?;
+                    (2, TORSION_SP2_SP2 * (1.0 + 4.18 * order.ln()), -1.0)
+                }
+                _ => (6, TORSION_SP2_SP3, -1.0),
+            };
+            let v = barrier * KCAL_PER_MOL / quads.len() as f64;
+            for (i, l) in quads {
+                out.torsions.push(TorsionTerm {
+                    i,
+                    j,
+                    k,
+                    l,
+                    n: periodicity,
+                    v,
+                    sign,
+                });
+            }
+        }
+    }
+
+    for c in 0..n {
+        let nb = &neighbours[c];
+        if hyb[c] != Sp2 || nb.len() != 3 || !matches!(z[c], 6 | 7) {
+            continue;
+        }
+        let carbonyl = z[c] == 6
+            && nb
+                .iter()
+                .any(|&x| neighbours[x].len() == 1 && matches!(z[x], 7 | 8 | 16));
+        out.impropers.push(ImproperTerm {
+            centre: c,
+            a: nb[0],
+            b: nb[1],
+            c: nb[2],
+            k: if carbonyl {
+                IMPROPER_K_CARBONYL
+            } else {
+                IMPROPER_K
+            },
+        });
+    }
+
+    // Pair classes inside fragments: 1-2 / 1-3 excluded, 1-4 scaled, 1-5+ complete. Every
+    // fragment is bond-connected, so atoms of one fragment share a connected component.
+    let component = super::topology::connected_components(n, bonds);
+    let near = pairs_within(&neighbours, 3);
+    let mut members: std::collections::HashMap<usize, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, &c) in component.iter().enumerate() {
+        members.entry(c).or_default().push(i);
+    }
+    for i in 0..n {
+        let close = &near[i];
+        let mut cursor = 0;
+        for &j in members[&component[i]].iter().filter(|&&j| j > i) {
+            while cursor < close.len() && close[cursor].0 < j {
+                cursor += 1;
+            }
+            let depth = match close.get(cursor) {
+                Some(&(a, d)) if a == j => d,
+                _ => 4,
+            };
+            let (nb_weight, es_weight) = match depth {
+                1 | 2 => (0.0, 1.0),
+                3 => (iopts.scale14_nb, 1.0 - iopts.scale14_es),
+                _ => (1.0, 0.0),
+            };
+            if nb_weight != 0.0 {
+                out.nb_pairs.push(WeightedPair {
+                    i,
+                    j,
+                    weight: nb_weight,
+                });
+            }
+            if es_weight != 0.0 {
+                out.es_exclusions.push(WeightedPair {
+                    i,
+                    j,
+                    weight: es_weight,
+                });
+            }
+        }
+    }
+    Ok(out)
+}

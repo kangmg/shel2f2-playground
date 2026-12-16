@@ -1,0 +1,143 @@
+//! Isolated-fragment reference state: electronegativity inversion (design tier 0) and the
+//! isolated-fragment energies subtracted from the cluster functional.
+
+use super::kernels::{erf_coulomb, slater_slater};
+use super::linalg::lu_solve;
+use super::params::{
+    coincident_atoms, CoulombKernel, ShellOptions, ShellSystem, ShellffError, Solver,
+};
+use super::ssqe;
+use super::topology::check_fragments_connected;
+
+/// Largest accepted mismatch between the sum of the reference charges of a fragment and its
+/// formal charge (e). Smaller mismatches are spread evenly over the fragment.
+pub const REF_CHARGE_SUM_TOLERANCE: f64 = 1.0e-6;
+
+/// Set `chi` and `v0` so that every isolated fragment at `pos` (bohr) reproduces the
+/// reference charges `q0` exactly. The per-fragment gauge constant of the chemical potential
+/// is fixed to a zero mean; intermolecular charge transfer does not depend on it because the
+/// edge bias is referenced to `v0`. Fails if a fragment is not bond-connected (its Laplacian
+/// would be singular) or if the reference charges of a fragment miss its formal charge by
+/// more than [`REF_CHARGE_SUM_TOLERANCE`].
+pub fn invert_chi(
+    sys: &mut ShellSystem,
+    pos: &[[f64; 3]],
+    q0: &[f64],
+    opts: &ShellOptions,
+) -> Result<(), ShellffError> {
+    let n_all = sys.n_atoms();
+    if q0.len() != n_all || pos.len() != n_all {
+        return Err(ShellffError::InvalidInput(format!(
+            "reference charges/positions must have length {n_all}"
+        )));
+    }
+    let bond_pairs: Vec<(usize, usize)> = sys.bonds.iter().map(|b| (b.i, b.j)).collect();
+    check_fragments_connected(&sys.frag, &bond_pairs)?;
+    sys.chi = vec![0.0; n_all];
+    sys.v0 = vec![0.0; n_all];
+    let mut chi = vec![0.0; n_all];
+    let mut v0 = vec![0.0; n_all];
+    for (atoms, sub) in sys.fragment_subsystems() {
+        let n = atoms.len();
+        let excess: f64 = atoms.iter().map(|&a| sys.q_formal[a] - q0[a]).sum();
+        if excess.abs() > REF_CHARGE_SUM_TOLERANCE {
+            return Err(ShellffError::InvalidInput(format!(
+                "fragment {}: reference charges sum to {:.6} off the formal charge {:.6}",
+                sys.frag[atoms[0]],
+                -excess,
+                atoms.iter().map(|&a| sys.q_formal[a]).sum::<f64>()
+            )));
+        }
+        // Spread the remaining rounding error (descriptor charges are rarely summed to 1e-12)
+        // evenly, so that the inversion below is consistent to machine precision.
+        let q_ref: Vec<f64> = atoms.iter().map(|&a| q0[a] + excess / n as f64).collect();
+        // q0 - q^f = -L v  with L the sigma-weighted bond Laplacian; adding 1 1^T / n
+        // removes the null space and selects the zero-mean solution.
+        let mut lap = vec![1.0 / n as f64; n * n];
+        for b in &sub.bonds {
+            lap[b.i * n + b.i] += b.sigma;
+            lap[b.j * n + b.j] += b.sigma;
+            lap[b.i * n + b.j] -= b.sigma;
+            lap[b.j * n + b.i] -= b.sigma;
+        }
+        let mut v: Vec<f64> = (0..n).map(|x| sub.q_formal[x] - q_ref[x]).collect();
+        if !lu_solve(&mut lap, n, &mut v) {
+            return Err(ShellffError::SingularSystem(format!(
+                "fragment {}: bond Laplacian is singular (bond softness too small or the \
+                 fragment is not connected)",
+                sys.frag[atoms[0]]
+            )));
+        }
+        for x in 0..n {
+            let mut potential = sub.eta[x] * q_ref[x];
+            for y in (0..n).filter(|&y| y != x) {
+                let (a, b) = (atoms[x], atoms[y]);
+                let d = [
+                    pos[a][0] - pos[b][0],
+                    pos[a][1] - pos[b][1],
+                    pos[a][2] - pos[b][2],
+                ];
+                let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                if r == 0.0 {
+                    return Err(coincident_atoms(a.min(b), a.max(b)));
+                }
+                let coul = match opts.kernel {
+                    CoulombKernel::Slater => slater_slater(sub.slater_a[x], sub.slater_a[y], r).0,
+                    CoulombKernel::Erf => erf_coulomb(sub.slater_a[x], sub.slater_a[y], r).0,
+                };
+                potential += coul * q_ref[y];
+            }
+            chi[atoms[x]] = v[x] - potential;
+            v0[atoms[x]] = v[x];
+        }
+    }
+    sys.chi = chi;
+    sys.v0 = v0;
+    Ok(())
+}
+
+/// Sum of isolated-fragment charge-functional energies with its gradient and the isolated
+/// charges. Without neighbours a fragment feels no field, so its dipoles vanish.
+#[derive(Clone, Debug)]
+pub struct IsolatedReference {
+    pub energy: f64,
+    pub gradient: Vec<[f64; 3]>,
+    pub charges: Vec<f64>,
+}
+
+pub fn isolated_reference(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+) -> Result<IsolatedReference, ShellffError> {
+    let n = sys.n_atoms();
+    // Fragments are small, so the direct solver is both faster and exact.
+    let iso_opts = ShellOptions {
+        dipoles: false,
+        inter_ct: false,
+        solver: Solver::Dense,
+        ..*opts
+    };
+    let mut out = IsolatedReference {
+        energy: 0.0,
+        gradient: vec![[0.0; 3]; n],
+        charges: vec![0.0; n],
+    };
+    for (atoms, sub) in sys.fragment_subsystems() {
+        let sub_pos: Vec<[f64; 3]> = atoms.iter().map(|&a| pos[a]).collect();
+        let sol = ssqe::solve(&sub, &sub_pos, &iso_opts, None).map_err(|e| match e {
+            ShellffError::SingularSystem(msg) => ShellffError::SingularSystem(format!(
+                "isolated fragment {}: {msg}",
+                sys.frag[atoms[0]]
+            )),
+            other => other,
+        })?;
+        let grad = ssqe::gradient(&sub, &sol);
+        out.energy += sol.energy;
+        for (x, &a) in atoms.iter().enumerate() {
+            out.gradient[a] = grad[x];
+            out.charges[a] = sol.q[x];
+        }
+    }
+    Ok(out)
+}

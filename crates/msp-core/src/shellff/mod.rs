@@ -1,0 +1,471 @@
+//! `shellff`: variational intermolecular potential for microsolvation sampling.
+//!
+//! Switched split-charge equilibration + Thole induced dipoles + Slater-shielded Coulomb
+//! with core penetration ([`ssqe`]), density-overlap exchange repulsion and Tang-Toennies
+//! dispersion ([`pairwise`]), plus a built-in intramolecular force field ([`intra`]) so that
+//! flexible solutes and solvents can be sampled. See `README.md` in this directory for the
+//! equation map, the unit conventions and what v1 leaves out.
+//!
+//! The kernels work in atomic units; [`ShellffModel`] is the crate-facing entry point in
+//! Angstrom / eV. The module does not depend on the rest of the crate.
+
+pub mod intra;
+pub mod kernels;
+pub mod linalg;
+pub mod pairwise;
+pub mod params;
+pub mod provisional;
+pub mod reference;
+pub mod ssqe;
+pub mod topology;
+pub mod typed;
+pub mod typing;
+pub mod units;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_intra;
+
+pub use intra::{IntraEnergies, IntraOptions, IntraParams};
+pub use params::{Bond, CoulombKernel, ShellOptions, ShellSystem, ShellffError, Solver};
+pub use provisional::{ParameterTable, TypeParams};
+pub use reference::IsolatedReference;
+pub use ssqe::{SolveStats, SsqeSolution};
+pub use typed::{BondTypeParams, TorsionTypeParams, TypedTable};
+
+use units::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM, HARTREE_TO_EV};
+
+/// Interaction energy of a cluster and its analytic gradient, in atomic units.
+#[derive(Clone, Debug)]
+pub struct Interaction {
+    /// `E_chg - sum_A E_chg^iso(A) + E_xr + E_disp` (hartree).
+    pub energy: f64,
+    /// `dE/dR` (hartree/bohr).
+    pub gradient: Vec<[f64; 3]>,
+    /// Charge-functional part of the interaction (electrostatics + polarization + CT).
+    pub charge_functional: f64,
+    pub exchange_repulsion: f64,
+    pub dispersion: f64,
+    /// Solution of the cluster charge functional (charges, dipoles, diagnostics); pass it
+    /// back as `guess` to warm-start the next nearby geometry.
+    pub solution: SsqeSolution,
+    /// Isolated-fragment reference at this geometry (energy, gradient, charges).
+    pub isolated: IsolatedReference,
+}
+
+/// Post-hoc energy components (hartree). `elst + pol + ct` is the charge-functional part
+/// of the interaction energy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Components {
+    /// Intermolecular electrostatics of the isolated-fragment charges (with penetration).
+    pub elst: f64,
+    /// Relaxation without intermolecular charge flow (intramolecular flow + dipoles).
+    pub pol: f64,
+    /// Remaining lowering once the donor-acceptor edges are switched on.
+    pub ct: f64,
+    pub xr: f64,
+    pub disp: f64,
+}
+
+/// Interaction energy and gradient at `pos` (bohr).
+pub fn interaction(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+    guess: Option<&SsqeSolution>,
+) -> Result<Interaction, ShellffError> {
+    sys.validate(opts)?;
+    interaction_unchecked(sys, pos, opts, guess)
+}
+
+/// [`interaction`] for a system that has been validated already (model evaluation).
+fn interaction_unchecked(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+    guess: Option<&SsqeSolution>,
+) -> Result<Interaction, ShellffError> {
+    let solution = ssqe::solve(sys, pos, opts, guess)?;
+    let mut gradient = ssqe::gradient(sys, &solution);
+    let isolated = reference::isolated_reference(sys, pos, opts)?;
+    for (g, g_iso) in gradient.iter_mut().zip(&isolated.gradient) {
+        for k in 0..3 {
+            g[k] -= g_iso[k];
+        }
+    }
+    let pair = pairwise::pair_terms(sys, pos, opts, &mut gradient);
+    let charge_functional = solution.energy - isolated.energy;
+    Ok(Interaction {
+        energy: charge_functional + pair.exchange_repulsion + pair.dispersion,
+        gradient,
+        charge_functional,
+        exchange_repulsion: pair.exchange_repulsion,
+        dispersion: pair.dispersion,
+        solution,
+        isolated,
+    })
+}
+
+fn components_of(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+    full: &Interaction,
+) -> Result<Components, ShellffError> {
+    let no_ct_opts = ShellOptions {
+        inter_ct: false,
+        ..*opts
+    };
+    let no_ct =
+        ssqe::solve(sys, pos, &no_ct_opts, Some(&full.solution))?.energy - full.isolated.energy;
+    let elst = ssqe::frozen_electrostatics(sys, pos, opts, &full.isolated.charges)?;
+    Ok(Components {
+        elst,
+        pol: no_ct - elst,
+        ct: full.charge_functional - no_ct,
+        xr: full.exchange_repulsion,
+        disp: full.dispersion,
+    })
+}
+
+/// Energy decomposition at `pos` (bohr); costs one extra solve without intermolecular edges.
+pub fn decompose(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+) -> Result<Components, ShellffError> {
+    let full = interaction(sys, pos, opts, None)?;
+    components_of(sys, pos, opts, &full)
+}
+
+/// Energy terms of one evaluation. Units follow the producer: hartree from
+/// [`ShellffModel::eval_atomic`], eV from [`ShellffModel::eval`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EnergyTerms {
+    /// Intermolecular charge functional `E_chg - sum_A E_chg^iso(A)` (elst + pol + CT).
+    pub charge_functional: f64,
+    /// Intermolecular exchange repulsion and dispersion.
+    pub exchange_repulsion: f64,
+    pub dispersion: f64,
+    /// Intramolecular terms (all zero for an interaction-only model).
+    pub intra: IntraEnergies,
+}
+
+impl EnergyTerms {
+    pub fn inter(&self) -> f64 {
+        self.charge_functional + self.exchange_repulsion + self.dispersion
+    }
+
+    pub fn total(&self) -> f64 {
+        self.inter() + self.intra.total()
+    }
+
+    fn scaled(&self, s: f64) -> Self {
+        Self {
+            charge_functional: self.charge_functional * s,
+            exchange_repulsion: self.exchange_repulsion * s,
+            dispersion: self.dispersion * s,
+            intra: IntraEnergies {
+                bond: self.intra.bond * s,
+                angle: self.intra.angle * s,
+                torsion: self.intra.torsion * s,
+                improper: self.intra.improper * s,
+                exchange_repulsion: self.intra.exchange_repulsion * s,
+                dispersion: self.intra.dispersion * s,
+                electrostatic: self.intra.electrostatic * s,
+            },
+        }
+    }
+}
+
+/// Result of [`ShellffModel::eval`] in the crate convention (Angstrom, eV, e).
+#[derive(Clone, Debug)]
+pub struct ShellffResult {
+    /// Total energy: interaction energy plus, for a model with intramolecular terms, the
+    /// intramolecular energy.
+    pub energy_ev: f64,
+    /// Forces `-dE/dR` (eV/Angstrom).
+    pub forces: Vec<[f64; 3]>,
+    /// Equilibrated atomic charges (e).
+    pub charges: Vec<f64>,
+    /// Induced dipoles (e Angstrom).
+    pub dipoles: Vec<[f64; 3]>,
+    /// Energy terms (eV); they sum to `energy_ev`.
+    pub terms: EnergyTerms,
+    pub stats: SolveStats,
+}
+
+/// Post-hoc decomposition of a model evaluation (eV): the five intermolecular components
+/// and the intramolecular terms. Everything sums to the total energy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelComponents {
+    pub inter: Components,
+    pub intra: IntraEnergies,
+}
+
+/// Evaluation in atomic units (bohr, hartree).
+#[derive(Clone, Debug)]
+pub struct AtomicEvaluation {
+    pub energy: f64,
+    /// `dE/dR` (hartree/bohr).
+    pub gradient: Vec<[f64; 3]>,
+    pub terms: EnergyTerms,
+    pub interaction: Interaction,
+}
+
+/// A parameterised system plus options: the Angstrom / eV entry point used by the rest of
+/// the crate and by the Python binding. Topology, atom typing, electronegativities and the
+/// intramolecular parameters are fixed when the model is built; evaluating a frame never
+/// re-derives them, so the forces are the exact derivative of the energy for any distortion.
+#[derive(Clone, Debug)]
+pub struct ShellffModel {
+    pub system: ShellSystem,
+    pub options: ShellOptions,
+    /// Intramolecular force field; `None` gives the interaction energy only (rigid-fragment
+    /// workflows, or an external engine supplies the intramolecular energy).
+    pub intra: Option<IntraParams>,
+    /// Covalent bonds of the reference topology (`i < j`, sorted).
+    pub bonds: Vec<(usize, usize)>,
+    /// Reference (isolated-molecule) charges the electronegativities reproduce.
+    pub ref_charges: Vec<f64>,
+    /// Atom type names when the model was built from a universal [`TypedTable`].
+    pub atom_types: Option<Vec<&'static str>>,
+}
+
+impl ShellffModel {
+    /// Interaction-only model with the PROVISIONAL parameter table (see [`provisional`]).
+    pub fn provisional(
+        z: &[i32],
+        ref_pos_ang: &[[f64; 3]],
+        fragment_ids: &[u32],
+        formal_charges: &[f64],
+        ref_charges: Option<&[f64]>,
+        options: ShellOptions,
+    ) -> Result<Self, ShellffError> {
+        Self::build(
+            z,
+            ref_pos_ang,
+            fragment_ids,
+            formal_charges,
+            ref_charges,
+            None,
+            options,
+            None,
+        )
+    }
+
+    /// Model with the PROVISIONAL parameter table. `bonds` replaces the covalent-radius bond
+    /// detection at `ref_pos_ang`; `intra` adds the built-in intramolecular force field
+    /// (PROVISIONAL rules, see [`intra`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        z: &[i32],
+        ref_pos_ang: &[[f64; 3]],
+        fragment_ids: &[u32],
+        formal_charges: &[f64],
+        ref_charges: Option<&[f64]>,
+        bonds: Option<&[(usize, usize)]>,
+        options: ShellOptions,
+        intra: Option<IntraOptions>,
+    ) -> Result<Self, ShellffError> {
+        Self::build_with_table(
+            z,
+            ref_pos_ang,
+            fragment_ids,
+            formal_charges,
+            ref_charges,
+            bonds,
+            options,
+            intra,
+            &provisional::ParameterTable::provisional(),
+        )
+    }
+
+    /// [`ShellffModel::build`] with an explicit atom-type table (e.g. from a fitted parameter
+    /// file) instead of the provisional one. The global Thole width and dispersion scales
+    /// are part of `options`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_table(
+        z: &[i32],
+        ref_pos_ang: &[[f64; 3]],
+        fragment_ids: &[u32],
+        formal_charges: &[f64],
+        ref_charges: Option<&[f64]>,
+        bonds: Option<&[(usize, usize)]>,
+        options: ShellOptions,
+        intra: Option<IntraOptions>,
+        table: &provisional::ParameterTable,
+    ) -> Result<Self, ShellffError> {
+        let built = provisional::system_with_table(
+            z,
+            ref_pos_ang,
+            fragment_ids,
+            formal_charges,
+            ref_charges,
+            bonds,
+            &options,
+            table,
+        )?;
+        Self::assemble(z, ref_pos_ang, built, None, options, intra, None)
+    }
+
+    /// Build a model from a universal [`TypedTable`]: atom types from the molecular graph,
+    /// reference charges from the type electronegativities (unless `ref_charges` overrides
+    /// them) and intramolecular terms from type tuples with the generic rules as fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_typed_table(
+        z: &[i32],
+        ref_pos_ang: &[[f64; 3]],
+        fragment_ids: &[u32],
+        formal_charges: &[f64],
+        ref_charges: Option<&[f64]>,
+        bonds: Option<&[(usize, usize)]>,
+        options: ShellOptions,
+        intra: Option<IntraOptions>,
+        table: &TypedTable,
+    ) -> Result<Self, ShellffError> {
+        let typed = typed::system_with_typed_table(
+            z,
+            ref_pos_ang,
+            fragment_ids,
+            formal_charges,
+            ref_charges,
+            bonds,
+            &options,
+            table,
+        )?;
+        Self::assemble(
+            z,
+            ref_pos_ang,
+            typed.built,
+            Some(typed.atom_types),
+            options,
+            intra,
+            Some(table),
+        )
+    }
+
+    fn assemble(
+        z: &[i32],
+        ref_pos_ang: &[[f64; 3]],
+        built: provisional::ProvisionalSystem,
+        atom_types: Option<Vec<&'static str>>,
+        options: ShellOptions,
+        intra: Option<IntraOptions>,
+        typed_table: Option<&TypedTable>,
+    ) -> Result<Self, ShellffError> {
+        let mut model = Self {
+            system: built.system,
+            options,
+            intra: None,
+            bonds: built.bonds,
+            ref_charges: built.ref_charges,
+            atom_types,
+        };
+        if let Some(iopts) = intra {
+            let ref_pos: Vec<[f64; 3]> = ref_pos_ang
+                .iter()
+                .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
+                .collect();
+            let mut params =
+                intra::provisional_intra(z, &ref_pos, &model.bonds, &model.ref_charges, &iopts)?;
+            if let (Some(table), Some(types)) = (typed_table, model.atom_types.as_ref()) {
+                typed::apply_intra_table(&mut params, types, table);
+            }
+            // Make the intramolecular electrostatic term vanish at the reference geometry.
+            let iso = reference::isolated_reference(&model.system, &ref_pos, &options)?;
+            let mut scratch = vec![[0.0; 3]; z.len()];
+            let at_ref = params.evaluate(&model.system, &ref_pos, &options, &mut scratch);
+            params.es_offset = iso.energy + at_ref.electrostatic;
+            model.intra = Some(params);
+        }
+        Ok(model)
+    }
+
+    pub fn n_atoms(&self) -> usize {
+        self.system.n_atoms()
+    }
+
+    /// Energy, gradient and terms at `pos` (bohr) in atomic units.
+    pub fn eval_atomic(
+        &self,
+        pos: &[[f64; 3]],
+        guess: Option<&SsqeSolution>,
+    ) -> Result<AtomicEvaluation, ShellffError> {
+        let out = interaction_unchecked(&self.system, pos, &self.options, guess)?;
+        let mut gradient = out.gradient.clone();
+        let mut terms = EnergyTerms {
+            charge_functional: out.charge_functional,
+            exchange_repulsion: out.exchange_repulsion,
+            dispersion: out.dispersion,
+            intra: IntraEnergies::default(),
+        };
+        if let Some(params) = &self.intra {
+            let mut e = params.evaluate(&self.system, pos, &self.options, &mut gradient);
+            // Intramolecular electrostatics: the isolated-fragment functional (already
+            // solved for the interaction energy) minus the excluded reference-charge pairs.
+            e.electrostatic += out.isolated.energy - params.es_offset;
+            for (g, g_iso) in gradient.iter_mut().zip(&out.isolated.gradient) {
+                for k in 0..3 {
+                    g[k] += g_iso[k];
+                }
+            }
+            terms.intra = e;
+        }
+        Ok(AtomicEvaluation {
+            energy: terms.total(),
+            gradient,
+            terms,
+            interaction: out,
+        })
+    }
+
+    /// Energy, forces, charges, induced dipoles and energy terms at `pos_ang` (Angstrom).
+    pub fn eval(&self, pos_ang: &[[f64; 3]]) -> Result<ShellffResult, ShellffError> {
+        let pos: Vec<[f64; 3]> = pos_ang
+            .iter()
+            .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
+            .collect();
+        let out = self.eval_atomic(&pos, None)?;
+        let force_scale = -HARTREE_TO_EV * ANGSTROM_TO_BOHR;
+        let solution = out.interaction.solution;
+        Ok(ShellffResult {
+            energy_ev: out.energy * HARTREE_TO_EV,
+            forces: out
+                .gradient
+                .iter()
+                .map(|g| g.map(|x| x * force_scale))
+                .collect(),
+            charges: solution.q,
+            dipoles: solution
+                .mu
+                .iter()
+                .map(|m| m.map(|x| x * BOHR_TO_ANGSTROM))
+                .collect(),
+            terms: out.terms.scaled(HARTREE_TO_EV),
+            stats: solution.stats,
+        })
+    }
+
+    /// Per-term decomposition at `pos_ang` (Angstrom) in eV: elst / pol / ct / xr / disp of
+    /// the interaction plus the intramolecular terms. Costs one extra solve.
+    pub fn decompose(&self, pos_ang: &[[f64; 3]]) -> Result<ModelComponents, ShellffError> {
+        let pos: Vec<[f64; 3]> = pos_ang
+            .iter()
+            .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
+            .collect();
+        let out = self.eval_atomic(&pos, None)?;
+        let c = components_of(&self.system, &pos, &self.options, &out.interaction)?;
+        Ok(ModelComponents {
+            inter: Components {
+                elst: c.elst * HARTREE_TO_EV,
+                pol: c.pol * HARTREE_TO_EV,
+                ct: c.ct * HARTREE_TO_EV,
+                xr: c.xr * HARTREE_TO_EV,
+                disp: c.disp * HARTREE_TO_EV,
+            },
+            intra: out.terms.scaled(HARTREE_TO_EV).intra,
+        })
+    }
+}

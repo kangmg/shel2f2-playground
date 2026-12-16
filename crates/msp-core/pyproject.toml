@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "msp-core"
+version = "0.1.0"
+description = "Rust core of microsolvation-playground (shellff, qdock-lite placement, L-BFGS, microsolvation)"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26"]
+
+[tool.maturin]
+features = ["python", "rayon"]
+module-name = "msp_core"

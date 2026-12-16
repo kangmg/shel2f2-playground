@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>microsolvation playground</title>
+<link rel="stylesheet" href="/css/style.css">
+<script src="/vendor/3Dmol-min.js"></script>
+<script src="/js/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <h1>microsolvation playground</h1>
+  <span class="sub">local · shellff 2026.12.1</span>
+  <div id="engine-status" class="engine-status" aria-live="polite">checking engines…</div>
+</header>
+
+<main class="layout">
+  <aside class="controls">
+    <section class="card">
+      <h2>Structure</h2>
+      <div class="row">
+        <select id="example" aria-label="Example structure">
+          <option value="">Examples…</option>
+        </select>
+        <label class="file-btn">Upload XYZ<input id="upload" type="file" accept=".xyz,.txt" hidden></label>
+      </div>
+      <textarea id="xyz" spellcheck="false" wrap="off" rows="9" placeholder="Paste XYZ (count line, comment, then El x y z)"></textarea>
+      <div class="row">
+        <label>Charge <input id="charge" type="number" value="0" step="1"></label>
+        <label>Multiplicity <input id="spin" type="number" value="1" min="1" step="1"></label>
+        <button id="check" type="button" class="ghost">Check</button>
+      </div>
+      <p id="structure-info" class="note"></p>
+    </section>
+
+    <section class="card">
+      <h2>Solvent</h2>
+      <input id="solvent-filter" type="search" placeholder="Filter solvents (name, formula)">
+      <select id="solvent" size="5" aria-label="Solvent"></select>
+      <div class="row">
+        <label>Molecules <input id="n-solvent" type="number" value="4" min="1" max="64"></label>
+        <label>Seed <input id="seed" type="number" value="0" min="0"></label>
+        <label>Beam <input id="beam" type="number" value="4" min="1" max="32"></label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Run</h2>
+      <div class="row buttons">
+        <button id="run-opt" type="button">Optimise</button>
+        <button id="run-solv" type="button">Microsolvate</button>
+      </div>
+      <p class="note">Optimisation and microsolvation use shellff (Rust).</p>
+      <div class="row">
+        <label>IR engine <select id="ir-engine"></select></label>
+        <label>Device <select id="ir-device"><option>cpu</option></select></label>
+      </div>
+      <div class="row">
+        <label>FWHM (cm⁻¹) <input id="fwhm" type="number" value="10" min="1" max="200"></label>
+        <label>Step (Å) <input id="fd-step" type="number" value="0.01" min="0.001" max="0.05" step="0.001"></label>
+      </div>
+      <div class="row">
+        <label class="check"><input id="pre-opt" type="checkbox" checked> optimise first with the same engine</label>
+      </div>
+      <div class="row buttons">
+        <button id="run-ir" type="button">IR spectrum</button>
+        <button id="run-sp" type="button" class="ghost">Single point</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Job</h2>
+      <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div id="bar"></div></div>
+      <div class="row">
+        <span id="job-state" class="state">idle</span>
+        <button id="cancel" type="button" class="ghost" disabled>Cancel</button>
+      </div>
+      <pre id="log" class="log" aria-live="polite"></pre>
+    </section>
+  </aside>
+
+  <section class="work">
+    <div class="card viewer-card">
+      <div class="viewer-head">
+        <span id="viewer-title">no structure</span>
+        <div class="row tight">
+          <label class="check"><input id="color-charge" type="checkbox"> colour by charge</label>
+          <button id="stop-anim" type="button" class="ghost" hidden>Stop vibration</button>
+        </div>
+      </div>
+      <div id="viewer" class="viewer"></div>
+      <div id="charge-legend" class="charge-legend" hidden>
+        <span id="q-min"></span><span class="ramp"></span><span id="q-max"></span><span class="note">atomic charge (e)</span>
+      </div>
+    </div>
+
+    <div class="card" id="results-card">
+      <div class="tabs" role="tablist">
+        <button role="tab" data-tab="summary" class="active">Summary</button>
+        <button role="tab" data-tab="clusters">Clusters</button>
+        <button role="tab" data-tab="ir">IR spectrum</button>
+        <button role="tab" data-tab="downloads">Downloads</button>
+      </div>
+      <div class="tab" id="tab-summary"><p class="note">Run a job to see results.</p></div>
+      <div class="tab" id="tab-clusters" hidden><p class="note">No clusters yet.</p></div>
+      <div class="tab" id="tab-ir" hidden><p class="note">No spectrum yet.</p></div>
+      <div class="tab" id="tab-downloads" hidden><p class="note">Nothing to download yet.</p></div>
+    </div>
+  </section>
+</main>
+<div id="tooltip" class="tooltip" hidden></div>
+</body>
+</html>

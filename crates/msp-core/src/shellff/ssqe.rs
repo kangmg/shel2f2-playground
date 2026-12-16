@@ -1,0 +1,762 @@
+//! Switched split-charge equilibration (SQE) with Thole induced dipoles.
+//!
+//! Unknowns are split charges `p_b` on edges (covalent bonds and donor-acceptor contacts)
+//! and induced dipoles `mu_i`; atomic charges follow as `q = q^f + T p`, so every fragment
+//! keeps its formal (integer) charge by construction. The functional is quadratic, its
+//! stationarity conditions are linear, and at the solution the energy is variational, so
+//! the gradient needs no response terms (`dq/dR`, `dmu/dR`).
+
+use std::collections::HashMap;
+
+use super::kernels::{erf_coulomb, overlap, slater_pair, slater_slater, switch, thole};
+use super::linalg::{is_positive_definite, lu_solve, pcg};
+use super::params::{
+    check_positions, coincident_atoms, CoulombKernel, ShellOptions, ShellSystem, ShellffError,
+    Solver,
+};
+
+/// One edge of the charge-flow graph; `p > 0` moves charge from atom `j` to atom `i`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Edge {
+    pub i: usize,
+    pub j: usize,
+    /// Softness sigma_b and its radial derivative (zero for covalent edges).
+    pub sigma: f64,
+    pub dsigma: f64,
+    /// Bias Delta_b = (delta_i - v0_i) - (delta_j - v0_j); zero for covalent edges.
+    pub bias: f64,
+    pub inter: bool,
+}
+
+/// Geometry-dependent quantities of an atom pair `i < j`, with `d = r_i - r_j`.
+#[derive(Clone, Copy, Debug)]
+struct Pair {
+    i: usize,
+    j: usize,
+    inter: bool,
+    d: [f64; 3],
+    r: f64,
+    /// Shielded Coulomb J_ij and dJ/dr.
+    coul: f64,
+    dcoul: f64,
+    /// Core penetration: potential at q_i per unit Z_j, at q_j per unit Z_i, and the
+    /// charge-independent core-core factor, each with its radial derivative.
+    pen_i: f64,
+    dpen_i: f64,
+    pen_j: f64,
+    dpen_j: f64,
+    core: f64,
+    dcore: f64,
+    /// Thole-damped radial factors lambda3/r^3, 3 lambda5/r^5, 15 lambda7/r^7.
+    t3: f64,
+    t5: f64,
+    t7: f64,
+}
+
+/// The part of a [`Pair`] that the matrix-vector products need, packed into one cache line.
+/// `t3c` is `t3` for pairs of different fragments and zero otherwise (charge-dipole coupling
+/// acts between fragments only).
+#[derive(Clone, Copy, Debug)]
+struct MatPair {
+    i: u32,
+    j: u32,
+    coul: f64,
+    t3: f64,
+    t3c: f64,
+    t5: f64,
+    d: [f64; 3],
+}
+
+#[derive(Clone, Debug)]
+struct PairTable {
+    pairs: Vec<Pair>,
+    mat: Vec<MatPair>,
+    /// Core-penetration potential phi_i^core at every atom.
+    phi_core: Vec<f64>,
+    e_core: f64,
+}
+
+/// Which linear solver produced a solution, with convergence diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolveStats {
+    /// `true` if the dense LU path was used (directly or as PCG fallback).
+    pub dense: bool,
+    /// PCG iterations (0 on the direct dense path).
+    pub pcg_iterations: usize,
+    /// `true` if PCG was tried and failed (no convergence or non-positive curvature) and the
+    /// result comes from the dense fallback.
+    pub pcg_failed: bool,
+    /// Number of intermolecular (donor-acceptor) edges at this geometry.
+    pub inter_edges: usize,
+    /// Intermolecular edges whose driving force `g_b` opposes the type bias
+    /// `delta_i - delta_j`; non-zero flags a structure outside the fitted regime.
+    pub ct_sign_violations: usize,
+}
+
+/// Stationary point of the charge functional at one geometry.
+#[derive(Clone, Debug)]
+pub struct SsqeSolution {
+    pub q: Vec<f64>,
+    pub mu: Vec<[f64; 3]>,
+    /// Atomic chemical potentials `v_i = dE/dq_i`.
+    pub v: Vec<f64>,
+    pub edges: Vec<Edge>,
+    /// Edge driving forces `g_b = v_i - v_j + Delta_b` and split charges `p_b = -sigma_b g_b`.
+    pub g: Vec<f64>,
+    pub p: Vec<f64>,
+    /// Value of the charge functional (hartree), including the core-core penetration term.
+    pub energy: f64,
+    pub stats: SolveStats,
+    table: PairTable,
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn shielded_coulomb(
+    sys: &ShellSystem,
+    opts: &ShellOptions,
+    i: usize,
+    j: usize,
+    r: f64,
+) -> (f64, f64) {
+    match opts.kernel {
+        CoulombKernel::Slater => slater_slater(sys.slater_a[i], sys.slater_a[j], r),
+        CoulombKernel::Erf => erf_coulomb(sys.slater_a[i], sys.slater_a[j], r),
+    }
+}
+
+fn build_pairs(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+) -> Result<PairTable, ShellffError> {
+    let n = sys.n_atoms();
+    let with_core = opts.core_penetration && opts.kernel == CoulombKernel::Slater;
+    let n_pairs = n * n.saturating_sub(1) / 2;
+    let mut pairs = Vec::with_capacity(n_pairs);
+    let mut mat = Vec::with_capacity(n_pairs);
+    let mut phi_core = vec![0.0; n];
+    let mut e_core = 0.0;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = sub(pos[i], pos[j]);
+            let r = dot3(d, d).sqrt();
+            if r == 0.0 {
+                return Err(coincident_atoms(i, j));
+            }
+            let inter = sys.frag[i] != sys.frag[j];
+            // Different fragments with core penetration: one call shares the exponentials
+            // of J_ij and of the two point-density potentials.
+            let slater =
+                (inter && with_core).then(|| slater_pair(sys.slater_a[i], sys.slater_a[j], r));
+            let (coul, dcoul) = match slater {
+                Some(k) => (k[0], k[1]),
+                None => shielded_coulomb(sys, opts, i, j, r),
+            };
+            let mut pair = Pair {
+                i,
+                j,
+                inter,
+                d,
+                r,
+                coul,
+                dcoul,
+                pen_i: 0.0,
+                dpen_i: 0.0,
+                pen_j: 0.0,
+                dpen_j: 0.0,
+                core: 0.0,
+                dcore: 0.0,
+                t3: 0.0,
+                t5: 0.0,
+                t7: 0.0,
+            };
+            if let Some([_, _, f1i, d1i, f1j, d1j]) = slater {
+                pair.pen_i = f1i - coul;
+                pair.dpen_i = d1i - dcoul;
+                pair.pen_j = f1j - coul;
+                pair.dpen_j = d1j - dcoul;
+                pair.core = 1.0 / r - f1i - f1j + coul;
+                pair.dcore = -1.0 / (r * r) - d1i - d1j + dcoul;
+                phi_core[i] += sys.z_val[j] * pair.pen_i;
+                phi_core[j] += sys.z_val[i] * pair.pen_j;
+                e_core += sys.z_val[i] * sys.z_val[j] * pair.core;
+            }
+            if opts.dipoles {
+                let [l3, l5, l7] = thole(r, sys.alpha[i], sys.alpha[j], opts.a_thole);
+                let r2 = r * r;
+                let r3 = r2 * r;
+                pair.t3 = l3 / r3;
+                pair.t5 = 3.0 * l5 / (r3 * r2);
+                pair.t7 = 15.0 * l7 / (r3 * r2 * r2);
+            }
+            mat.push(MatPair {
+                i: i as u32,
+                j: j as u32,
+                coul,
+                t3: pair.t3,
+                t3c: if inter { pair.t3 } else { 0.0 },
+                t5: pair.t5,
+                d,
+            });
+            pairs.push(pair);
+        }
+    }
+    Ok(PairTable {
+        pairs,
+        mat,
+        phi_core,
+        e_core,
+    })
+}
+
+/// Index of the pair `i < j` in the row-ordered pair list of `n` atoms.
+fn pair_index(n: usize, i: usize, j: usize) -> usize {
+    i * (2 * n - i - 1) / 2 + (j - i - 1)
+}
+
+fn build_edges(sys: &ShellSystem, table: &PairTable, opts: &ShellOptions) -> Vec<Edge> {
+    let mut edges: Vec<Edge> = sys
+        .bonds
+        .iter()
+        .map(|b| Edge {
+            i: b.i,
+            j: b.j,
+            sigma: b.sigma,
+            dsigma: 0.0,
+            bias: 0.0,
+            inter: false,
+        })
+        .collect();
+    if !opts.inter_ct {
+        return edges;
+    }
+    for pair in &table.pairs {
+        let (i, j) = (pair.i, pair.j);
+        let amplitude = sys.ct_c[i] * sys.ct_c[j];
+        // Donor-acceptor contacts only: same-class pairs would carry nothing but the
+        // electrostatically driven (wrong-direction) flow.
+        if !pair.inter
+            || sys.ct_class[i] * sys.ct_class[j] != -1
+            || amplitude == 0.0
+            || pair.r >= opts.r_off
+        {
+            continue;
+        }
+        let width = (sys.slater_a[i] * sys.slater_a[j]).sqrt();
+        let (s, ds_dx) = overlap(width * pair.r);
+        let (f, df) = switch(pair.r, opts.r_on, opts.r_off);
+        edges.push(Edge {
+            i,
+            j,
+            sigma: amplitude * s * f,
+            dsigma: amplitude * (ds_dx * width * f + s * df),
+            bias: (sys.ct_delta[i] - sys.v0[i]) - (sys.ct_delta[j] - sys.v0[j]),
+            inter: true,
+        });
+    }
+    edges
+}
+
+/// Matrix-free action of the blocks of the functional's Hessian.
+struct Operators<'a> {
+    sys: &'a ShellSystem,
+    table: &'a PairTable,
+}
+
+impl Operators<'_> {
+    /// `out = A q`, with `A_ii = eta_i` and `A_ij = J_ij`.
+    fn hardness(&self, q: &[f64], out: &mut [f64]) {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = self.sys.eta[i] * q[i];
+        }
+        for p in &self.table.mat {
+            let (i, j) = (p.i as usize, p.j as usize);
+            out[i] += p.coul * q[j];
+            out[j] += p.coul * q[i];
+        }
+    }
+
+    /// `out = G q`: Thole-damped field of the charges of *other* fragments at each dipole.
+    fn charge_field(&self, q: &[f64], out: &mut [f64]) {
+        out.fill(0.0);
+        for p in &self.table.mat {
+            let (i, j) = (p.i as usize, p.j as usize);
+            for k in 0..3 {
+                let e = p.t3c * p.d[k];
+                out[3 * i + k] += e * q[j];
+                out[3 * j + k] -= e * q[i];
+            }
+        }
+    }
+
+    /// `out = G^T mu`: potential of the dipoles at the charges of other fragments.
+    fn dipole_potential(&self, mu: &[f64], out: &mut [f64]) {
+        out.fill(0.0);
+        for p in &self.table.mat {
+            let (i, j) = (p.i as usize, p.j as usize);
+            let mi = [mu[3 * i], mu[3 * i + 1], mu[3 * i + 2]];
+            let mj = [mu[3 * j], mu[3 * j + 1], mu[3 * j + 2]];
+            out[j] += p.t3c * dot3(mi, p.d);
+            out[i] -= p.t3c * dot3(mj, p.d);
+        }
+    }
+
+    /// `out = (alpha^-1 - T^Thole) mu` (dipole-dipole coupling within and between fragments).
+    fn dipole_stiffness(&self, mu: &[f64], out: &mut [f64]) {
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = mu[k] / self.sys.alpha[k / 3];
+        }
+        for p in &self.table.mat {
+            let (i, j) = (p.i as usize, p.j as usize);
+            let mi = [mu[3 * i], mu[3 * i + 1], mu[3 * i + 2]];
+            let mj = [mu[3 * j], mu[3 * j + 1], mu[3 * j + 2]];
+            let (di, dj) = (dot3(mi, p.d), dot3(mj, p.d));
+            for k in 0..3 {
+                out[3 * i + k] -= p.t5 * p.d[k] * dj - p.t3 * mj[k];
+                out[3 * j + k] -= p.t5 * p.d[k] * di - p.t3 * mi[k];
+            }
+        }
+    }
+
+    /// One pass over the pairs for the coupled product used by the iterative solver:
+    /// `w = A q - G^T mu` and `out_mu = (alpha^-1 - T) mu - G q`.
+    fn coupled(&self, q: &[f64], mu: &[f64], w: &mut [f64], out_mu: &mut [f64]) {
+        for (i, o) in w.iter_mut().enumerate() {
+            *o = self.sys.eta[i] * q[i];
+        }
+        for (k, o) in out_mu.iter_mut().enumerate() {
+            *o = mu[k] / self.sys.alpha[k / 3];
+        }
+        for p in &self.table.mat {
+            let (i, j) = (p.i as usize, p.j as usize);
+            let (qi, qj) = (q[i], q[j]);
+            let mi = [mu[3 * i], mu[3 * i + 1], mu[3 * i + 2]];
+            let mj = [mu[3 * j], mu[3 * j + 1], mu[3 * j + 2]];
+            let (di, dj) = (dot3(mi, p.d), dot3(mj, p.d));
+            w[i] += p.coul * qj + p.t3c * dj;
+            w[j] += p.coul * qi - p.t3c * di;
+            let (ai, aj) = (p.t5 * dj + p.t3c * qj, p.t5 * di - p.t3c * qi);
+            for k in 0..3 {
+                out_mu[3 * i + k] -= ai * p.d[k] - p.t3 * mj[k];
+                out_mu[3 * j + k] -= aj * p.d[k] - p.t3 * mi[k];
+            }
+        }
+    }
+}
+
+/// Dense LU on the non-symmetric `(q, mu)` system
+/// `[I + L A, -L G^T; -G, alpha^-1 - T] [q; mu] = [q^f - L chi~ - T S Delta; 0]`.
+fn solve_dense(
+    sys: &ShellSystem,
+    table: &PairTable,
+    edges: &[Edge],
+    chi_eff: &[f64],
+    dipoles: bool,
+    check_definite: bool,
+) -> Result<(Vec<f64>, Vec<f64>), ShellffError> {
+    let n = sys.n_atoms();
+    let m = if dipoles { 4 * n } else { n };
+    if check_definite {
+        // Hessian of the functional in (q, mu): [A, -G^T; -G, alpha^-1 - T]. Positive
+        // definiteness of this block is sufficient for the split-charge problem to have a
+        // unique minimum (the edge terms only add p^2 / (2 sigma) >= 0).
+        let mut hess = vec![0.0; m * m];
+        for i in 0..n {
+            hess[i * m + i] = sys.eta[i];
+        }
+        for p in &table.pairs {
+            hess[p.j * m + p.i] = p.coul;
+            if !dipoles {
+                continue;
+            }
+            for k in 0..3 {
+                if p.inter {
+                    hess[(n + 3 * p.i + k) * m + p.j] = -p.t3 * p.d[k];
+                    hess[(n + 3 * p.j + k) * m + p.i] = p.t3 * p.d[k];
+                }
+                for l in 0..3 {
+                    let t = p.t5 * p.d[k] * p.d[l] - if k == l { p.t3 } else { 0.0 };
+                    hess[(n + 3 * p.j + k) * m + n + 3 * p.i + l] = -t;
+                }
+            }
+        }
+        if dipoles {
+            for a in 0..3 * n {
+                hess[(n + a) * m + n + a] = 1.0 / sys.alpha[a / 3];
+            }
+        }
+        if !is_positive_definite(&mut hess, m) {
+            return Err(ShellffError::SingularSystem(
+                "charge/dipole Hessian is not positive definite (polarization catastrophe: \
+                 atoms too close for the Thole/Slater damping, or invalid parameters); the \
+                 stationary point would be a saddle, not a minimum"
+                    .into(),
+            ));
+        }
+    }
+    let mut hard = vec![0.0; n * n];
+    for i in 0..n {
+        hard[i * n + i] = sys.eta[i];
+    }
+    for p in &table.pairs {
+        hard[p.i * n + p.j] = p.coul;
+        hard[p.j * n + p.i] = p.coul;
+    }
+    let mut lap = vec![0.0; n * n];
+    let mut rhs = vec![0.0; m];
+    rhs[..n].copy_from_slice(&sys.q_formal);
+    for e in edges {
+        lap[e.i * n + e.i] += e.sigma;
+        lap[e.j * n + e.j] += e.sigma;
+        lap[e.i * n + e.j] -= e.sigma;
+        lap[e.j * n + e.i] -= e.sigma;
+        rhs[e.i] -= e.sigma * e.bias;
+        rhs[e.j] += e.sigma * e.bias;
+    }
+    let mut mat = vec![0.0; m * m];
+    for i in 0..n {
+        mat[i * m + i] = 1.0;
+        for k in 0..n {
+            let l = lap[i * n + k];
+            if l == 0.0 {
+                continue;
+            }
+            rhs[i] -= l * chi_eff[k];
+            for j in 0..n {
+                mat[i * m + j] += l * hard[k * n + j];
+            }
+        }
+    }
+    if dipoles {
+        // field[(3 a + k) * n + b] = G: field component k at atom a per unit charge on b.
+        let mut field = vec![0.0; 3 * n * n];
+        for p in table.pairs.iter().filter(|p| p.inter) {
+            for k in 0..3 {
+                field[(3 * p.i + k) * n + p.j] = p.t3 * p.d[k];
+                field[(3 * p.j + k) * n + p.i] = -p.t3 * p.d[k];
+            }
+        }
+        for a in 0..3 * n {
+            let row = n + a;
+            mat[row * m + row] = 1.0 / sys.alpha[a / 3];
+            for b in 0..n {
+                let g = field[a * n + b];
+                if g == 0.0 {
+                    continue;
+                }
+                mat[row * m + b] = -g;
+                for i in 0..n {
+                    mat[i * m + row] -= lap[i * n + b] * g;
+                }
+            }
+        }
+        for p in &table.pairs {
+            for k in 0..3 {
+                for l in 0..3 {
+                    let t = p.t5 * p.d[k] * p.d[l] - if k == l { p.t3 } else { 0.0 };
+                    mat[(n + 3 * p.i + k) * m + n + 3 * p.j + l] = -t;
+                    mat[(n + 3 * p.j + k) * m + n + 3 * p.i + l] = -t;
+                }
+            }
+        }
+    }
+    if !lu_solve(&mut mat, m, &mut rhs) {
+        return Err(ShellffError::SingularSystem(
+            "charge/dipole matrix is singular to working precision".into(),
+        ));
+    }
+    let mu = if dipoles {
+        rhs[n..].to_vec()
+    } else {
+        vec![0.0; 3 * n]
+    };
+    rhs.truncate(n);
+    Ok((rhs, mu))
+}
+
+/// Jacobi-preconditioned CG on the symmetric positive-definite system in
+/// `(u = S^-1/2 p, mu)`. Returns `None` if the iteration does not converge.
+fn solve_pcg(
+    sys: &ShellSystem,
+    table: &PairTable,
+    edges: &[Edge],
+    chi_eff: &[f64],
+    opts: &ShellOptions,
+    guess: Option<&SsqeSolution>,
+) -> Option<(Vec<f64>, Vec<f64>, usize)> {
+    let n = sys.n_atoms();
+    let ne = edges.len();
+    let nd = if opts.dipoles { 3 * n } else { 0 };
+    let ops = Operators { sys, table };
+    let root: Vec<f64> = edges.iter().map(|e| e.sigma.sqrt()).collect();
+    // q' = T S^1/2 u
+    let spread = |u: &[f64], q: &mut [f64]| {
+        q.fill(0.0);
+        for (b, e) in edges.iter().enumerate() {
+            q[e.i] += root[b] * u[b];
+            q[e.j] -= root[b] * u[b];
+        }
+    };
+
+    let mut pot = vec![0.0; n];
+    ops.hardness(&sys.q_formal, &mut pot);
+    let mut rhs = vec![0.0; ne + nd];
+    for (b, e) in edges.iter().enumerate() {
+        rhs[b] = -root[b] * (chi_eff[e.i] + pot[e.i] - chi_eff[e.j] - pot[e.j] + e.bias);
+    }
+    if opts.dipoles {
+        ops.charge_field(&sys.q_formal, &mut rhs[ne..]);
+    }
+
+    let mut inv_diag = vec![0.0; ne + nd];
+    for (b, e) in edges.iter().enumerate() {
+        let (lo, hi) = if e.i < e.j { (e.i, e.j) } else { (e.j, e.i) };
+        let coul = table.pairs[pair_index(n, lo, hi)].coul;
+        inv_diag[b] = 1.0 / (1.0 + e.sigma * (sys.eta[e.i] + sys.eta[e.j] - 2.0 * coul));
+    }
+    for k in 0..nd {
+        inv_diag[ne + k] = sys.alpha[k / 3];
+    }
+
+    let mut x = vec![0.0; ne + nd];
+    if let Some(prev) = guess.filter(|g| g.q.len() == n) {
+        let old: HashMap<(usize, usize), f64> = prev
+            .edges
+            .iter()
+            .zip(&prev.p)
+            .map(|(e, &p)| ((e.i, e.j), p))
+            .collect();
+        for (b, e) in edges.iter().enumerate() {
+            if let Some(&p) = old.get(&(e.i, e.j)) {
+                if root[b] > 0.0 {
+                    x[b] = p / root[b];
+                }
+            }
+        }
+        for (k, slot) in x[ne..].iter_mut().enumerate() {
+            *slot = prev.mu[k / 3][k % 3];
+        }
+    }
+
+    let mut q = vec![0.0; n];
+    let mut w = vec![0.0; n];
+    let outcome = pcg(
+        |z, out| {
+            let (u, mu) = z.split_at(ne);
+            spread(u, &mut q);
+            let (out_u, out_mu) = out.split_at_mut(ne);
+            if nd > 0 {
+                ops.coupled(&q, mu, &mut w, out_mu);
+            } else {
+                ops.hardness(&q, &mut w);
+            }
+            for (b, e) in edges.iter().enumerate() {
+                out_u[b] = u[b] + root[b] * (w[e.i] - w[e.j]);
+            }
+        },
+        &inv_diag,
+        &rhs,
+        &mut x,
+        opts.pcg_tol,
+        opts.pcg_max_iter,
+    );
+    if !outcome.converged {
+        return None;
+    }
+    let mut dq = vec![0.0; n];
+    spread(&x[..ne], &mut dq);
+    let q_out: Vec<f64> = sys.q_formal.iter().zip(&dq).map(|(a, b)| a + b).collect();
+    let mu = if nd > 0 {
+        x[ne..].to_vec()
+    } else {
+        vec![0.0; 3 * n]
+    };
+    Some((q_out, mu, outcome.iterations))
+}
+
+/// Solve the stationarity equations at `pos` (bohr). `guess` warm-starts the PCG solver
+/// with the solution of a nearby geometry.
+pub fn solve(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+    guess: Option<&SsqeSolution>,
+) -> Result<SsqeSolution, ShellffError> {
+    let n = sys.n_atoms();
+    check_positions(pos, n)?;
+    let table = build_pairs(sys, pos, opts)?;
+    let edges = build_edges(sys, &table, opts);
+    let chi_eff: Vec<f64> = sys
+        .chi
+        .iter()
+        .zip(&table.phi_core)
+        .map(|(c, p)| c + p)
+        .collect();
+
+    let unknowns = if opts.dipoles { 4 * n } else { n };
+    let try_pcg = match opts.solver {
+        Solver::Dense => false,
+        Solver::Pcg => true,
+        Solver::Auto => unknowns > opts.dense_max_unknowns,
+    };
+    let iterative = if try_pcg {
+        solve_pcg(sys, &table, &edges, &chi_eff, opts, guess)
+    } else {
+        None
+    };
+    let pcg_failed = try_pcg && iterative.is_none();
+    let (q, mu_flat, dense, pcg_iterations) = match iterative {
+        Some((q, mu, iterations)) => (q, mu, false, iterations),
+        None if opts.solver == Solver::Pcg => {
+            return Err(ShellffError::SingularSystem(
+                "PCG did not converge (matrix not positive definite or iteration cap hit)".into(),
+            ))
+        }
+        None if pcg_failed && unknowns > opts.dense_fallback_max_unknowns => {
+            return Err(ShellffError::SingularSystem(format!(
+                "PCG did not converge (matrix not positive definite or iteration cap hit) and \
+                 the system has {unknowns} unknowns, more than dense_fallback_max_unknowns = {}",
+                opts.dense_fallback_max_unknowns
+            )))
+        }
+        None => {
+            let (q, mu) = solve_dense(
+                sys,
+                &table,
+                &edges,
+                &chi_eff,
+                opts.dipoles,
+                opts.check_definite,
+            )?;
+            (q, mu, true, 0)
+        }
+    };
+
+    let ops = Operators { sys, table: &table };
+    let mut v = vec![0.0; n];
+    ops.hardness(&q, &mut v);
+    let mut energy = table.e_core;
+    for i in 0..n {
+        energy += q[i] * (chi_eff[i] + 0.5 * v[i]);
+        v[i] += chi_eff[i];
+    }
+    if opts.dipoles {
+        let mut pot = vec![0.0; n];
+        ops.dipole_potential(&mu_flat, &mut pot);
+        let mut stiff = vec![0.0; 3 * n];
+        ops.dipole_stiffness(&mu_flat, &mut stiff);
+        for i in 0..n {
+            v[i] -= pot[i];
+            energy -= q[i] * pot[i];
+        }
+        energy += 0.5 * mu_flat.iter().zip(&stiff).map(|(a, b)| a * b).sum::<f64>();
+    }
+    let mut g = Vec::with_capacity(edges.len());
+    let mut p = Vec::with_capacity(edges.len());
+    let mut ct_sign_violations = 0;
+    for e in &edges {
+        let gb = v[e.i] - v[e.j] + e.bias;
+        let pb = -e.sigma * gb;
+        energy += e.bias * pb + 0.5 * e.sigma * gb * gb;
+        if e.inter && gb * (sys.ct_delta[e.i] - sys.ct_delta[e.j]) < 0.0 {
+            ct_sign_violations += 1;
+        }
+        g.push(gb);
+        p.push(pb);
+    }
+    if !energy.is_finite() {
+        return Err(ShellffError::SingularSystem(
+            "charge functional is not finite at the solution".into(),
+        ));
+    }
+    let inter_edges = edges.iter().filter(|e| e.inter).count();
+    Ok(SsqeSolution {
+        q,
+        mu: mu_flat
+            .chunks_exact(3)
+            .map(|c| [c[0], c[1], c[2]])
+            .collect(),
+        v,
+        edges,
+        g,
+        p,
+        energy,
+        stats: SolveStats {
+            dense,
+            pcg_iterations,
+            pcg_failed,
+            inter_edges,
+            ct_sign_violations,
+        },
+        table,
+    })
+}
+
+/// Variational gradient `dE/dR` (hartree/bohr) of the charge functional at a solution:
+/// fixed-charge Coulomb and penetration forces, fixed-dipole forces and the switching term
+/// `-1/2 g_b^2 dsigma_b/dR` of the intermolecular edges.
+pub fn gradient(sys: &ShellSystem, sol: &SsqeSolution) -> Vec<[f64; 3]> {
+    let (q, mu) = (&sol.q, &sol.mu);
+    let mut grad = vec![[0.0; 3]; sys.n_atoms()];
+    for p in &sol.table.pairs {
+        let (i, j) = (p.i, p.j);
+        let radial = q[i] * q[j] * p.dcoul
+            + q[i] * sys.z_val[j] * p.dpen_i
+            + q[j] * sys.z_val[i] * p.dpen_j
+            + sys.z_val[i] * sys.z_val[j] * p.dcore;
+        let (mi, mj) = (mu[i], mu[j]);
+        let (mir, mjr) = (dot3(mi, p.d), dot3(mj, p.d));
+        // Charge-dipole: U = -q_j t3 (mu_i.d) + q_i t3 (mu_j.d), other fragments only.
+        let cd = if p.inter { 1.0 } else { 0.0 };
+        let along = radial / p.r + cd * p.t5 * (q[j] * mir - q[i] * mjr) + p.t7 * mir * mjr
+            - p.t5 * dot3(mi, mj);
+        for k in 0..3 {
+            let gk = along * p.d[k] + cd * p.t3 * (q[i] * mj[k] - q[j] * mi[k])
+                - p.t5 * (mi[k] * mjr + mj[k] * mir);
+            grad[i][k] += gk;
+            grad[j][k] -= gk;
+        }
+    }
+    let n = sys.n_atoms();
+    for (e, gb) in sol.edges.iter().zip(&sol.g).filter(|(e, _)| e.inter) {
+        let (lo, hi) = if e.i < e.j { (e.i, e.j) } else { (e.j, e.i) };
+        let p = &sol.table.pairs[pair_index(n, lo, hi)];
+        let scale = -0.5 * gb * gb * e.dsigma / p.r;
+        for (k, dk) in p.d.iter().enumerate() {
+            grad[lo][k] += scale * dk;
+            grad[hi][k] -= scale * dk;
+        }
+    }
+    grad
+}
+
+/// Intermolecular electrostatics of frozen charges `q` (no dipoles, no charge flow):
+/// `sum_{inter pairs} q_i J_ij q_j + q_i phi_i^core + core-core`. With isolated-fragment
+/// charges this is the E_elst component.
+pub fn frozen_electrostatics(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+    q: &[f64],
+) -> Result<f64, ShellffError> {
+    check_positions(pos, sys.n_atoms())?;
+    let table = build_pairs(sys, pos, opts)?;
+    Ok(table
+        .pairs
+        .iter()
+        .filter(|p| p.inter)
+        .map(|p| {
+            q[p.i] * q[p.j] * p.coul
+                + q[p.i] * sys.z_val[p.j] * p.pen_i
+                + q[p.j] * sys.z_val[p.i] * p.pen_j
+                + sys.z_val[p.i] * sys.z_val[p.j] * p.core
+        })
+        .sum())
+}

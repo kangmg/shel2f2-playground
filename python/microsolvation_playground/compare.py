@@ -4,7 +4,7 @@ plus the pure helpers that summarise them (combined spectra, CSV, RMSD). Runs in
 Group spec::
 
     {"task": "ir" | "optimize", "structure": {...}, "params": {...},
-     "engines": ["shellff", "mena", "orbmol"], "bare_solute": false, "parallel": false}
+     "engines": ["shellff", "mena", "orbmol", "aimnet2"], "bare_solute": false, "parallel": false}
 """
 from __future__ import annotations
 
@@ -15,12 +15,15 @@ import numpy as np
 from . import chem, ir
 
 COMPARE_TASKS = ("ir", "optimize")
-ENGINE_ORDER = ("shellff", "mena", "orbmol", "toy")
-# Fixed categorical colour per engine (dataviz reference palette slots 1-3, light / dark steps).
+ENGINE_ORDER = ("shellff", "mena", "orbmol", "aimnet2", "toy")
+# Fixed categorical colour per engine, light / dark steps: dataviz reference palette slots 1-3, and a plum
+# for aimnet2 (the palette's slot 4, yellow, fails the all-pairs gates next to orange; this one passes
+# all-pairs for the four engines on #ffffff, #1b1c1f and the aseview black #000000).
 ENGINE_COLORS = {
     "shellff": {"light": "#257de0", "dark": "#338ced"},
     "mena": {"light": "#f47230", "dark": "#e76624"},
     "orbmol": {"light": "#00b894", "dark": "#00a888"},
+    "aimnet2": {"light": "#c434a0", "dark": "#bd2d9a"},
     "toy": {"light": "#6a4ce2", "dark": "#9887ef"},      # test engine only
 }
 TOP_N = 10

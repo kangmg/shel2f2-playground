@@ -25,6 +25,13 @@ ENGINES = {
         "charges": "latent charges head; dipole = sum q r",
         "license": "orb-models Apache-2.0 (check the weights' terms)",
     },
+    "aimnet2": {
+        "module": "aimnet2", "class": "AIMNet2Engine", "requires": ["aimnet", "torch"],
+        "label": "AIMNet2 wB97M-D3 (ensemble)", "devices": ["cpu", "cuda"],
+        "charges": "ensemble-mean atomic charges; dipole = sum q (r - R_com)",
+        "license": "aimnet MIT (check the weights' terms)",
+        "elements": "H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I; closed shell (multiplicity 1)",
+    },
 }
 TOY = {
     "module": "toy", "class": "ToyEngine", "requires": [], "label": "harmonic toy (tests)",
@@ -37,6 +44,20 @@ def registry() -> dict:
     if os.environ.get("MSP_TOY_ENGINE") == "1":
         reg["toy"] = TOY
     return reg
+
+
+def unsupported_elements(name: str, z) -> list[str]:
+    """Element symbols in ``z`` that engine ``name`` cannot treat (empty when unknown or all fine).
+
+    Only needs numpy: the server uses it to fail an engine before starting its worker."""
+    if name == "aimnet2":
+        from .aimnet2 import unsupported
+        return unsupported(z)
+    if name == "shellff":
+        from .. import chem
+        from .shellff import SUPPORTED_Z
+        return [chem.SYMBOLS[k] for k in sorted({int(x) for x in z} - SUPPORTED_Z)]
+    return []
 
 
 def get_engine(name: str, device: str = "cpu", **options) -> Engine:

@@ -223,11 +223,11 @@ class JobManager:
     def submit_group(self, spec: dict) -> Group:
         """Validate, create every child job (queued) and start the runner thread.
 
-        An engine that is unavailable becomes a child that has already failed with the reason, so it
-        never blocks the others.
+        An engine that is unavailable, or cannot treat an element of the structure, becomes a child that
+        has already failed with the reason, so it never blocks the others.
         """
-        from . import compare
-        from .engines import registry
+        from . import chem, compare
+        from .engines import registry, unsupported_elements
 
         items = compare.child_specs(spec, set(registry()))
         for it in items:
@@ -238,8 +238,12 @@ class JobManager:
             self._register(job)
             it["job"] = job
             try:
+                bad = unsupported_elements(it["engine"], chem.parse_xyz(it["spec"]["structure"]["text"])["z"])
+                if bad:     # fail before starting a worker; the other engines continue
+                    raise ValueError(f"{it['engine']}: unsupported element{'s' if len(bad) > 1 else ''} "
+                                     f"{', '.join(bad)}")
                 python = self.probe.python_for(it["engine"])
-            except ValueError as exc:
+            except (ValueError, chem.StructureError) as exc:
                 job.set_state("queued", task=it["spec"]["task"], engine=it["engine"])
                 job.error = str(exc)
                 job.add("error", {"message": job.error})

@@ -6,13 +6,13 @@ page talks to it, and every calculation runs on your own machine.
 - **Microsolvation** with the shellff force field (released table `2026.12.1`) and the Rust
   placement / iterative growth from multi-step-reactions-harness (`msp_core`, no PyTorch).
 - **Geometry optimisation** with shellff (Rust L-BFGS, charges re-solved every step).
-- **IR spectra** by finite differences with one of three engines: `shellff`, Mena-LAM
-  (`mena-lab`) or OrbMol v2 (`orb-models`). Intensities |dμ/dQ|² are **normalised so the
+- **IR spectra** by finite differences with one of four engines: `shellff`, Mena-LAM
+  (`mena-lab`), OrbMol v2 (`orb-models`) or AIMNet2 wB97M-D3 (`aimnet`). Intensities |dμ/dQ|² are **normalised so the
   strongest band is 1**; the plot shows sticks plus a Lorentzian-broadened curve. Full Hessian
   or a partial Hessian of the solute and its first solvation shell.
-- **Engine comparison** on a molecule or a microsolvated cluster: IR spectra of all three engines
+- **Engine comparison** on a molecule or a microsolvated cluster: IR spectra of all four engines
   overlaid (optionally with the bare solute as dashed lines, to see solvation shifts), and the
-  optimised structures of all three engines overlaid with pairwise RMSDs.
+  optimised structures of all engines overlaid with pairwise RMSDs.
 
 The design and interface contract is in [DESIGN.md](DESIGN.md).
 
@@ -26,13 +26,16 @@ uv pip install --python .venv/bin/python maturin numpy pytest
 (cd crates/msp-core && env -u CONDA_PREFIX VIRTUAL_ENV=$PWD/../../.venv PATH=$PWD/../../.venv/bin:$PATH \
     maturin develop --release)
 
-# 2. Optional: Mena-LAM and OrbMol v2 for IR (CPU PyTorch, a separate venv)
+# 2. Optional: Mena-LAM, OrbMol v2 and AIMNet2 for IR (CPU PyTorch, a separate venv)
 uv venv --python 3.12 .venv-ml
 uv pip install --python .venv-ml/bin/python --index-url https://download.pytorch.org/whl/cpu torch
 uv pip install --python .venv-ml/bin/python orb-models \
     https://github.com/iatecoding/mena-lab/archive/refs/heads/main.zip
+#    AIMNet2: the official package (isayevlab/aimnetcentral) pinned to 0.2.0 — aimnet >= 0.2.5 needs
+#    nvalchemi-toolkit-ops >= 0.4.1, which conflicts with orb-models 0.7.0 (< 0.4); 0.2.0 keeps the CPU torch
+uv pip install --python .venv-ml/bin/python "aimnet[ase]==0.2.0"
 
-# 3. Optional: aseview (structure overlay and normal-mode viewer), from the author's GitHub, main
+# 3. Optional: aseview (overlay of optimised structures), from the author's GitHub, main
 #    branch (tested at commit 88837f2, version 1.0.0-beta.1, which has chrome="minimal"); not PyPI
 uv pip install --python .venv/bin/python "aseview @ git+https://github.com/kangmg/aseview@88837f2"
 ```
@@ -44,7 +47,16 @@ For an NVIDIA GPU install the CUDA build of torch in `.venv-ml` instead; the pag
 `cuda` as a device. The default device is always `cpu`.
 
 Model weights download on first use: Mena-LAM-s (`lam5-v1`, 35 MB, CC-BY-4.0) to
-`~/.mena/models`, OrbMol v2 to `~/.cache/cached_path`.
+`~/.mena/models`, OrbMol v2 to `~/.cache/cached_path`, AIMNet2 `aimnet2-wb97m-d3` (members `_0`..`_3`,
+4 x 8.8 MB) to `$AIMNET_CACHE_DIR` or `~/.cache/aimnet`. Tested versions in `.venv-ml`: torch 2.15.0+cpu,
+aimnet 0.2.0, nvalchemi-toolkit-ops 0.3.1, warp-lang 1.20.1, orb-models 0.7.0, ase 3.30.0.
+
+AIMNet2 (`aimnet2-wb97m-d3`) is the mean of the official four-member ensemble (energy, forces, atomic
+charges), run in float64; the dipole is sum q_i (r_i − R_com). It covers H, B, C, N, O, F, Si, P, S, Cl,
+As, Se, Br, I and closed-shell molecules only (multiplicity 1, any total charge): Na, K, Li, … are
+reported as `aimnet2: unsupported element …` before anything runs (a failed row in a comparison;
+the other engines continue). On `cpu` the AIMNet2 worker hides the GPU (`CUDA_VISIBLE_DEVICES=""`),
+since aimnet's warp kernels would otherwise open a CUDA context.
 
 ## Run
 
@@ -59,7 +71,7 @@ Options: `--port N` (default 8765, `0` = any free port), `--no-browser`, `--max-
 `$MSP_ML_PYTHON` or `.venv-ml/bin/python`).
 
 Each job runs in its own worker subprocess, in whichever interpreter can import the engine
-(`shellff` in `.venv`, `mena`/`orbmol` in `.venv-ml`), so a crash or a heavy torch import never
+(`shellff` in `.venv`, `mena`/`orbmol`/`aimnet2` in `.venv-ml`), so a crash or a heavy torch import never
 takes the server down; **Cancel** kills the worker.
 
 ## Using the page
@@ -70,8 +82,8 @@ takes the server down; **Cancel** kills the worker.
    total and interaction energies (kcal/mol and eV); click a row to view it, colour atoms by
    charge, or **use as input**.
 3. **IR spectrum** with the chosen engine (optionally optimised first with the same engine).
-   Hover the plot for frequency and intensity; click a mode to animate it (aseview NormalViewer
-   when installed, else 3Dmol). **Hessian**: `full` (auto up to 40 atoms) or `solute + first
+   Hover the plot for frequency and intensity; click a mode (or a band) to animate it in the 3D
+   viewer at the top (its title shows engine · mode · frequency). **Hessian**: `full` (auto up to 40 atoms) or `solute + first
    shell` (partial Hessian: the solute — the fragment of atom 1 — and every solvent molecule with an
    atom within the cutoff are displaced, the rest stays fixed; 3k modes, no rotation projection,
    fixed atoms have zero displacement). The force-call count is shown before running.
@@ -80,10 +92,12 @@ takes the server down; **Cancel** kills the worker.
    missing engine shows its error in place and does not stop the others.
    - IR: each engine optimises the input first (default), so each spectrum is at that engine's own
      minimum (the table reports how far it moved, RMSD to the input). One chart, each spectrum
-     normalised to its own max = 1, fixed colours (shellff blue, Mena orange, OrbMol aqua); legend
+     normalised to its own max = 1, fixed colours (shellff blue, Mena orange, OrbMol aqua, AIMNet2 plum); legend
      entries toggle series; sticks and stacked (offset) views; hover reads every engine at that
      wavenumber plus its nearest mode. *also bare solute* adds the isolated solute per engine as a
-     dashed line. Strongest-10 mode tables per engine; combined CSV and per-engine mode CSVs.
+     dashed line. Strongest-10 mode tables per engine; clicking a row or a band animates that
+     engine's (or bare solute's) mode in the 3D viewer at its own geometry; combined CSV and
+     per-engine mode CSVs.
    - Optimise: aseview overlay of the final structures (Kabsch-aligned, optional grey input),
      table of energy, steps, convergence, fmax, time and pairwise heavy-atom / all-atom RMSD.
 5. **Downloads**: XYZ, multi-frame XYZ (trajectory, clusters), spectrum and mode CSV, and the
@@ -108,7 +122,6 @@ so energies match the microsolvation run.
 | GET | `/api/compare/<id>/spectrum.csv`, `/modes.csv?key=<engine>` | combined spectra; one engine's modes |
 | GET | `/api/compare/<id>/overlay.html?input=0\|1` | aseview overlay of the optimised structures |
 | POST | `/api/compare/<id>/cancel` | cancel every child |
-| GET | `/api/jobs/<id>/modes.html?mode=<i>` | aseview normal-mode viewer of an IR job |
 
 POST requests need `Content-Type: application/json` and `X-MSP: 1`; the `Host` header must be
 `127.0.0.1:<port>` or `localhost:<port>` and a browser `Origin`, if sent, must be the page's own.
@@ -132,11 +145,13 @@ Job spec examples:
 `tests/test_ir.py` checks the IR code against a harmonic toy engine with exact answers
 (diatomic frequency and intensity, 3N−6 / 3N−5 mode counts, CO2 symmetric stretch IR-inactive,
 rotation invariance, normalisation, Lorentzian width); `tests/test_compare.py` covers the partial
-Hessian, Cartesian modes, RMSD, comparison specs, CSV builders and the aseview pages; `tests/test_server.py` starts the server
+Hessian, Cartesian modes, RMSD, comparison specs, CSV builders and the aseview overlay page;
+`tests/test_aimnet2_engine.py` checks AIMNet2's element / multiplicity rejection and, when `aimnet` is
+installed in `.venv-ml`, that consecutive geometries never reuse results and the water IR; `tests/test_server.py` starts the server
 in a thread and runs real worker jobs (toy engine always, shellff when `msp_core` is built).
 
 ## Licences
 
 3Dmol.js 2.5.5 is vendored in `static/vendor` (BSD-3-Clause, licence file alongside). Mena-Lab:
 code Apache-2.0, weights CC-BY-4.0. orb-models: Apache-2.0; check the OrbMol weights' terms
-before redistributing results commercially.
+before redistributing results commercially. aimnet: MIT; check the AIMNet2 weights' terms likewise.

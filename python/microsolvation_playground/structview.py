@@ -4,8 +4,9 @@ aseview is the user's package, installed from git (github.com/kangmg/aseview, ma
 commit 88837f2, version 1.0.0-beta.1, which has ``chrome="minimal"``). When it is missing,
 ``version()`` returns None and the page falls back to its 3Dmol viewer.
 
-Both viewers use the same look: no sidebar/toolbar (``chrome="minimal"``), no axis, no cell,
-``style="cinematic"`` on a black canvas.
+Only the OverlayViewer (optimised structures of an engine comparison) is used: no
+sidebar/toolbar (``chrome="minimal"``), no axis, no cell, ``style="cinematic"`` on a black canvas.
+Normal modes are animated in the page's own 3D viewer, not here.
 """
 from __future__ import annotations
 
@@ -54,30 +55,4 @@ def overlay_html(frames: list[dict], title: str = "overlay") -> str:
     if opac:
         kw["structure_opacities"] = opac
     v = OverlayViewer(atoms, all_visible=True, align_structures=True, structure_colors=colors, **kw)
-    return v.get_html(title)
-
-
-def aseview_frequencies(freqs) -> list:
-    """Our convention (imaginary as negative cm^-1) -> aseview's (imaginary as complex 1j*|f|)."""
-    return [complex(0.0, -float(f)) if float(f) < 0 else complex(float(f), 0.0) for f in freqs]
-
-
-def max_normalise(displacements) -> np.ndarray:
-    """Scale each mode so its largest atomic displacement is 1 (aseview: amplitude = that many A)."""
-    d = np.asarray(displacements, dtype=np.float64)
-    s = np.linalg.norm(d, axis=2).max(axis=1)
-    return d / np.where(s > 0, s, 1.0)[:, None, None]
-
-
-def normal_modes_html(symbols, pos, displacements, frequencies, mode_index: int = 0,
-                      title: str = "normal modes") -> str:
-    """NormalViewer page: atoms = the geometry the Hessian was taken at (all atoms, fixed ones
-    with zero displacement for a partial Hessian); one entry per vibrational mode."""
-    from aseview import NormalViewer
-
-    modes = max_normalise(displacements)
-    n = len(modes)
-    mode_index = int(min(max(0, mode_index), max(0, n - 1)))
-    v = NormalViewer(_atoms(symbols, pos), mode_vectors=modes, frequencies=aseview_frequencies(frequencies),
-                     mode_index=mode_index, amplitude=0.6, **LOOK)
     return v.get_html(title)

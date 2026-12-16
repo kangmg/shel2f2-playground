@@ -139,6 +139,16 @@ function animateMode(disp, label) {
   $("viewer-title").textContent = label;
   v.render();
 }
+/* Animate mode i of an IR result r ({symbols, pos, displacements, frequencies}) in the top viewer.
+   The viewer shows that result's own geometry (each engine's minimum, or the bare solute). */
+function showMode(r, i, who) {
+  const f = r.frequencies[i];
+  const label = `${who} · mode ${i + 1} · ${f < 0 ? `${fmt(-f, 1)}i` : fmt(f, 1)} cm⁻¹`;
+  const c = state.current;
+  const same = !!(c && c.symbols.length === r.symbols.length);
+  showStructure({...(c || {}), symbols: r.symbols, pos: r.pos, charges: null, title: label}, {keepView: same});
+  animateMode(r.displacements[i], label);
+}
 function stopAnimation() {
   if (state.anim && state.viewer) { state.viewer.stopAnimate(); state.anim = false; }
   $("stop-anim").hidden = true;
@@ -158,8 +168,8 @@ async function loadEngines() {
       el("span", {class: "dot"}), `${e.name}${e.available ? "" : " (missing)"}`));
   }
   const av = state.viewers.aseview;
-  box.append(el("span", {class: `eng ${av ? "on" : ""}`, title: av ? `aseview ${av}: overlay and normal-mode viewer` :
-    "aseview not installed: the 3Dmol viewer is used instead (see README)"}, el("span", {class: "dot"}), av ? "aseview" : "aseview (missing)"));
+  box.append(el("span", {class: `eng ${av ? "on" : ""}`, title: av ? `aseview ${av}: overlay of optimised structures (engine comparison)` :
+    "aseview not installed: the optimisation comparison shows structures in the 3D viewer instead (see README)"}, el("span", {class: "dot"}), av ? "aseview" : "aseview (missing)"));
   const sel = $("ir-engine");
   sel.textContent = "";
   for (const e of state.engines) {
@@ -418,8 +428,6 @@ function showIR(d, jobId) {
     (d.n_imaginary ? ` · ${d.n_imaginary} imaginary` : "") + ` · FWHM ${d.fwhm} cm⁻¹ · intensities normalised to the strongest band`;
   tab.append(el("p", {class: "note"}, head));
   if (d.has_intensities) tab.append(irPlot(d));
-  const mv = (jobId && typeof modesViewer === "function") ? modesViewer([{label: d.engine, jobId, n: d.n_modes}]) : null;
-  if (mv) tab.append(mv.node);
   const tbody = el("tbody");
   d.frequencies.forEach((f, i) => {
     const tr = el("tr", {tabindex: "0"}, el("td", {}, i + 1), el("td", {}, f < 0 ? `${fmt(-f, 1)}i` : fmt(f, 1)),
@@ -428,8 +436,7 @@ function showIR(d, jobId) {
     const go = () => {
       tbody.querySelectorAll("tr").forEach((r) => r.classList.remove("sel"));
       tr.classList.add("sel");
-      if (mv) mv.select(jobId, i);
-      else animateMode(d.displacements[i], `mode ${i + 1} · ${f < 0 ? `${fmt(-f, 1)}i` : fmt(f, 1)} cm⁻¹`);
+      showMode(d, i, d.engine);
     };
     tr.addEventListener("click", go);
     tr.addEventListener("keydown", (ev) => { if (ev.key === "Enter") go(); });
@@ -438,7 +445,7 @@ function showIR(d, jobId) {
   tab.append(el("div", {class: "table-wrap"}, el("table", {},
     el("thead", {}, el("tr", {}, el("th", {}, "mode"), el("th", {}, "ν (cm⁻¹)"), el("th", {}, "I (norm.)"),
       el("th", {}, "I (km/mol)"), el("th", {}, "μ (amu)"))), tbody)));
-  tab.append(el("p", {class: "note"}, `Click a mode${mv ? " or a band" : ""} to animate it${mv ? " in the aseview panel" : ""}. km/mol values are the engine's raw |dμ/dQ|²; compare engines by the normalised column.`));
+  tab.append(el("p", {class: "note"}, `Click a mode or a band to animate it in the 3D viewer. km/mol values are the engine's raw |dμ/dQ|²; compare engines by the normalised column.`));
   switchTab("ir");
 }
 function irPlot(d) {

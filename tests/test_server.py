@@ -209,10 +209,20 @@ def test_toy_ir_compare_unavailable_engine_does_not_block(server):
     assert req(server, "POST", "/api/compare", {"task": "ir", "structure": {"text": DIMER},
                                                 "engines": ["nope"]})[0] == 400
     assert req(server, "GET", "/api/compare/0123456789abcdef")[0] == 404
-    if HAS_ASEVIEW:
-        toy_job = by["toy"]["job_id"]
-        st, html = req(server, "GET", f"/api/jobs/{toy_job}/modes.html?mode=1")
-        assert st == 200 and b'"chrome":"minimal"' in html.replace(b" ", b"")
+    # modes are animated in the page's own viewer: there is no aseview normal-mode page any more
+    assert req(server, "GET", f"/api/jobs/{by['toy']['job_id']}/modes.html?mode=1")[0] == 404
+
+
+def test_compare_unsupported_element_fails_one_row_only(server):
+    nacl_water = "4\nNa+ water\nNa 0 0 -2.3\nO 0 0 0.1173\nH 0 0.7572 0.7\nH 0 -0.7572 0.7\n"
+    body, summ = run_group(server, {"task": "ir", "structure": {"text": nacl_water, "charge": 1},
+                                    "engines": ["aimnet2", "toy"], "params": {"optimize": False}})
+    by = {c["key"]: c for c in summ["children"]}
+    assert [c["key"] for c in summ["children"]] == ["aimnet2", "toy"]
+    assert by["aimnet2"]["state"] == "failed" and by["aimnet2"]["error"] == "aimnet2: unsupported element Na"
+    assert by["toy"]["state"] == "done" and by["toy"]["n_modes"] == 6
+    st, info = req(server, "POST", "/api/structure", {"text": nacl_water, "charge": 1})
+    assert st == 200 and info["aimnet2_supported"] is False and any("aimnet2 cannot treat Na" in n for n in info["notes"])
 
 
 def test_toy_optimize_compare_rmsd_and_overlay(server):

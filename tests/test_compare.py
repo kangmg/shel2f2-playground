@@ -1,4 +1,4 @@
-"""Engine-comparison helpers, partial Hessian, Cartesian modes and the aseview page builders."""
+"""Engine-comparison helpers, partial Hessian, Cartesian modes and the aseview overlay page."""
 import importlib.util
 import json
 import re
@@ -23,7 +23,7 @@ def _aseview_json(html: str, ident: str):
     return json.loads(m.group(1))
 
 
-# ---------------- Cartesian modes, imaginary mapping ----------------
+# ---------------- Cartesian modes ----------------
 def test_cartesian_modes_heteronuclear_diatomic():
     k = 20.0
     z, pos = [6, 8], np.array([[0.0, 0.0, 0.0], [1.13, 0.0, 0.0]])
@@ -42,12 +42,6 @@ def test_cartesian_modes_heteronuclear_diatomic():
     dmax = ir.cartesian_modes(nm["modes_mw"], chem.masses(z), norm="max")[0]
     assert abs(dmax[0, 0]) == pytest.approx(1.0)                    # the lighter atom moves most
     assert abs(dmax[1, 0]) == pytest.approx(mc / mo)
-    assert np.allclose(structview.max_normalise([d]), [dmax]) or np.allclose(structview.max_normalise([d]), [-dmax])
-
-
-def test_aseview_frequencies_imaginary_as_complex():
-    out = structview.aseview_frequencies([-120.5, 0.0, 1650.0])
-    assert out[0] == complex(0, 120.5) and out[1] == 0 and out[2] == complex(1650.0, 0)
 
 
 # ---------------- partial Hessian ----------------
@@ -137,21 +131,6 @@ def test_top_modes_and_csv_builders():
 
 
 # ---------------- aseview pages ----------------
-@needs_aseview
-def test_normal_modes_html_minimal_and_mode_count():
-    eng = ToyEngine().setup(WATER_Z, WATER)
-    r = ir.ir_spectrum(eng.compute, WATER_Z, WATER, step=0.005)
-    html = structview.normal_modes_html(["O", "H", "H"], WATER, r["displacements"], r["frequencies"], mode_index=2)
-    data, settings = _aseview_json(html, "aseview-data"), _aseview_json(html, "aseview-settings")
-    assert data["mode"] == "normal" and len(data["normalModes"]["vectors"]) == 3 * 3 - 6
-    assert settings["chrome"] == "minimal" and settings["showAxis"] is False and settings["showCell"] is False
-    assert settings["style"] == "cinematic" and settings["backgroundColor"] == "#000000" and settings["modeIndex"] == 2
-    freqs = structview.aseview_frequencies([-30.0, 1600.0, 3700.0])
-    html = structview.normal_modes_html(["O", "H", "H"], WATER, r["displacements"], [-30.0, 1600.0, 3700.0])
-    assert _aseview_json(html, "aseview-data")["normalModes"]["isImaginary"] == [True, False, False]
-    assert freqs[0].imag == 30.0
-
-
 @needs_aseview
 def test_overlay_html_three_frames_colours():
     frames = [{"symbols": ["O", "H", "H"], "pos": WATER + i * 0.01, "color": compare.engine_color(e)}

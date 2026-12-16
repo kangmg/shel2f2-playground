@@ -1,13 +1,15 @@
-/* Engine comparison (IR overlay, optimisation overlay) and the aseview panels.
+/* Engine comparison (IR overlay, optimisation overlay with the aseview OverlayViewer).
+   Normal modes of every series are animated in the page's single 3D viewer (app.js showMode).
    Loaded after app.js and shares its globals ($, el, api, state, log, fmt, ...). */
 "use strict";
 
-const ENGINE_ORDER = ["shellff", "mena", "orbmol", "toy"];
+const ENGINE_ORDER = ["shellff", "mena", "orbmol", "aimnet2", "toy"];
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MAX_SSE = 3;            // keep browser connection slots free for API calls
 const cmp = {
   ir: null, optimize: null,   // per task: {id, task, children:[{key, engine, variant, id}], live:{}, summary, results:{}}
   hidden: new Set(), sticks: true, stacked: false, showInput: false, view: "single",
+  sel: null,                  // {key, mode} of the IR mode animated in the 3D viewer
 };
 
 const engColor = (engine) => `var(--eng-${engine}, var(--series-1))`;
@@ -62,7 +64,7 @@ async function runCompare(task, engines) {
   const g = {id: r.id, task, spec: body, children: r.jobs, live: {}, summary: null, results: {}, t0: performance.now()};
   for (const c of g.children) g.live[c.id] = {state: c.state, fraction: 0, stage: "", error: null, opened: false, closed: false};
   cmp[task] = g;
-  if (task === "ir") cmp.hidden.clear();
+  if (task === "ir") { cmp.hidden.clear(); cmp.sel = null; }
   state.job = {group: r.id, task: `compare-${task}`, finished: false};
   $("cancel").disabled = false;
   setJobState("queued");
@@ -187,7 +189,7 @@ function renderIRCompare() {
   if (root.dataset.group !== g.id) {           // new comparison: fresh containers
     root.textContent = "";
     root.dataset.group = g.id;
-    root.append(el("div", {id: "irc-main"}), el("div", {id: "irc-modes"}));
+    root.append(el("div", {id: "irc-main"}));
   }
   const box = $("irc-main");
   box.textContent = "";
@@ -219,19 +221,11 @@ function renderIRCompare() {
     }
     box.append(leg);
   }
-  const items = s.children.filter((c) => c.state === "done" && c.n_modes)
-    .map((c) => ({label: seriesLabel(c.key), jobId: c.job_id, n: c.n_modes, key: c.key}));
-  const sig = items.map((i) => i.jobId).join(",");
-  if (!g.mv || g.mv.sig !== sig) {             // the iframe lives outside #irc-main so re-renders keep it loaded
-    g.mv = {sig, mv: modesViewer(items)};
-    $("irc-modes").textContent = "";
-    if (g.mv.mv) $("irc-modes").append(g.mv.mv.node);
-  }
-  const mv = g.mv.mv;
-  box.append(irCompareChart(s, keys.filter((k) => !cmp.hidden.has(k)), mv));
+  box.append(irCompareChart(s, keys.filter((k) => !cmp.hidden.has(k))));
   box.append(el("p", {class: "note"}, "Each spectrum is normalised to its own strongest band (= 1). Absolute intensities (km/mol) " +
-    "differ between engines — OrbMol's latent charges are small, so its raw |dμ/dQ|² is much lower — so the normalised spectra are what is compared."));
-  box.append(compareTables(s, mv));
+    "differ between engines — OrbMol's latent charges are small, so its raw |dμ/dQ|² is much lower — so the normalised spectra are what is compared. " +
+    "Click a band or a table row to animate that engine's mode in the 3D viewer."));
+  box.append(compareTables(s));
   const dl = el("div", {class: "dl"});
   dl.append(el("button", {type: "button", class: "ghost", onclick: () => downloadUrl(`/api/compare/${g.id}/spectrum.csv`, "ir_compare_spectra.csv")},
     "Combined spectra (CSV)"));
@@ -253,7 +247,18 @@ function localPeaks(y, minH = 0.2) {
   return out.sort((a, b) => y[b] - y[a]);
 }
 
-function irCompareChart(s, visible, mv) {
+/* Animate mode i of a comparison series in the top 3D viewer (its own geometry). */
+function animateCompareMode(key, i) {
+  const r = cmp.ir && cmp.ir.results[key];
+  if (!r || !r.displacements) { log(`${seriesLabel(key)}: result not loaded yet`, "err"); return; }
+  cmp.sel = {key, mode: i};
+  showMode(r, i, seriesLabel(key));
+  document.querySelectorAll("#ir-compare tr.sel").forEach((row) => row.classList.remove("sel"));
+  const row = document.querySelector(`#ir-compare tr[data-key="${CSS.escape(key)}"][data-mode="${i}"]`);
+  if (row) row.classList.add("sel");
+}
+
+function irCompareChart(s, visible) {
   const W = 760, H = cmp.stacked ? 360 : 300, m = {l: 44, r: 16, t: 24, b: 38};
   const xs = s.combined.x, series = s.combined.series;
   const xmax = xs[xs.length - 1], xmin = 0, dx = xs[1] - xs[0];
@@ -418,18 +423,29 @@ function irCompareChart(s, visible, mv) {
     const j0 = cur === null ? Math.round(1700 / dx) : cur;
     show(j0 + (ev.key === "ArrowLeft" ? 1 : -1) * Math.round(stepCm / dx));   // left = higher wavenumber
   });
+  // click: the series whose curve (or stick top) is nearest the pointer at that wavenumber, then its nearest mode
   hit.addEventListener("click", (ev) => {
-    if (!mv || !mv.current()) return;
-    const c = s.children.find((x) => x.job_id === mv.current());
-    if (!c || !visible.includes(c.key)) return;
-    const nm = nearestMode(c, xs[toIndex(ev)]);
-    if (nm >= 0) mv.select(c.job_id, nm);
+    const j = Math.max(0, Math.min(xs.length - 1, toIndex(ev)));
+    const pt = svg.createSVGPoint();
+    pt.x = ev.clientX; pt.y = ev.clientY;
+    const py = pt.matrixTransform(svg.getScreenCTM().inverse()).y;
+    let best = null;
+    for (const k of visible) {
+      const c = byKey[k];
+      if (!c || !c.frequencies) continue;
+      const nm = nearestMode(c, xs[j]);
+      if (nm < 0) continue;
+      let dy = Math.abs(screen[k][j] - py);
+      if (cmp.sticks && c.intensity) dy = Math.min(dy, Math.abs(Y(base(k) + c.intensity[nm]) - py));
+      if (!best || dy < best.dy) best = {k, nm, dy};
+    }
+    if (best) animateCompareMode(best.k, best.nm);
   });
   wrap.append(svg);
   return wrap;
 }
 
-function compareTables(s, mv) {
+function compareTables(s) {
   const grid = el("div", {class: "cmp-tables"});
   for (const c of s.children) {
     const card = el("div", {class: "mtable"});
@@ -448,20 +464,11 @@ function compareTables(s, mv) {
     if (!c.top_modes.length) { card.append(el("p", {class: "note"}, "no intensities")); grid.append(card); continue; }
     const tbody = el("tbody");
     for (const t of c.top_modes) {
-      const tr = el("tr", {tabindex: "0", title: "click to animate this mode"},
+      const sel = cmp.sel && cmp.sel.key === c.key && cmp.sel.mode === t.mode - 1;
+      const tr = el("tr", {tabindex: "0", title: "click to animate this mode in the 3D viewer", "data-key": c.key, "data-mode": String(t.mode - 1),
+                           class: sel ? "sel" : ""},
         el("td", {}, t.mode), el("td", {}, fmt(t.frequency, 1)), el("td", {}, fmt(t.intensity, 3)));
-      const go = () => {
-        grid.querySelectorAll("tr.sel").forEach((r) => r.classList.remove("sel"));
-        tr.classList.add("sel");
-        if (mv) mv.select(c.job_id, t.mode - 1);
-        else {
-          const r = cmp.ir && cmp.ir.results[c.key];
-          if (r) {
-            showStructure({symbols: r.symbols, pos: r.pos, charges: null, title: `${seriesLabel(c.key)} IR geometry`});
-            animateMode(r.displacements[t.mode - 1], `${seriesLabel(c.key)} · mode ${t.mode} · ${fmt(t.frequency, 1)} cm⁻¹`);
-          }
-        }
-      };
+      const go = () => animateCompareMode(c.key, t.mode - 1);
       tr.addEventListener("click", go);
       tr.addEventListener("keydown", (ev) => { if (ev.key === "Enter") go(); });
       tbody.append(tr);
@@ -470,45 +477,6 @@ function compareTables(s, mv) {
     grid.append(card);
   }
   return grid;
-}
-
-/* ---------------- aseview normal-mode panel ---------------- */
-/* items: [{label, jobId, n}] -> {node, select(jobId, modeIndex), current()} or null without aseview */
-function modesViewer(items) {
-  if (!state.viewers || !state.viewers.aseview || !items.length) return null;
-  const node = el("div", {class: "aseview-panel"});
-  const head = el("div", {class: "row tight"});
-  let jobId = items[0].jobId, loaded = false, pending = null;
-  const sel = el("select", {"aria-label": "Engine whose modes are animated"});
-  for (const it of items) sel.append(el("option", {value: it.jobId}, it.label));
-  const caption = el("span", {class: "note"});
-  if (items.length > 1) head.append(el("label", {}, "Animate modes of", sel));
-  head.append(caption);
-  const frame = el("iframe", {class: "aseview", title: "normal-mode viewer (aseview)", loading: "lazy"});
-  const load = (id, mode) => {
-    jobId = id; loaded = false; pending = null;
-    sel.value = id;
-    frame.src = `/api/jobs/${id}/modes.html?mode=${mode}`;
-    caption.textContent = `mode ${mode + 1}`;
-  };
-  frame.addEventListener("load", () => {
-    loaded = true;
-    if (pending !== null) { frame.contentWindow.postMessage({type: "setSettings", settings: {modeIndex: pending}}, "*"); pending = null; }
-  });
-  sel.addEventListener("change", () => load(sel.value, 0));
-  node.append(head, frame, el("p", {class: "note"}, "aseview NormalViewer · drag to rotate · amplitude 0.6 Å for the largest atomic displacement"));
-  load(jobId, 0);
-  return {
-    node,
-    current: () => jobId,
-    select(id, mode) {
-      const it = items.find((x) => x.jobId === id);
-      caption.textContent = `${it ? it.label : ""} mode ${mode + 1}`;
-      if (id !== jobId) { load(id, mode); caption.textContent = `${it ? it.label : ""} mode ${mode + 1}`; return; }
-      if (loaded) frame.contentWindow.postMessage({type: "setSettings", settings: {modeIndex: mode}}, "*");
-      else pending = mode;
-    },
-  };
 }
 
 /* ---------------- optimisation comparison ---------------- */

@@ -22,7 +22,7 @@ from .jobs import EngineProbe, JobManager
 
 STATIC = Path(__file__).resolve().parent / "static"
 MAX_BODY = 4 * 1024 * 1024
-_JOB_RE = re.compile(r"^/api/jobs/([0-9a-f]{16})(/events|/cancel|/modes\.html)?$")
+_JOB_RE = re.compile(r"^/api/jobs/([0-9a-f]{16})(/events|/cancel)?$")
 _GROUP_RE = re.compile(r"^/api/compare/([0-9a-f]{16})(/cancel|/spectrum\.csv|/modes\.csv|/overlay\.html)?$")
 # aseview pages carry their own inline script bundle; they may only be framed by our page.
 VIEWER_CSP = ("default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; "
@@ -134,8 +134,6 @@ class Handler(BaseHTTPRequestHandler):
         m = _JOB_RE.match(path)
         if m and m.group(2) == "/events":
             return self._sse(m.group(1), query)
-        if m and m.group(2) == "/modes.html":
-            return self._modes_html(m.group(1), query)
         g = _GROUP_RE.match(path)
         if g:
             return self._group_get(g.group(1), g.group(2), query)
@@ -201,7 +199,13 @@ class Handler(BaseHTTPRequestHandler):
             info["shellff_supported"] = not bad
             if bad:
                 info["notes"].append(f"shellff cannot treat {', '.join(bad)} (supported: H, Li, B, C, N, O, F, "
-                                     "Na, P, S, Cl, K, Br); use Mena or OrbMol for IR")
+                                     "Na, P, S, Cl, K, Br); use Mena, OrbMol or AIMNet2 for IR")
+            from .engines.aimnet2 import SUPPORTED_TEXT, unsupported
+
+            bad = unsupported(parsed["z"])
+            info["aimnet2_supported"] = not bad
+            if bad:
+                info["notes"].append(f"aimnet2 cannot treat {', '.join(bad)} (supported: {SUPPORTED_TEXT})")
             return self._json(info)
         m = _JOB_RE.match(path)
         if m and m.group(2) == "/cancel":
@@ -240,7 +244,7 @@ class Handler(BaseHTTPRequestHandler):
             extra["X-Frame-Options"] = "DENY"
         self._send(200, target.read_bytes(), ctype, extra)
 
-    # ---------- comparison groups & aseview pages ----------
+    # ---------- comparison groups & the aseview overlay page ----------
     def _viewer_html(self, html: str):
         self._send(200, html.encode("utf-8"), "text/html; charset=utf-8",
                    {"Content-Security-Policy": VIEWER_CSP, "X-Frame-Options": "SAMEORIGIN"})
@@ -249,26 +253,6 @@ class Handler(BaseHTTPRequestHandler):
         safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
         self._send(200, text.encode("utf-8"), "text/csv; charset=utf-8",
                    {"Content-Disposition": f'attachment; filename="{safe}"'})
-
-    def _modes_html(self, job_id: str, query: dict):
-        job = self.app.jobs.get(job_id)
-        if job is None:
-            return self._error(404, "no such job")
-        r = job.result
-        if not r or r.get("task") != "ir" or r.get("displacements") is None:
-            return self._error(409, "job has no IR result")
-        if structview.version() is None:
-            return self._error(501, "aseview is not installed")
-        try:
-            mode = int((query.get("mode") or ["0"])[0])
-        except ValueError:
-            mode = 0
-        try:
-            html = structview.normal_modes_html(r["symbols"], r["pos"], r["displacements"], r["frequencies"],
-                                                mode_index=mode, title=f"{r.get('engine')} normal modes")
-        except (ValueError, TypeError, ImportError) as exc:
-            return self._error(500, f"aseview: {exc}")
-        return self._viewer_html(html)
 
     def _group_get(self, group_id: str, what: str | None, query: dict):
         group = self.app.jobs.get_group(group_id)

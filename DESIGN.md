@@ -9,23 +9,32 @@ A local web playground: the user runs one command, a small Python server starts 
    harness's Rust placement (`qdock_lite_place_auto`) and iterative growth, relaxed with our
    force field **shellff** (released table `2026.12.1`). No PyTorch in this path.
 2. **Geometry optimisation** with shellff (Rust L-BFGS), charges re-solved every step.
-3. **IR spectrum** of a structure or cluster with one of three engines:
+3. **IR spectrum** of a structure or cluster with one of four engines:
    - `shellff` (Rust): dipole = sum q_i r_i + sum mu_i (charges and induced dipoles re-solved);
    - `mena` (Mena-LAM through the `mena-lab` package): its dipole / atomic charges;
-   - `orbmol` (OrbMol v2 through `orb-models`): its latent atomic charges, dipole = sum q_i r_i.
+   - `orbmol` (OrbMol v2 through `orb-models`): its latent atomic charges, dipole = sum q_i r_i;
+   - `aimnet2` (AIMNet2 `aimnet2-wb97m-d3` through `aimnet` 0.2.0, the official four-member ensemble,
+     mean energy / forces / charges): dipole = sum q_i (r_i - R_com); H, B, C, N, O, F, Si, P, S, Cl,
+     As, Se, Br, I only, closed shell (multiplicity 1). Members are evaluated with fresh inputs every
+     call (no cached ASE results), in float64.
    Hessian by central finite differences of forces; dipole derivatives by central finite
    differences of the dipole; translations/rotations projected out; intensities
    |d mu / d Q|^2 **normalised to max = 1**; Lorentzian-broadened spectrum.
 4. **Engine comparison** (`compare.py`, `jobs.Group`): one spec -> one child job per engine (and
    per bare solute), run sequentially in their own interpreters; unavailable engines become failed
-   children. IR: combined spectra on one grid (each normalised to max 1), top-10 modes, RMSD of
+   children, and so does an engine that cannot treat an element of the structure (checked in the
+   server before a worker starts: `aimnet2: unsupported element Na`). IR: combined spectra on one grid (each normalised to max 1), top-10 modes, RMSD of
    each engine's pre-optimised geometry to the input. Optimise: pairwise Kabsch RMSD (heavy / all).
    Partial Hessian (PHVA) for clusters: solute (fragment of atom 0) + fragments within a cutoff.
-   Engine colours are fixed (dataviz palette slots 1-3: shellff blue, mena orange, orbmol aqua).
-5. **aseview pages** (`structview.py`, optional, user's package from github.com/kangmg/aseview):
-   OverlayViewer for optimised structures and NormalViewer for IR modes, structure-only look
-   (chrome minimal, no axis/cell, cinematic, black); served by the server with their own CSP and
-   framed by the page; mode selection by postMessage `setSettings {modeIndex}`.
+   Engine colours are fixed (dataviz palette slots 1-3: shellff blue, mena orange, orbmol aqua; aimnet2
+   plum #c434a0 / #bd2d9a, because the palette's slot 4 (yellow) fails the all-pairs gates next to
+   orange; the four validate all-pairs on #ffffff, #1b1c1f and #000000).
+   Normal modes of any series (each engine, each bare solute) are animated in the page's single 3D
+   viewer (3Dmol) at that series' own geometry, from a mode-table row or a click on a band.
+5. **aseview overlay** (`structview.py`, optional, user's package from github.com/kangmg/aseview):
+   OverlayViewer for the optimised structures of an optimisation comparison, structure-only look
+   (chrome minimal, no axis/cell, cinematic, black); served by the server with its own CSP and
+   framed by the page. (No aseview normal-mode page: modes are animated in the top 3D viewer.)
 6. Not in scope: ORION/NEP (model file not available), MLIP-based microsolvation, ORCA, xtb.
 
 Sources: Rust code is extracted from github.com/kangmg/multi-step-reactions-harness
@@ -40,10 +49,10 @@ crates/msp-core/            Rust crate (pyo3 extension module `msp_core`, built 
 python/microsolvation_playground/
     server.py               stdlib ThreadingHTTPServer, JSON API, Server-Sent Events
     jobs.py, worker.py      one subprocess per job, JSON-lines events
-    engines/                shellff.py, mena.py, orbmol.py  (common Engine interface)
+    engines/                shellff.py, mena.py, orbmol.py, aimnet2.py  (common Engine interface)
     ir.py                   finite-difference IR (full or partial Hessian), engine-agnostic
     compare.py              engine-comparison groups: child specs, summaries, CSV, RMSD
-    structview.py           aseview overlay / normal-mode pages (optional)
+    structview.py           aseview overlay page (optional)
     data/                   shellff table JSON, solvent catalog JSON
     static/                 index.html, js/, css/ (own design; 3D viewer)
 tests/
@@ -73,7 +82,7 @@ c = msp_core.microsolvate(solute_z, solute_pos, solute_charge, solvent_z, solven
 
 ```python
 class Engine:
-    name: str                                   # "shellff" | "mena" | "orbmol"
+    name: str                                   # "shellff" | "mena" | "orbmol" | "aimnet2"
     def setup(self, z, pos, charge=0, spin=1, fragment_ids=None, formal_charges=None): ...
     def compute(self, pos) -> dict              # energy, forces, dipole (3,), charges (N,) or None
 ```

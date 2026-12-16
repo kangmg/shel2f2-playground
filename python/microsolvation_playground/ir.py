@@ -6,6 +6,10 @@ Translations and rotations are removed exactly by working in the orthonormal com
 the (mass-weighted) translation/rotation space, which gives 3N-6 modes (3N-5 when linear).
 Intensities are |d mu / d Q|^2 with Q the mass-weighted normal coordinate, reported in km/mol
 and normalised so that the strongest real mode is 1.
+
+Partial Hessian (PHVA, ``active`` atom indices): only the active atoms are displaced; the other
+atoms stay fixed, so the mass-weighted active block is diagonalised as is (3k modes, no
+translation/rotation projection) and the fixed atoms get zero displacement in every mode.
 """
 from __future__ import annotations
 
@@ -60,19 +64,33 @@ def internal_basis(pos: np.ndarray, m: np.ndarray) -> np.ndarray:
     return v[:, w > 0.5]
 
 
+def active_coords(active, n_atoms: int) -> np.ndarray:
+    """Cartesian coordinate indices (3k,) of the active atoms; all 3N when ``active`` is None."""
+    if active is None:
+        return np.arange(3 * n_atoms)
+    a = np.asarray(active, dtype=np.int64)
+    return (3 * a[:, None] + np.arange(3)[None, :]).ravel()
+
+
 def finite_difference(compute: Callable[[np.ndarray], dict], pos: np.ndarray, step: float = 0.01,
                       progress: Callable[[int, int], None] | None = None,
-                      cancelled: Callable[[], bool] | None = None) -> tuple[np.ndarray, np.ndarray | None, dict]:
-    """Return (hessian (3N,3N) eV/A^2, dipole derivative (3,3N) e or None, reference result)."""
+                      cancelled: Callable[[], bool] | None = None,
+                      active=None) -> tuple[np.ndarray, np.ndarray | None, dict]:
+    """Return (hessian eV/A^2, dipole derivative e or None, reference result).
+
+    Full: (3N, 3N) and (3, 3N). With ``active`` atom indices: the (3k, 3k) block of the active
+    coordinates and (3, 3k); only those coordinates are displaced (6k force calls).
+    """
     pos = np.asarray(pos, dtype=np.float64)
-    n3 = pos.size
+    coords = active_coords(active, len(pos))
+    n3 = len(coords)
     ref = compute(pos.copy())
     hess = np.zeros((n3, n3))
     dmu = np.zeros((3, n3))
     has_dip = ref.get("dipole") is not None
     total = 2 * n3
     done = 0
-    for k in range(n3):
+    for col, k in enumerate(coords):
         res = []
         for sgn in (1.0, -1.0):
             if cancelled is not None and cancelled():
@@ -84,35 +102,68 @@ def finite_difference(compute: Callable[[np.ndarray], dict], pos: np.ndarray, st
             done += 1
             if progress is not None:
                 progress(done, total)
-        fp = np.asarray(res[0]["forces"], dtype=np.float64).ravel()
-        fm = np.asarray(res[1]["forces"], dtype=np.float64).ravel()
-        hess[:, k] = -(fp - fm) / (2.0 * step)
+        fp = np.asarray(res[0]["forces"], dtype=np.float64).ravel()[coords]
+        fm = np.asarray(res[1]["forces"], dtype=np.float64).ravel()[coords]
+        hess[:, col] = -(fp - fm) / (2.0 * step)
         if has_dip and res[0].get("dipole") is not None and res[1].get("dipole") is not None:
-            dmu[:, k] = (np.asarray(res[0]["dipole"]) - np.asarray(res[1]["dipole"])) / (2.0 * step)
+            dmu[:, col] = (np.asarray(res[0]["dipole"]) - np.asarray(res[1]["dipole"])) / (2.0 * step)
         else:
             has_dip = False
     hess = 0.5 * (hess + hess.T)
     return hess, (dmu if has_dip else None), ref
 
 
-def normal_modes(hess: np.ndarray, z, pos: np.ndarray, dmu: np.ndarray | None = None) -> dict:
-    """Frequencies (cm^-1, imaginary as negative), Cartesian mode vectors and IR intensities."""
+def cartesian_modes(modes_mw: np.ndarray, masses, active=None, n_atoms: int | None = None,
+                    norm: str = "unit") -> np.ndarray:
+    """Mass-weighted eigenvectors (3k, nmode) -> Cartesian displacements (nmode, N, 3).
+
+    Each atom's block is divided by sqrt(m_i); fixed (inactive) atoms get zero. ``norm``: "unit"
+    (each mode has unit Cartesian norm) or "max" (largest atomic displacement = 1, the convention
+    aseview's ``amplitude`` setting expects: amplitude = largest atom displacement in A).
+    """
+    m = np.asarray(masses, dtype=np.float64)
+    n = len(m) if n_atoms is None else int(n_atoms)
+    coords = active_coords(active, n)
+    m3 = np.repeat(m, 3)[coords]
+    cart = np.zeros((modes_mw.shape[1], 3 * n))
+    cart[:, coords] = (modes_mw / np.sqrt(m3)[:, None]).T
+    disp = cart.reshape(-1, n, 3)
+    if norm == "unit":
+        s = np.linalg.norm(disp.reshape(len(disp), -1), axis=1)
+    elif norm == "max":
+        s = np.linalg.norm(disp, axis=2).max(axis=1) if n else np.zeros(len(disp))
+    else:
+        raise ValueError(f"norm must be 'unit' or 'max', got {norm!r}")
+    return disp / np.where(s > 0, s, 1.0)[:, None, None]
+
+
+def normal_modes(hess: np.ndarray, z, pos: np.ndarray, dmu: np.ndarray | None = None, active=None) -> dict:
+    """Frequencies (cm^-1, imaginary as negative), Cartesian mode vectors and IR intensities.
+
+    With ``active`` (partial Hessian) ``hess``/``dmu`` are the active blocks; no T/R projection.
+    """
     pos = np.asarray(pos, dtype=np.float64)
     m = chem.masses(z)
-    m3 = np.repeat(m, 3)
+    coords = active_coords(active, len(pos))
+    m3 = np.repeat(m, 3)[coords]
     inv_sm = 1.0 / np.sqrt(m3)
     hmw = hess * inv_sm[:, None] * inv_sm[None, :]
-    d = internal_basis(pos, m)
+    hmw = 0.5 * (hmw + hmw.T)
+    if active is None:
+        d = internal_basis(pos, m)
+        linear = d.shape[1] == 3 * len(pos) - 5
+    else:
+        d = np.eye(len(coords))
+        linear = False
     h_int = d.T @ hmw @ d
     h_int = 0.5 * (h_int + h_int.T)
     lam, u = np.linalg.eigh(h_int)
-    lmw = d @ u                                     # mass-weighted normal modes (3N, nmode), orthonormal
+    lmw = d @ u                                     # mass-weighted normal modes (3k, nmode), orthonormal
     freqs = np.sign(lam) * np.sqrt(np.abs(lam)) * EV_A2_AMU_TO_CM1
-    cart = lmw * inv_sm[:, None]                    # dx/dQ, A per (amu^1/2 A)
-    out = {"frequencies": freqs, "eigenvalues": lam, "modes_mw": lmw, "linear": d.shape[1] == 3 * len(pos) - 5}
-    disp = cart.T.reshape(-1, len(pos), 3)
-    norms = np.linalg.norm(disp.reshape(len(disp), -1), axis=1)
-    out["displacements"] = disp / np.where(norms > 0, norms, 1.0)[:, None, None]
+    cart = lmw * inv_sm[:, None]                    # dx/dQ, A per (amu^1/2 A), active coordinates
+    out = {"frequencies": freqs, "eigenvalues": lam, "modes_mw": lmw, "linear": linear}
+    norms = np.linalg.norm(cart, axis=0)
+    out["displacements"] = cartesian_modes(lmw, m, active=active, n_atoms=len(pos), norm="unit")
     out["reduced_masses"] = 1.0 / np.where(norms > 0, norms ** 2, np.inf)
     if dmu is not None:
         dmu_dq = dmu @ cart                         # (3, nmode), e / amu^1/2
@@ -151,13 +202,21 @@ def lorentzian_spectrum(freqs, intensities, fwhm: float = 10.0, x_min: float | N
 
 
 def ir_spectrum(compute: Callable[[np.ndarray], dict], z, pos, step: float = 0.01, fwhm: float = 10.0,
-                progress=None, cancelled=None, x_max: float | None = None) -> dict:
-    """Full pipeline; returns a JSON-ready dict."""
+                progress=None, cancelled=None, x_max: float | None = None, active=None) -> dict:
+    """Full pipeline; returns a JSON-ready dict. ``active``: atom indices for a partial Hessian."""
     pos = np.asarray(pos, dtype=np.float64)
-    hess, dmu, ref = finite_difference(compute, pos, step=step, progress=progress, cancelled=cancelled)
-    nm = normal_modes(hess, z, pos, dmu)
+    if active is not None:
+        active = np.unique(np.asarray(active, dtype=np.int64))
+        if len(active) == len(pos):
+            active = None
+    hess, dmu, ref = finite_difference(compute, pos, step=step, progress=progress, cancelled=cancelled,
+                                       active=active)
+    nm = normal_modes(hess, z, pos, dmu, active=active)
     freqs = nm["frequencies"]
     out = {
+        "hessian": "full" if active is None else "partial",
+        "active_atoms": None if active is None else active.tolist(),
+        "n_force_calls": 2 * len(active_coords(active, len(pos))),
         "n_atoms": len(pos),
         "linear": bool(nm["linear"]),
         "n_modes": int(len(freqs)),

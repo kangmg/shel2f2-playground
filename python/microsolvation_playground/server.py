@@ -17,12 +17,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, chem, solvents
+from . import __version__, chem, compare, solvents, structview
 from .jobs import EngineProbe, JobManager
 
 STATIC = Path(__file__).resolve().parent / "static"
 MAX_BODY = 4 * 1024 * 1024
-_JOB_RE = re.compile(r"^/api/jobs/([0-9a-f]{16})(/events|/cancel)?$")
+_JOB_RE = re.compile(r"^/api/jobs/([0-9a-f]{16})(/events|/cancel|/modes\.html)?$")
+_GROUP_RE = re.compile(r"^/api/compare/([0-9a-f]{16})(/cancel|/spectrum\.csv|/modes\.csv|/overlay\.html)?$")
+# aseview pages carry their own inline script bundle; they may only be framed by our page.
+VIEWER_CSP = ("default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; "
+              "img-src data: blob:; worker-src blob:; connect-src 'none'; frame-ancestors 'self'; base-uri 'none'")
 
 
 class App:
@@ -111,7 +115,10 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path, query = url.path, parse_qs(url.query)
         if path == "/api/engines":
-            return self._json(self.app.probe.get(refresh="refresh" in query))
+            info = dict(self.app.probe.get(refresh="refresh" in query))
+            info["viewers"] = {"aseview": structview.version()}
+            info["engine_colors"] = compare.ENGINE_COLORS
+            return self._json(info)
         if path == "/api/solvents":
             return self._json({"solvents": solvents.summary()})
         if path.startswith("/api/solvents/"):
@@ -127,6 +134,11 @@ class Handler(BaseHTTPRequestHandler):
         m = _JOB_RE.match(path)
         if m and m.group(2) == "/events":
             return self._sse(m.group(1), query)
+        if m and m.group(2) == "/modes.html":
+            return self._modes_html(m.group(1), query)
+        g = _GROUP_RE.match(path)
+        if g:
+            return self._group_get(g.group(1), g.group(2), query)
         if m and m.group(2) is None:
             job = self.app.jobs.get(m.group(1))
             if job is None:
@@ -150,12 +162,36 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._error(400, str(exc))
             return self._json({"id": job.id, "state": job.state}, 201)
+        if path == "/api/compare":
+            try:
+                group = self.app.jobs.submit_group(body)
+            except ValueError as exc:
+                return self._error(400, str(exc))
+            return self._json({"id": group.id, "task": group.task,
+                               "jobs": [{"key": c["key"], "engine": c["engine"], "variant": c["variant"],
+                                         "id": c["job"].id, "state": c["job"].state} for c in group.children]},
+                              201)
+        g = _GROUP_RE.match(path)
+        if g and g.group(2) == "/cancel":
+            if not self.app.jobs.cancel_group(g.group(1)):
+                return self._error(404, "no such comparison")
+            return self._json({"ok": True})
         if path == "/api/structure":
             try:
                 parsed = chem.parse_xyz(str(body.get("text", "")))
                 charge = int(body.get("charge", parsed.get("charge", 0)) or 0)
                 spin = body.get("spin") or parsed.get("spin")
                 info = chem.describe(parsed["z"], parsed["pos"], charge, int(spin) if spin else None)
+                frag = body.get("fragment_ids")
+                if frag is not None and len(frag) != len(parsed["z"]):
+                    frag = None
+                cutoff = float(body.get("shell_cutoff", 3.5))
+                solute = chem.solute_mask(parsed["z"], parsed["pos"], frag)
+                shell = chem.shell_atoms(parsed["z"], parsed["pos"], frag, cutoff)
+                info["hessian_estimate"] = {"solute_atoms": int(solute.sum()), "shell_atoms": int(len(shell)),
+                                            "shell_cutoff": cutoff, "has_solvent": bool(not solute.all()),
+                                            "full_force_calls": 6 * len(parsed["z"]),
+                                            "partial_force_calls": 6 * int(len(shell))}
             except (chem.StructureError, ValueError, TypeError) as exc:
                 return self._error(400, str(exc))
             info["comment"] = parsed["comment"]
@@ -203,6 +239,68 @@ class Handler(BaseHTTPRequestHandler):
                 "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
             extra["X-Frame-Options"] = "DENY"
         self._send(200, target.read_bytes(), ctype, extra)
+
+    # ---------- comparison groups & aseview pages ----------
+    def _viewer_html(self, html: str):
+        self._send(200, html.encode("utf-8"), "text/html; charset=utf-8",
+                   {"Content-Security-Policy": VIEWER_CSP, "X-Frame-Options": "SAMEORIGIN"})
+
+    def _csv(self, text: str, name: str):
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+        self._send(200, text.encode("utf-8"), "text/csv; charset=utf-8",
+                   {"Content-Disposition": f'attachment; filename="{safe}"'})
+
+    def _modes_html(self, job_id: str, query: dict):
+        job = self.app.jobs.get(job_id)
+        if job is None:
+            return self._error(404, "no such job")
+        r = job.result
+        if not r or r.get("task") != "ir" or r.get("displacements") is None:
+            return self._error(409, "job has no IR result")
+        if structview.version() is None:
+            return self._error(501, "aseview is not installed")
+        try:
+            mode = int((query.get("mode") or ["0"])[0])
+        except ValueError:
+            mode = 0
+        try:
+            html = structview.normal_modes_html(r["symbols"], r["pos"], r["displacements"], r["frequencies"],
+                                                mode_index=mode, title=f"{r.get('engine')} normal modes")
+        except (ValueError, TypeError, ImportError) as exc:
+            return self._error(500, f"aseview: {exc}")
+        return self._viewer_html(html)
+
+    def _group_get(self, group_id: str, what: str | None, query: dict):
+        group = self.app.jobs.get_group(group_id)
+        if group is None:
+            return self._error(404, "no such comparison")
+        if what is None:
+            return self._json(compare.group_summary(group, include_spectra="nospectra" not in query))
+        if what == "/spectrum.csv":
+            if group.task != "ir":
+                return self._error(409, "not an IR comparison")
+            combined = compare.group_summary(group)["combined"]
+            if not combined["series"]:
+                return self._error(409, "no finished spectra yet")
+            return self._csv(compare.combined_csv(combined), "ir_compare_spectra.csv")
+        if what == "/modes.csv":
+            key = (query.get("key") or [""])[0]
+            child = next((c for c in group.children if c["key"] == key), None)
+            if child is None or not child["job"].result:
+                return self._error(404, "no finished result for that engine")
+            return self._csv(compare.modes_csv(child["job"].result), f"ir_{key}_modes.csv")
+        if what == "/overlay.html":
+            if structview.version() is None:
+                return self._error(501, "aseview is not installed")
+            frames = compare.overlay_frames(group, include_input=(query.get("input") or ["0"])[0] == "1")
+            if not frames:
+                return self._error(409, "no finished structures yet")
+            try:
+                html = structview.overlay_html(frames, title="optimised structures")
+            except (ValueError, TypeError, ImportError) as exc:
+                return self._error(500, f"aseview: {exc}")
+            return self._viewer_html(html)
+        return self._error(404, "not found")
 
     # ---------- SSE ----------
     def _sse(self, job_id: str, query: dict):

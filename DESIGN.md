@@ -16,7 +16,17 @@ A local web playground: the user runs one command, a small Python server starts 
    Hessian by central finite differences of forces; dipole derivatives by central finite
    differences of the dipole; translations/rotations projected out; intensities
    |d mu / d Q|^2 **normalised to max = 1**; Lorentzian-broadened spectrum.
-4. Not in scope: ORION/NEP (model file not available), MLIP-based microsolvation, ORCA, xtb.
+4. **Engine comparison** (`compare.py`, `jobs.Group`): one spec -> one child job per engine (and
+   per bare solute), run sequentially in their own interpreters; unavailable engines become failed
+   children. IR: combined spectra on one grid (each normalised to max 1), top-10 modes, RMSD of
+   each engine's pre-optimised geometry to the input. Optimise: pairwise Kabsch RMSD (heavy / all).
+   Partial Hessian (PHVA) for clusters: solute (fragment of atom 0) + fragments within a cutoff.
+   Engine colours are fixed (dataviz palette slots 1-3: shellff blue, mena orange, orbmol aqua).
+5. **aseview pages** (`structview.py`, optional, user's package from github.com/kangmg/aseview):
+   OverlayViewer for optimised structures and NormalViewer for IR modes, structure-only look
+   (chrome minimal, no axis/cell, cinematic, black); served by the server with their own CSP and
+   framed by the page; mode selection by postMessage `setSettings {modeIndex}`.
+6. Not in scope: ORION/NEP (model file not available), MLIP-based microsolvation, ORCA, xtb.
 
 Sources: Rust code is extracted from github.com/kangmg/multi-step-reactions-harness
 (branch `feat/shellff-ssqe`, `crates/microsolv-core`, `services/microsolv`). The solvent
@@ -31,7 +41,9 @@ python/microsolvation_playground/
     server.py               stdlib ThreadingHTTPServer, JSON API, Server-Sent Events
     jobs.py, worker.py      one subprocess per job, JSON-lines events
     engines/                shellff.py, mena.py, orbmol.py  (common Engine interface)
-    ir.py                   finite-difference IR, engine-agnostic
+    ir.py                   finite-difference IR (full or partial Hessian), engine-agnostic
+    compare.py              engine-comparison groups: child specs, summaries, CSV, RMSD
+    structview.py           aseview overlay / normal-mode pages (optional)
     data/                   shellff table JSON, solvent catalog JSON
     static/                 index.html, js/, css/ (own design; 3D viewer)
 tests/

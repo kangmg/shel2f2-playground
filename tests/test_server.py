@@ -171,3 +171,66 @@ def test_shellff_rejects_unsupported_elements(server):
     ev = sse(server, body["id"])
     msg = [d for k, d in ev if k == "error"][0]["message"]
     assert ev[-1][1]["state"] == "failed" and "does not support Fe" in msg
+
+
+DIMER = ("6\nwater dimer\nO 0 0 0.1173\nH 0 0.7572 -0.4692\nH 0 -0.7572 -0.4692\n"
+         "O 0 0 3.1173\nH 0 0.7572 2.5308\nH 0 -0.7572 2.5308\n")
+HAS_ASEVIEW = importlib.util.find_spec("aseview") is not None
+
+
+def run_group(port, spec):
+    st, body = req(port, "POST", "/api/compare", spec)
+    assert st == 201, body
+    for j in body["jobs"]:
+        sse(port, j["id"])                        # wait for each child to finish
+    st, summ = req(port, "GET", f"/api/compare/{body['id']}")
+    assert st == 200 and summ["state"] == "done"
+    return body, summ
+
+
+def test_toy_ir_compare_unavailable_engine_does_not_block(server):
+    body, summ = run_group(server, {"task": "ir", "structure": {"text": DIMER}, "engines": ["mena", "toy"],
+                                    "params": {"optimize": False, "hessian": "partial", "shell_cutoff": 1.0},
+                                    "bare_solute": True})
+    keys = [c["key"] for c in summ["children"]]
+    assert keys == ["mena", "toy", "mena:solute", "toy:solute"]
+    by = {c["key"]: c for c in summ["children"]}
+    assert by["mena"]["state"] == "failed" and "not available" in by["mena"]["error"]
+    assert by["toy"]["state"] == "done" and by["toy"]["hessian"] == "partial" and by["toy"]["n_force_calls"] == 18
+    assert by["toy"]["n_modes"] == 9 and by["toy:solute"]["n_modes"] == 3
+    assert by["toy"]["rmsd_to_input"]["all"] == pytest.approx(0, abs=1e-6)
+    assert len(by["toy"]["top_modes"]) <= 10 and by["toy"]["color"]["light"].startswith("#")
+    assert set(summ["combined"]["series"]) == {"toy", "toy:solute"}
+    st, csv = req(server, "GET", f"/api/compare/{body['id']}/spectrum.csv")
+    assert st == 200 and csv.decode().splitlines()[0] == "wavenumber_cm-1,toy_normalised,toy_solute_normalised"
+    st, csv = req(server, "GET", f"/api/compare/{body['id']}/modes.csv?key=toy")
+    assert st == 200 and len(csv.decode().splitlines()) == 10
+    assert req(server, "GET", f"/api/compare/{body['id']}/modes.csv?key=mena")[0] == 404
+    assert req(server, "POST", "/api/compare", {"task": "ir", "structure": {"text": DIMER},
+                                                "engines": ["nope"]})[0] == 400
+    assert req(server, "GET", "/api/compare/0123456789abcdef")[0] == 404
+    if HAS_ASEVIEW:
+        toy_job = by["toy"]["job_id"]
+        st, html = req(server, "GET", f"/api/jobs/{toy_job}/modes.html?mode=1")
+        assert st == 200 and b'"chrome":"minimal"' in html.replace(b" ", b"")
+
+
+def test_toy_optimize_compare_rmsd_and_overlay(server):
+    body, summ = run_group(server, {"task": "optimize", "structure": {"text": WATER}, "engines": ["toy", "orbmol"],
+                                    "params": {"fmax": 0.02}})
+    by = {c["key"]: c for c in summ["children"]}
+    assert by["toy"]["state"] == "done" and by["toy"]["converged"] and by["orbmol"]["state"] == "failed"
+    assert summ["rmsd"]["keys"] == ["toy"] and summ["rmsd"]["all"] == [[pytest.approx(0, abs=1e-9)]]
+    st, eng = req(server, "GET", "/api/engines")
+    assert "aseview" in eng["viewers"] and eng["engine_colors"]["mena"]["dark"] == "#e76624"
+    if HAS_ASEVIEW:
+        st, html = req(server, "GET", f"/api/compare/{body['id']}/overlay.html?input=1")
+        assert st == 200 and b"aseview-settings" in html
+    assert req(server, "GET", f"/api/compare/{body['id']}/spectrum.csv")[0] == 409
+
+
+def test_structure_endpoint_hessian_estimate(server):
+    st, body = req(server, "POST", "/api/structure", {"text": DIMER, "shell_cutoff": 1.0})
+    est = body["hessian_estimate"]
+    assert st == 200 and est["solute_atoms"] == 3 and est["shell_atoms"] == 3 and est["has_solvent"]
+    assert est["full_force_calls"] == 36 and est["partial_force_calls"] == 18

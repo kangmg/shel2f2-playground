@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/css/style.css">
 <script src="/vendor/3Dmol-min.js"></script>
 <script src="/js/app.js" defer></script>
+<script src="/js/compare.js" defer></script>
 </head>
 <body>
 <header class="topbar">
@@ -51,8 +52,12 @@
         <button id="run-opt" type="button">Optimise</button>
         <button id="run-solv" type="button">Microsolvate</button>
       </div>
-      <p class="note">Optimisation and microsolvation use shellff (Rust).</p>
+      <p class="note">Microsolvation uses shellff (Rust); optimisation uses shellff unless engines are compared.</p>
       <div class="row">
+        <label class="check"><input id="cmp-mode" type="checkbox"> Compare engines</label>
+      </div>
+      <div id="cmp-box" class="row cmp-engines" hidden></div>
+      <div class="row" id="single-engine-row">
         <label>IR engine <select id="ir-engine"></select></label>
         <label>Device <select id="ir-device"><option>cpu</option></select></label>
       </div>
@@ -61,7 +66,17 @@
         <label>Step (Å) <input id="fd-step" type="number" value="0.01" min="0.001" max="0.05" step="0.001"></label>
       </div>
       <div class="row">
+        <label>Hessian <select id="hess-scope">
+          <option value="auto">auto</option><option value="full">full</option>
+          <option value="partial">solute + first shell</option></select></label>
+        <label>Shell (Å) <input id="shell-cutoff" type="number" value="3.5" min="0" max="10" step="0.1"></label>
+      </div>
+      <p id="hess-est" class="note"></p>
+      <div class="row">
         <label class="check"><input id="pre-opt" type="checkbox" checked> optimise first with the same engine</label>
+      </div>
+      <div class="row">
+        <label class="check"><input id="bare-solute" type="checkbox"> also bare solute (dashed line)</label>
       </div>
       <div class="row buttons">
         <button id="run-ir" type="button">IR spectrum</button>
@@ -100,11 +115,20 @@
         <button role="tab" data-tab="summary" class="active">Summary</button>
         <button role="tab" data-tab="clusters">Clusters</button>
         <button role="tab" data-tab="ir">IR spectrum</button>
+        <button role="tab" data-tab="optcmp">Optimise compare</button>
         <button role="tab" data-tab="downloads">Downloads</button>
       </div>
       <div class="tab" id="tab-summary"><p class="note">Run a job to see results.</p></div>
       <div class="tab" id="tab-clusters" hidden><p class="note">No clusters yet.</p></div>
-      <div class="tab" id="tab-ir" hidden><p class="note">No spectrum yet.</p></div>
+      <div class="tab" id="tab-ir" hidden>
+        <div id="ir-switch" class="seg" role="group" aria-label="IR view" hidden>
+          <button type="button" data-view="single">Single engine</button>
+          <button type="button" data-view="compare">Engine comparison</button>
+        </div>
+        <div id="ir-single"><p class="note">No spectrum yet.</p></div>
+        <div id="ir-compare" hidden></div>
+      </div>
+      <div class="tab" id="tab-optcmp" hidden><p class="note">Tick “Compare engines” and press Optimise, or use a cluster’s “Optimise (compare)”.</p></div>
       <div class="tab" id="tab-downloads" hidden><p class="note">Nothing to download yet.</p></div>
     </div>
   </section>

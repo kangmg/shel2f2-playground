@@ -252,3 +252,23 @@ def describe(z, pos, total_charge: int = 0, spin: int | None = None) -> dict:
         "bonds": bonds(z, pos),
         "notes": notes,
     }
+
+
+def solute_mask(z, pos, fragment_ids=None) -> np.ndarray:
+    """Solute = the fragment that contains atom 0 (microsolvation puts the solute first, fragment 0).
+
+    Without ``fragment_ids`` the covalent fragments are used.
+    """
+    ids = np.asarray(fragment_ids if fragment_ids is not None else fragments(z, pos))
+    return ids == ids[0]
+
+
+def shell_atoms(z, pos, fragment_ids=None, cutoff: float = 3.5) -> np.ndarray:
+    """Indices of the solute plus every other fragment with any atom within ``cutoff`` A of a solute atom."""
+    pos = np.asarray(pos, dtype=np.float64).reshape(-1, 3)
+    ids = np.asarray(fragment_ids if fragment_ids is not None else fragments(z, pos))
+    sol = ids == ids[0]
+    d = np.linalg.norm(pos[:, None, :] - pos[None, sol, :], axis=-1).min(axis=1)
+    near = set(ids[(d <= cutoff) & ~sol].tolist())
+    keep = sol | np.isin(ids, list(near))
+    return np.flatnonzero(keep)

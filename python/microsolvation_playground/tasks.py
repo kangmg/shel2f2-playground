@@ -9,6 +9,7 @@ from . import chem, ir, optim, solvents
 from .engines import get_engine
 
 DEBYE_PER_EA = 4.80320471
+AUTO_FULL_MAX_ATOMS = 40      # hessian="auto": full Hessian up to this many atoms, else solute + first shell
 
 
 class TaskError(RuntimeError):
@@ -234,8 +235,16 @@ def ir_task(spec, emit):
     if not 1e-4 <= step <= 0.05:
         raise TaskError("finite-difference step must be between 0.0001 and 0.05 A")
     n = len(s["z"])
-    emit("log", {"message": f"IR with {eng.name} on {getattr(eng, 'device', 'cpu')}: {6 * n} displaced "
-                            f"evaluations (step {step} A), Lorentzian FWHM {fwhm} cm-1"})
+    scope = params.get("hessian", "auto")
+    if scope not in ("auto", "full", "partial"):
+        raise TaskError("hessian must be auto, full or partial")
+    if scope == "auto":
+        scope = "full" if n <= AUTO_FULL_MAX_ATOMS else "partial"
+    cutoff = float(params.get("shell_cutoff", 3.5))
+    if not 0.0 <= cutoff <= 10.0:
+        raise TaskError("shell_cutoff must be between 0 and 10 A")
+    emit("log", {"message": f"IR with {eng.name} on {getattr(eng, 'device', 'cpu')}: {scope} Hessian "
+                            f"(step {step} A), Lorentzian FWHM {fwhm} cm-1"})
     _setup(eng, s)
     pos = s["pos"]
     opt_info = None
@@ -251,7 +260,15 @@ def ir_task(spec, emit):
             emit("progress", {"stage": "finite differences", "done": done, "total": total,
                               "fraction": base + (1 - base) * done / total})
 
-    res = ir.ir_spectrum(eng.compute, s["z"], pos, step=step, fwhm=fwhm, progress=prog)
+    active = None
+    if scope == "partial":
+        active = chem.shell_atoms(s["z"], pos, s["fragment_ids"], cutoff)
+        emit("log", {"message": f"partial Hessian: {len(active)} of {n} atoms displaced (solute + molecules "
+                                f"within {cutoff} A), {6 * len(active)} force calls"})
+    else:
+        emit("log", {"message": f"full Hessian: {6 * n} force calls"})
+    res = ir.ir_spectrum(eng.compute, s["z"], pos, step=step, fwhm=fwhm, progress=prog, active=active)
+    res["shell_cutoff"] = cutoff if scope == "partial" else None
     r0 = eng.compute(pos)
     res.update(_props(r0))
     res.update(_ref_out(eng, s))

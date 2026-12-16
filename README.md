@@ -8,7 +8,11 @@ page talks to it, and every calculation runs on your own machine.
 - **Geometry optimisation** with shellff (Rust L-BFGS, charges re-solved every step).
 - **IR spectra** by finite differences with one of three engines: `shellff`, Mena-LAM
   (`mena-lab`) or OrbMol v2 (`orb-models`). Intensities |dμ/dQ|² are **normalised so the
-  strongest band is 1**; the plot shows sticks plus a Lorentzian-broadened curve.
+  strongest band is 1**; the plot shows sticks plus a Lorentzian-broadened curve. Full Hessian
+  or a partial Hessian of the solute and its first solvation shell.
+- **Engine comparison** on a molecule or a microsolvated cluster: IR spectra of all three engines
+  overlaid (optionally with the bare solute as dashed lines, to see solvation shifts), and the
+  optimised structures of all three engines overlaid with pairwise RMSDs.
 
 The design and interface contract is in [DESIGN.md](DESIGN.md).
 
@@ -27,7 +31,14 @@ uv venv --python 3.12 .venv-ml
 uv pip install --python .venv-ml/bin/python --index-url https://download.pytorch.org/whl/cpu torch
 uv pip install --python .venv-ml/bin/python orb-models \
     https://github.com/iatecoding/mena-lab/archive/refs/heads/main.zip
+
+# 3. Optional: aseview (structure overlay and normal-mode viewer), from the author's GitHub, main
+#    branch (tested at commit 88837f2, version 1.0.0-beta.1, which has chrome="minimal"); not PyPI
+uv pip install --python .venv/bin/python "aseview @ git+https://github.com/kangmg/aseview@88837f2"
 ```
+
+aseview is only needed in the server environment (`.venv`); the pages are built there, never in
+`.venv-ml`. Without it the page says so and uses its built-in 3Dmol viewer instead.
 
 For an NVIDIA GPU install the CUDA build of torch in `.venv-ml` instead; the page then offers
 `cuda` as a device. The default device is always `cpu`.
@@ -59,8 +70,23 @@ takes the server down; **Cancel** kills the worker.
    total and interaction energies (kcal/mol and eV); click a row to view it, colour atoms by
    charge, or **use as input**.
 3. **IR spectrum** with the chosen engine (optionally optimised first with the same engine).
-   Hover the plot for frequency and intensity; click a mode to animate it.
-4. **Downloads**: XYZ, multi-frame XYZ (trajectory, clusters), spectrum and mode CSV, and the
+   Hover the plot for frequency and intensity; click a mode to animate it (aseview NormalViewer
+   when installed, else 3Dmol). **Hessian**: `full` (auto up to 40 atoms) or `solute + first
+   shell` (partial Hessian: the solute — the fragment of atom 1 — and every solvent molecule with an
+   atom within the cutoff are displaced, the rest stays fixed; 3k modes, no rotation projection,
+   fixed atoms have zero displacement). The force-call count is shown before running.
+4. **Compare engines** (tick it, choose engines; or use a cluster row's *IR (compare engines)* /
+   *Optimise (compare engines)* buttons): one job per engine, run one after another; a failed or
+   missing engine shows its error in place and does not stop the others.
+   - IR: each engine optimises the input first (default), so each spectrum is at that engine's own
+     minimum (the table reports how far it moved, RMSD to the input). One chart, each spectrum
+     normalised to its own max = 1, fixed colours (shellff blue, Mena orange, OrbMol aqua); legend
+     entries toggle series; sticks and stacked (offset) views; hover reads every engine at that
+     wavenumber plus its nearest mode. *also bare solute* adds the isolated solute per engine as a
+     dashed line. Strongest-10 mode tables per engine; combined CSV and per-engine mode CSVs.
+   - Optimise: aseview overlay of the final structures (Kabsch-aligned, optional grey input),
+     table of energy, steps, convergence, fmax, time and pairwise heavy-atom / all-atom RMSD.
+5. **Downloads**: XYZ, multi-frame XYZ (trajectory, clusters), spectrum and mode CSV, and the
    job recipe JSON.
 
 shellff covers H, Li, B, C, N, O, F, Na, P, S, Cl, K, Br. A cluster from microsolvation carries
@@ -76,7 +102,13 @@ so energies match the microsolvation run.
 | POST | `/api/jobs/<id>/cancel` | kill the worker |
 | GET | `/api/solvents`, `/api/solvents/<key>` | catalog |
 | GET | `/api/engines` | availability, interpreter and devices per engine |
-| POST | `/api/structure` | parse XYZ: formula, fragments, formal-charge guess |
+| POST | `/api/structure` | parse XYZ: formula, fragments, formal-charge guess, Hessian force-call estimate |
+| POST | `/api/compare` | `{"task": "ir"\|"optimize", "structure", "params", "engines", "bare_solute"}` → `{"id", "jobs"}` (one child job each) |
+| GET | `/api/compare/<id>` | states, per-engine numbers, combined spectra (IR) or RMSD matrices (optimise) |
+| GET | `/api/compare/<id>/spectrum.csv`, `/modes.csv?key=<engine>` | combined spectra; one engine's modes |
+| GET | `/api/compare/<id>/overlay.html?input=0\|1` | aseview overlay of the optimised structures |
+| POST | `/api/compare/<id>/cancel` | cancel every child |
+| GET | `/api/jobs/<id>/modes.html?mode=<i>` | aseview normal-mode viewer of an IR job |
 
 POST requests need `Content-Type: application/json` and `X-MSP: 1`; the `Host` header must be
 `127.0.0.1:<port>` or `localhost:<port>` and a browser `Origin`, if sent, must be the page's own.
@@ -87,7 +119,8 @@ Job spec examples:
 {"task": "microsolvate", "structure": {"format": "xyz", "text": "...", "charge": -1},
  "params": {"solvent": "water", "n_solvent": 4, "seed": 0, "beam": 4, "n_out": 8}}
 {"task": "ir", "structure": {"format": "xyz", "text": "...", "charge": 0, "spin": 1},
- "params": {"engine": "mena", "device": "cpu", "step": 0.01, "fwhm": 10, "optimize": true, "fmax": 0.01}}
+ "params": {"engine": "mena", "device": "cpu", "step": 0.01, "fwhm": 10, "optimize": true, "fmax": 0.01,
+            "hessian": "auto", "shell_cutoff": 3.5}}
 ```
 
 ## Tests
@@ -98,7 +131,8 @@ Job spec examples:
 
 `tests/test_ir.py` checks the IR code against a harmonic toy engine with exact answers
 (diatomic frequency and intensity, 3N−6 / 3N−5 mode counts, CO2 symmetric stretch IR-inactive,
-rotation invariance, normalisation, Lorentzian width); `tests/test_server.py` starts the server
+rotation invariance, normalisation, Lorentzian width); `tests/test_compare.py` covers the partial
+Hessian, Cartesian modes, RMSD, comparison specs, CSV builders and the aseview pages; `tests/test_server.py` starts the server
 in a thread and runs real worker jobs (toy engine always, shellff when `msp_core` is built).
 
 ## Licences

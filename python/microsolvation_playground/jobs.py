@@ -127,6 +127,8 @@ class Job:
         self.cancelled = False
         self.got_result = False
         self.got_error = False
+        self.result: dict | None = None
+        self.error: str | None = None
         self.stderr_tail: collections.deque = collections.deque(maxlen=60)
 
     def add(self, kind: str, data: dict) -> None:
@@ -147,6 +149,22 @@ class Job:
                 "n_events": len(self.events)}
 
 
+class Group:
+    """An engine comparison: child jobs created up front, run one after another (or in parallel)."""
+
+    def __init__(self, spec: dict, children: list[dict]):
+        self.id = uuid.uuid4().hex[:16]
+        self.spec = spec
+        self.task = spec.get("task", "ir")
+        self.created = time.time()
+        self.children = children          # [{"key", "engine", "variant", "job": Job}]
+        self.cancelled = False
+
+    @property
+    def finished(self) -> bool:
+        return all(c["job"].finished for c in self.children)
+
+
 def job_engine(spec: dict) -> str:
     if spec.get("task") == "microsolvate":
         return "shellff"
@@ -161,6 +179,8 @@ class JobManager:
         self._sem = threading.Semaphore(max_parallel)
         self._lock = threading.Lock()
         self.keep = keep
+        self.groups: dict[str, Group] = {}
+        self._group_order: list[str] = []
 
     def validate(self, spec: dict) -> None:
         if not isinstance(spec, dict):
@@ -193,6 +213,68 @@ class JobManager:
 
     def get(self, job_id: str) -> Job | None:
         return self.jobs.get(job_id)
+
+    # ---------- engine comparison groups ----------
+    def _register(self, job: Job) -> None:
+        with self._lock:
+            self.jobs[job.id] = job
+            self._order.append(job.id)
+
+    def submit_group(self, spec: dict) -> Group:
+        """Validate, create every child job (queued) and start the runner thread.
+
+        An engine that is unavailable becomes a child that has already failed with the reason, so it
+        never blocks the others.
+        """
+        from . import compare
+        from .engines import registry
+
+        items = compare.child_specs(spec, set(registry()))
+        for it in items:
+            self.validate(it["spec"])
+        runs = []
+        for it in items:
+            job = Job(it["spec"])
+            self._register(job)
+            it["job"] = job
+            try:
+                python = self.probe.python_for(it["engine"])
+            except ValueError as exc:
+                job.set_state("queued", task=it["spec"]["task"], engine=it["engine"])
+                job.error = str(exc)
+                job.add("error", {"message": job.error})
+                job.set_state("failed")
+                continue
+            job.set_state("queued", task=it["spec"]["task"], engine=it["engine"])
+            runs.append((job, python))
+        group = Group(spec, items)
+        with self._lock:
+            self.groups[group.id] = group
+            self._group_order.append(group.id)
+            while len(self._group_order) > self.keep:
+                self.groups.pop(self._group_order.pop(0), None)
+        if spec.get("parallel"):
+            for job, python in runs:
+                threading.Thread(target=self._run, args=(job, python), daemon=True).start()
+        else:
+            threading.Thread(target=self._run_sequential, args=(runs,), daemon=True).start()
+        return group
+
+    def _run_sequential(self, runs) -> None:
+        for job, python in runs:
+            self._run(job, python)
+
+    def get_group(self, group_id: str) -> Group | None:
+        return self.groups.get(group_id)
+
+    def cancel_group(self, group_id: str) -> bool:
+        group = self.groups.get(group_id)
+        if group is None:
+            return False
+        group.cancelled = True
+        for c in group.children:
+            self.cancel(c["job"].id)
+        return True
 
     def cancel(self, job_id: str) -> bool:
         job = self.jobs.get(job_id)
@@ -253,8 +335,10 @@ class JobManager:
                     continue
                 if kind == "result":
                     job.got_result = True
+                    job.result = data
                 elif kind == "error":
                     job.got_error = True
+                    job.error = job.error or str(data.get("message", "error"))
                 job.add(kind, data)
             code = job.proc.wait()
             err_thread.join(2.0)
@@ -265,7 +349,8 @@ class JobManager:
             else:
                 if not job.got_error:
                     tail = "\n".join(job.stderr_tail)
-                    job.add("error", {"message": f"worker exited with code {code}", "stderr": tail[-3000:]})
+                    job.error = f"worker exited with code {code}"
+                    job.add("error", {"message": job.error, "stderr": tail[-3000:]})
                 job.set_state("failed", code=code)
 
     @staticmethod

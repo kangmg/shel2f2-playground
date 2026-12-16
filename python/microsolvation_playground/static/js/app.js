@@ -16,6 +16,8 @@ const state = {
   current: null,      // {symbols, pos, charges, fragment_ids, formal_charges, charge, spin, title}
   last: {},           // last results per task
   anim: false,
+  viewers: {},        // {aseview: version | null}
+  estimate: null,     // hessian force-call estimate for the current structure
 };
 
 /* ---------------- API ---------------- */
@@ -147,6 +149,7 @@ async function loadEngines() {
   try {
     const r = await api("/api/engines");
     state.engines = r.engines || [];
+    state.viewers = r.viewers || {};
   } catch (e) { $("engine-status").textContent = `engines: ${e.message}`; return; }
   const box = $("engine-status");
   box.textContent = "";
@@ -154,6 +157,9 @@ async function loadEngines() {
     box.append(el("span", {class: `eng ${e.available ? "on" : ""}`, title: e.available ? `${e.label}\n${e.python}` : e.reason || ""},
       el("span", {class: "dot"}), `${e.name}${e.available ? "" : " (missing)"}`));
   }
+  const av = state.viewers.aseview;
+  box.append(el("span", {class: `eng ${av ? "on" : ""}`, title: av ? `aseview ${av}: overlay and normal-mode viewer` :
+    "aseview not installed: the 3Dmol viewer is used instead (see README)"}, el("span", {class: "dot"}), av ? "aseview" : "aseview (missing)"));
   const sel = $("ir-engine");
   sel.textContent = "";
   for (const e of state.engines) {
@@ -164,6 +170,7 @@ async function loadEngines() {
   const first = state.engines.find((e) => e.available);
   if (first) sel.value = first.name;
   updateDevices();
+  if (typeof buildCompareChecks === "function") buildCompareChecks();
   const shellff = state.engines.find((e) => e.name === "shellff");
   const ok = shellff && shellff.available;
   $("run-opt").disabled = !ok; $("run-solv").disabled = !ok;
@@ -210,8 +217,13 @@ async function checkStructure(quiet = false) {
   const info = $("structure-info");
   info.classList.remove("err");
   try {
+    const prev0 = state.current;
+    const frag = prev0 && prev0.sourceText === $("xyz").value ? prev0.fragment_ids : null;
     const r = await api("/api/structure", {text: $("xyz").value, charge: parseInt($("charge").value || "0", 10),
-                                           spin: parseInt($("spin").value || "1", 10)});
+                                           spin: parseInt($("spin").value || "1", 10),
+                                           fragment_ids: frag || undefined, shell_cutoff: +$("shell-cutoff").value || 3.5});
+    state.estimate = r.hessian_estimate || null;
+    updateEstimate();
     info.textContent = `${r.formula} · ${r.n_atoms} atoms · ${r.n_fragments} fragment(s) · charge ${r.charge >= 0 ? "+" : ""}${r.charge} · multiplicity ${r.spin}` +
       (r.notes.length ? ` · ${r.notes.join("; ")}` : "");
     const prev = state.current;
@@ -225,6 +237,26 @@ async function checkStructure(quiet = false) {
     if (!quiet) log(`structure: ${e.message}`, "err");
     return false;
   }
+}
+function hessianScope() {
+  const v = $("hess-scope").value, est = state.estimate;
+  if (v !== "auto") return v;
+  return est && est.full_force_calls / 6 > 40 ? "partial" : "full";
+}
+function updateEstimate() {
+  const est = state.estimate, box = $("hess-est");
+  if (!est) { box.textContent = ""; return; }
+  const scope = hessianScope();
+  const calls = scope === "partial" ? est.partial_force_calls : est.full_force_calls;
+  const nDisp = calls / 6;
+  box.textContent = `${scope === "partial" ? `solute + first shell: ${nDisp} atoms displaced (solute ${est.solute_atoms}, ` +
+    `cutoff ${est.shell_cutoff} Å)` : `full Hessian: ${nDisp} atoms displaced`} · ${calls} force calls per engine` +
+    ($("pre-opt").checked ? " + pre-optimisation" : "") + (est.has_solvent ? "" : " · single fragment (no solvent)");
+  $("bare-solute").disabled = !est.has_solvent;
+}
+function irParams() {
+  return {fwhm: +$("fwhm").value, step: +$("fd-step").value, optimize: $("pre-opt").checked,
+          hessian: hessianScope(), shell_cutoff: +$("shell-cutoff").value};
 }
 function setInput(text, charge, spin, extra = {}) {
   $("xyz").value = text;
@@ -275,6 +307,14 @@ async function runJob(task, params) {
   on("result", (d) => handleResult(task, spec, d));
   es.onerror = () => { if (state.job && state.job.finished) es.close(); };
 }
+function syncCompareMode() {
+  const on = $("cmp-mode").checked;
+  $("cmp-box").hidden = !on;
+  $("single-engine-row").hidden = on;
+  $("run-sp").hidden = on;
+  $("run-opt").textContent = on ? "Optimise (compare)" : "Optimise";
+  $("run-ir").textContent = on ? "IR (compare engines)" : "IR spectrum";
+}
 function setBar(f) { $("bar").style.width = `${Math.round(Math.max(0, Math.min(1, f)) * 100)}%`; }
 function setJobState(s) {
   const e = $("job-state");
@@ -317,14 +357,15 @@ function handleResult(task, spec, d) {
                      title: `${task} result · ${fmt(d.energy, 5)} eV`}, {keepView: true});
     }
   }
-  if (task === "ir") showIR(d);
+  if (task === "ir") showIR(d, state.job && state.job.id);
   renderDownloads();
 }
 function showClusters(d) {
   const tab = $("tab-clusters");
   tab.textContent = "";
   tab.append(el("p", {class: "note"}, `${d.clusters.length} clusters · ${d.n_solvent} × ${d.solvent} · charge ${d.charge}. ` +
-    "Interaction energy = E(cluster) − E(solute) − Σ E(solvent). Click a row to view; use it as input for IR."));
+    "Interaction energy = E(cluster) − E(solute) − Σ E(solvent). Click a row to view; use it as input, or run the " +
+    "engine comparison (engines ticked under Compare engines; IR settings from the Run card) directly on it."));
   const tbody = el("tbody");
   const best = d.clusters.length ? d.clusters[0].energy : 0;
   d.clusters.forEach((c, i) => {
@@ -332,7 +373,12 @@ function showClusters(d) {
       el("td", {}, `#${c.rank}`), el("td", {}, c.n_atoms), el("td", {}, fmt(c.energy, 4)),
       el("td", {}, fmt((c.energy - best) * EV_TO_KCAL, 2)),
       el("td", {}, fmt(c.interaction_energy * EV_TO_KCAL, 2)), el("td", {}, fmt(c.interaction_energy, 4)),
-      el("td", {}, el("button", {type: "button", class: "ghost", onclick: (ev) => { ev.stopPropagation(); useCluster(c, d); }}, "use as input")));
+      el("td", {class: "actions"},
+        el("button", {type: "button", class: "ghost", onclick: (ev) => { ev.stopPropagation(); useCluster(c, d); }}, "use as input"),
+        el("button", {type: "button", class: "ghost", title: "Use this cluster and compute IR with every ticked engine",
+                      onclick: async (ev) => { ev.stopPropagation(); await useCluster(c, d); runCompare("ir"); }}, "IR (compare engines)"),
+        el("button", {type: "button", class: "ghost", title: "Use this cluster and optimise it with every ticked engine",
+                      onclick: async (ev) => { ev.stopPropagation(); await useCluster(c, d); runCompare("optimize"); }}, "Optimise (compare engines)")));
     const pick = () => {
       tbody.querySelectorAll("tr").forEach((r) => r.classList.remove("sel"));
       tr.classList.add("sel");
@@ -351,25 +397,29 @@ function showClusters(d) {
   switchTab("clusters");
   renderDownloads();
 }
-function useCluster(c, d) {
+async function useCluster(c, d) {
   setInput(c.xyz, d.charge, parseInt($("spin").value || "1", 10),
            {charges: c.charges, fragment_ids: c.fragment_ids, formal_charges: c.formal_charges, ref_pos: c.ref_pos,
             title: `cluster #${c.rank} (input)`});
-  checkStructure(true);
+  await checkStructure(true);
   log(`cluster #${c.rank} is now the input structure`);
 }
 
 /* ---------------- IR plot ---------------- */
-function showIR(d) {
-  const tab = $("tab-ir");
+function showIR(d, jobId) {
+  const tab = $("ir-single");
   tab.textContent = "";
+  state.irSingle = {d, jobId};
+  if (typeof setIRView === "function") setIRView("single");
   if (!d.has_intensities) {
     tab.append(el("p", {class: "note"}, "This engine returned no dipole: frequencies only."));
   }
-  const head = `${d.engine} · ${d.n_modes} modes (${d.linear ? "linear, 3N−5" : "3N−6"})` +
+  const head = `${d.engine} · ${d.n_modes} modes (${d.hessian === "partial" ? `partial Hessian, ${d.active_atoms.length} atoms displaced` : d.linear ? "linear, 3N−5" : "3N−6"})` +
     (d.n_imaginary ? ` · ${d.n_imaginary} imaginary` : "") + ` · FWHM ${d.fwhm} cm⁻¹ · intensities normalised to the strongest band`;
   tab.append(el("p", {class: "note"}, head));
   if (d.has_intensities) tab.append(irPlot(d));
+  const mv = (jobId && typeof modesViewer === "function") ? modesViewer([{label: d.engine, jobId, n: d.n_modes}]) : null;
+  if (mv) tab.append(mv.node);
   const tbody = el("tbody");
   d.frequencies.forEach((f, i) => {
     const tr = el("tr", {tabindex: "0"}, el("td", {}, i + 1), el("td", {}, f < 0 ? `${fmt(-f, 1)}i` : fmt(f, 1)),
@@ -378,7 +428,8 @@ function showIR(d) {
     const go = () => {
       tbody.querySelectorAll("tr").forEach((r) => r.classList.remove("sel"));
       tr.classList.add("sel");
-      animateMode(d.displacements[i], `mode ${i + 1} · ${f < 0 ? `${fmt(-f, 1)}i` : fmt(f, 1)} cm⁻¹`);
+      if (mv) mv.select(jobId, i);
+      else animateMode(d.displacements[i], `mode ${i + 1} · ${f < 0 ? `${fmt(-f, 1)}i` : fmt(f, 1)} cm⁻¹`);
     };
     tr.addEventListener("click", go);
     tr.addEventListener("keydown", (ev) => { if (ev.key === "Enter") go(); });
@@ -387,7 +438,7 @@ function showIR(d) {
   tab.append(el("div", {class: "table-wrap"}, el("table", {},
     el("thead", {}, el("tr", {}, el("th", {}, "mode"), el("th", {}, "ν (cm⁻¹)"), el("th", {}, "I (norm.)"),
       el("th", {}, "I (km/mol)"), el("th", {}, "μ (amu)"))), tbody)));
-  tab.append(el("p", {class: "note"}, "Click a mode to animate it. km/mol values are the engine's raw |dμ/dQ|²; compare engines by the normalised column."));
+  tab.append(el("p", {class: "note"}, `Click a mode${mv ? " or a band" : ""} to animate it${mv ? " in the aseview panel" : ""}. km/mol values are the engine's raw |dμ/dQ|²; compare engines by the normalised column.`));
   switchTab("ir");
 }
 function irPlot(d) {
@@ -400,6 +451,7 @@ function irPlot(d) {
   const svg = document.createElementNS(NS, "svg");
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.setAttribute("class", "plot");
+  svg.style.setProperty("--series-1", `var(--eng-${d.engine}, var(--series-1))`);
   svg.setAttribute("role", "img");
   svg.setAttribute("aria-label", "IR spectrum, normalised intensity against wavenumber");
   const mk = (tag, attrs, parent = svg) => {
@@ -460,7 +512,7 @@ function irPlot(d) {
   });
   hit.addEventListener("pointerleave", () => { tip.hidden = true; cross.setAttribute("x1", -10); cross.setAttribute("x2", -10); if (hl) hl.classList.remove("hl"); });
   hit.addEventListener("click", (ev) => {
-    const rows = $("tab-ir").querySelectorAll("tbody tr");
+    const rows = $("ir-single").querySelectorAll("tbody tr");
     const t = tip.textContent.match(/mode (\d+)/);
     if (t && rows[+t[1] - 1]) rows[+t[1] - 1].click();
   });
@@ -494,6 +546,7 @@ function renderDownloads() {
     add("Modes (CSV)", () => download(`ir_${ir.d.engine}_modes.csv`, "mode,frequency_cm-1,intensity_normalised,intensity_km_mol\n" +
       ir.d.frequencies.map((f, i) => `${i + 1},${f},${ir.d.intensity ? ir.d.intensity[i] : ""},${ir.d.intensity_km_mol ? ir.d.intensity_km_mol[i] : ""}`).join("\n") + "\n", "text/csv"));
   }
+  if (typeof compareDownloads === "function") compareDownloads(add);
   for (const [task, v] of Object.entries(state.last)) {
     add(`Recipe: ${task} (JSON)`, () => download(`recipe_${task}.json`, JSON.stringify(v.spec, null, 2), "application/json"));
   }
@@ -523,18 +576,28 @@ function wire() {
   $("color-charge").addEventListener("change", applyStyle);
   $("stop-anim").addEventListener("click", () => { stopAnimation(); if (state.current) showStructure(state.current, {keepView: true}); });
   document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
-  $("run-opt").addEventListener("click", () => runJob("optimize", {engine: "shellff", fmax: 0.05}));
+  $("run-opt").addEventListener("click", () => {
+    if ($("cmp-mode").checked) runCompare("optimize");
+    else runJob("optimize", {engine: "shellff", fmax: 0.05});
+  });
+  $("cmp-mode").addEventListener("change", syncCompareMode);
+  for (const id of ["hess-scope", "pre-opt"]) $(id).addEventListener("change", updateEstimate);
+  $("shell-cutoff").addEventListener("change", () => checkStructure(true));
   $("run-solv").addEventListener("click", () => {
     if (!$("solvent").value) { log("pick a solvent", "err"); return; }
     runJob("microsolvate", {solvent: $("solvent").value, n_solvent: +$("n-solvent").value, seed: +$("seed").value,
                             beam: +$("beam").value, n_out: 8});
   });
-  $("run-ir").addEventListener("click", () => runJob("ir", {engine: $("ir-engine").value, device: $("ir-device").value,
-    fwhm: +$("fwhm").value, step: +$("fd-step").value, optimize: $("pre-opt").checked}));
+  $("run-ir").addEventListener("click", () => {
+    if ($("cmp-mode").checked) runCompare("ir");
+    else if ($("bare-solute").checked && !$("bare-solute").disabled) runCompare("ir", [$("ir-engine").value]);
+    else runJob("ir", {engine: $("ir-engine").value, device: $("ir-device").value, ...irParams()});
+  });
   $("run-sp").addEventListener("click", () => runJob("singlepoint", {engine: $("ir-engine").value, device: $("ir-device").value}));
   $("cancel").addEventListener("click", async () => {
     if (!state.job) return;
-    try { await api(`/api/jobs/${state.job.id}/cancel`, {}); log("cancel requested"); } catch (e) { log(e.message, "err"); }
+    const path = state.job.group ? `/api/compare/${state.job.group}/cancel` : `/api/jobs/${state.job.id}/cancel`;
+    try { await api(path, {}); log("cancel requested"); } catch (e) { log(e.message, "err"); }
   });
 }
 

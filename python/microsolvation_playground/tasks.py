@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from . import chem, ir, optim, solvents
+from . import chem, ir, md, optim, solvents
 from .engines import get_engine
 
 DEBYE_PER_EA = 4.80320471
@@ -293,4 +293,100 @@ def ir_task(spec, emit):
     return res
 
 
-TASKS = {"singlepoint": singlepoint, "optimize": optimize, "microsolvate": microsolvate, "ir": ir_task}
+def md_ir_task(spec, emit):
+    s = load_structure(spec)
+    params = spec.get("params") or {}
+    eng = _engine(params)
+    steps = int(params.get("steps", 1200))
+    dt_fs = float(params.get("dt_fs", 0.5))
+    temp_k = float(params.get("temp_k", 300.0))
+    fwhm = float(params.get("fwhm", 12.0))
+    ensemble = str(params.get("ensemble", "nve")).lower()
+    seed = int(params.get("seed", 0))
+    if not 16 <= steps <= 50000:
+        raise TaskError("MD steps must be between 16 and 50000")
+    if not 0.05 <= dt_fs <= 2.0:
+        raise TaskError("dt_fs must be between 0.05 and 2.0 fs")
+    if not 1.0 <= temp_k <= 2000.0:
+        raise TaskError("temp_k must be between 1 and 2000 K")
+    if ensemble not in ("nve", "nvt"):
+        raise TaskError("ensemble must be nve or nvt")
+
+    emit("log", {"message": f"MD DACF IR with {eng.name} ({ensemble.upper()}, {steps} steps, dt={dt_fs} fs, T={temp_k} K)"})
+    _setup(eng, s)
+    pos = s["pos"]
+    opt_info = None
+    if params.get("optimize", True):
+        p = dict(params)
+        p.setdefault("fmax", 0.01 if eng.name == "shellff" else 0.02)
+        o, pos, _ = _run_opt(eng, s, p, emit, label="pre-optimisation", progress_span=0.2)
+        opt_info = {"steps": int(o["steps"]), "converged": bool(o["converged"]), "fmax": float(o["fmax"])}
+    base = 0.2 if opt_info else 0.0
+
+    thr = _Throttle(0.3)
+    save_every = max(1, steps // 100)
+    md_frames = []
+    step_counter = [0]
+
+    def traced_compute(p_cur):
+        r = eng.compute(p_cur)
+        st_i = step_counter[0]
+        step_counter[0] += 1
+        if st_i == steps or st_i % max(1, steps // 40) == 0:
+            emit("progress", {"stage": f"{ensemble.upper()} MD", "done": min(st_i, steps), "total": steps,
+                              "energy": float(r["energy"]), "fraction": base + (1.0 - base) * min(1.0, st_i / steps)})
+        if st_i % save_every == 0:
+            md_frames.append((st_i, float(r["energy"]), np.asarray(p_cur, dtype=np.float64).copy()))
+            if thr.ready(st_i == 0):
+                emit("frame", {"pos": np.round(p_cur, 5).tolist(), "label": f"MD step {st_i}/{steps}"})
+        return r
+
+    if ensemble == "nve":
+        traj = md.nve_velocity_verlet(traced_compute, s["z"], pos, dt_fs=dt_fs, steps=steps, temp_k=temp_k, seed=seed)
+        etot_std = float(np.std(traj["etot"]) * 1000.0 / max(len(s["z"]), 1))
+    else:
+        traj = md.langevin_md(traced_compute, s["z"], pos, dt_fs=dt_fs, steps=steps, temp_k=temp_k, seed=seed)
+        etot_std = None
+
+    dacf = md.dacf_ir_spectrum(traj["dipoles"], dt_fs=dt_fs, max_cm1=4000.0, smooth_cm1=fwhm, temp_k=temp_k)
+    has_int = bool(np.any(np.abs(traj["dipoles"]) > 0.0))
+    pos_final = np.asarray(traj["pos_final"], dtype=np.float64)
+    r_fin = eng.compute(pos_final)
+    emit("frame", {"pos": np.round(pos_final, 5).tolist(), "label": f"MD final ({steps * dt_fs:.1f} fs)"})
+
+    res = {
+        "spectrum": {"x": np.round(dacf["freq_cm1"], 2).tolist(), "y": np.round(dacf["intensity_norm"], 5).tolist()},
+        "frequencies": [],
+        "intensity": [],
+        "intensity_km_mol": [],
+        "reduced_masses": [],
+        "displacements": [],
+        "n_modes": 0,
+        "n_imaginary": 0,
+        "linear": False,
+        "fwhm": fwhm,
+        "has_intensities": has_int,
+        "hessian": f"md_dacf_{ensemble}",
+        "ensemble": ensemble,
+        "steps": steps,
+        "dt_fs": dt_fs,
+        "temp_k": temp_k,
+        "mean_temperature_K": float(np.mean(traj["temperature_K"])),
+        "etot_std_meV_per_atom": etot_std,
+        "quantum_correction": dacf["quantum_correction"],
+        "trajectory_xyz": _trajectory_xyz(s["z"], md_frames),
+    }
+    res.update(_props(r_fin))
+    res.update(_ref_out(eng, s))
+    res.update({
+        "engine": eng.name,
+        "pre_optimisation": opt_info,
+        "pos": np.round(pos_final, 8).tolist(),
+        "symbols": [chem.SYMBOLS[int(k)] for k in s["z"]],
+        "xyz": chem.write_xyz(s["z"], pos_final, f"E={res['energy']:.6f} eV engine={eng.name} MD final"),
+        "intensity_note": "dynamic DACF IR |FFT(dmu/dt)|^2 normalised to strongest band = 1",
+    })
+    return res
+
+
+TASKS = {"singlepoint": singlepoint, "optimize": optimize, "microsolvate": microsolvate, "ir": ir_task, "md_ir": md_ir_task}

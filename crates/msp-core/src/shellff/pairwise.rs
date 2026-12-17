@@ -3,7 +3,10 @@
 //! function serves the intramolecular 1-4 / 1-5+ pairs (see `intra.rs`). Both share the
 //! range parameter `B_ij = sqrt(a_i a_j)` with the charge functional.
 
-use super::kernels::{overlap, tang_toennies};
+use super::intra::{
+    INTER_HB_CC_CAP, INTER_HB_ION_AMP, INTER_HB_R_ION, INTER_HB_SOFT_WS,
+};
+use super::kernels::{overlap, switch, tang_toennies};
 use super::params::{ShellOptions, ShellSystem};
 
 /// Pairwise energies (hartree).
@@ -101,6 +104,7 @@ pub fn pair_terms(
                 g[2] += src[2];
             }
         }
+        add_inter_hb_donor_softening(sys, pos, opts, &mut out, grad);
         return out;
     }
 
@@ -126,5 +130,112 @@ pub fn pair_terms(
             }
         }
     }
+    add_inter_hb_donor_softening(sys, pos, opts, &mut out, grad);
     out
+}
+
+fn add_inter_hb_donor_softening(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+    out: &mut PairEnergies,
+    grad: &mut [[f64; 3]],
+) {
+    if !opts.inter_ct || sys.inter_hb_soft_k2 <= 0.0 || sys.donor_bonds.is_empty() {
+        return;
+    }
+    let f0 = sys.frag.first().copied().unwrap_or(0);
+    if !sys.frag.iter().any(|&f| f != f0) {
+        return;
+    }
+    let acceptors: Vec<(usize, bool)> = (0..sys.n_atoms())
+        .filter(|&a| sys.ct_class[a] == -1)
+        .map(|a| {
+            let fa = sys.frag[a];
+            let is_mono = sys.frag.iter().filter(|&&f| f == fa).count() == 1;
+            (a, is_mono)
+        })
+        .collect();
+    if acceptors.is_empty() {
+        return;
+    }
+    let ws = INTER_HB_SOFT_WS;
+    let k2 = sys.inter_hb_soft_k2;
+    let r_off2 = opts.r_off * opts.r_off;
+    for &(d_idx, h_idx, r0) in &sys.donor_bonds {
+        let u = [
+            pos[h_idx][0] - pos[d_idx][0],
+            pos[h_idx][1] - pos[d_idx][1],
+            pos[h_idx][2] - pos[d_idx][2],
+        ];
+        let rdh = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+        if rdh <= 1.0e-12 {
+            continue;
+        }
+        let uhat = [u[0] / rdh, u[1] / rdh, u[2] / rdh];
+        let s = ((rdh - r0) / ws).tanh();
+        let chi = 0.5 * k2 * ws * ws * s * s;
+        let dchi_dr = k2 * ws * s * (1.0 - s * s);
+        let fh = sys.frag[h_idx];
+        let ah = sys.slater_a[h_idx];
+        let ch = sys.ct_c[h_idx];
+        for &(acc, is_mono) in &acceptors {
+            if sys.frag[acc] == fh {
+                continue;
+            }
+            let v = [
+                pos[acc][0] - pos[h_idx][0],
+                pos[acc][1] - pos[h_idx][1],
+                pos[acc][2] - pos[h_idx][2],
+            ];
+            let rha2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if rha2 >= r_off2 || rha2 <= 1.0e-12 {
+                continue;
+            }
+            let rha = rha2.sqrt();
+            let vhat = [v[0] / rha, v[1] / rha, v[2] / rha];
+            let cpsi = uhat[0] * vhat[0] + uhat[1] * vhat[1] + uhat[2] * vhat[2];
+            if cpsi <= 0.0 {
+                continue;
+            }
+            let c3 = cpsi * cpsi * cpsi;
+            let c4 = c3 * cpsi;
+            let (fsw, dfsw) = switch(rha, opts.r_on, opts.r_off);
+            let w_ha = (ah * sys.slater_a[acc]).sqrt();
+            let (ov, dov_dx) = overlap(w_ha * rha);
+            let cc = ch * sys.ct_c[acc];
+            let cc_eff = cc / (1.0 + (cc / INTER_HB_CC_CAP).powi(2)).sqrt();
+            let q_neg = if is_mono {
+                (-sys.q_formal[acc]).max(0.0)
+            } else {
+                0.0
+            };
+            let (ion_t, dion_dr) = if q_neg > 0.0 {
+                let z_r = rha / INTER_HB_R_ION;
+                let z3 = z_r * z_r * z_r;
+                let denom = 1.0 + z3 * z_r;
+                (
+                    INTER_HB_ION_AMP * q_neg / denom,
+                    -INTER_HB_ION_AMP * q_neg * 4.0 * z3 / (INTER_HB_R_ION * denom * denom),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let inner = cc_eff * ov + ion_t;
+            let dinner_dr = cc_eff * dov_dx * w_ha + dion_dr;
+            let t_val = fsw * inner;
+            let dt_dr = dfsw * inner + fsw * dinner_dr;
+            let omega = t_val * c4;
+            out.dispersion -= chi * omega;
+
+            let ang_coeff = -chi * t_val * 4.0 * c3;
+            for ax in 0..3 {
+                let gu = -omega * dchi_dr * uhat[ax] + ang_coeff * (vhat[ax] - cpsi * uhat[ax]) / rdh;
+                let gv = -chi * dt_dr * c4 * vhat[ax] + ang_coeff * (uhat[ax] - cpsi * vhat[ax]) / rha;
+                grad[h_idx][ax] += gu - gv;
+                grad[d_idx][ax] -= gu;
+                grad[acc][ax] += gv;
+            }
+        }
+    }
 }

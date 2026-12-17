@@ -198,8 +198,10 @@ class Handler(BaseHTTPRequestHandler):
             bad = sorted({chem.SYMBOLS[int(k)] for k in parsed["z"] if int(k) not in SUPPORTED_Z})
             info["shellff_supported"] = not bad
             if bad:
-                info["notes"].append(f"shellff cannot treat {', '.join(bad)} (supported: H, Li, B, C, N, O, F, "
-                                     "Na, P, S, Cl, K, Br); use Mena, OrbMol or AIMNet2 for IR")
+                info["notes"].append(
+                    f"shellff cannot treat {', '.join(bad)} (supported: H, Li, B, C, N, O, F, "
+                    "Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs); use Mena, OrbMol or AIMNet2 for IR"
+                )
             from .engines.aimnet2 import SUPPORTED_TEXT, unsupported
 
             bad = unsupported(parsed["z"])

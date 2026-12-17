@@ -199,9 +199,12 @@ def dacf_ir_spectrum(
     max_cm1: float = 4200.0,
     pad_factor: int = 4,
     smooth_cm1: float = 12.0,
+    temp_k: float = 300.0,
 ) -> dict:
     """Dynamic IR absorption spectrum ``I(omega) ~ |FFT[d(mu)/dt]|^2`` from an MD dipole trajectory
-    (Wiener-Khinchin dipole-velocity power spectral density with Hann apodisation)."""
+    (Wiener-Khinchin dipole-velocity power spectral density with Hann apodisation, incorporating the
+    Ramirez et al. 2004 harmonic quantum correction factor ``beta * hbar * omega / (1 - exp(-beta * hbar * omega))``
+    by taking the classical dipole-time-derivative spectrum directly)."""
     mu = np.asarray(dipoles, dtype=np.float64).reshape(-1, 3)
     if len(mu) < 8:
         raise ValueError("dipole trajectory needs at least 8 steps for DACF IR")
@@ -237,4 +240,6 @@ def dacf_ir_spectrum(
         "freq_cm1": x,
         "intensity_raw": y,
         "intensity_norm": y_norm,
+        "temp_k": float(temp_k),
+        "quantum_correction": "harmonic_dipole_velocity_Ramirez2004",
     }

@@ -12,8 +12,8 @@
 use std::collections::HashMap;
 
 use super::intra::{
-    IntraParams, StretchBendTerm, TorsionTerm, UreyBradleyTerm, ANGLE_ANHARM_GAMMA, INTRA_HB_AMP,
-    LINEAR_ANGLE, UB_ANHARM_GAMMA,
+    IntraParams, StretchBendTerm, TorsionTerm, UreyBradleyTerm, ANGLE_ANHARM_GAMMA,
+    INTER_HB_SOFT_K2, INTRA_HB_AMP, LINEAR_ANGLE, UB_ANHARM_GAMMA,
 };
 use super::params::{AngleFlux, Bond, ShellOptions, ShellSystem, ShellffError};
 use super::topology::neighbour_lists;
@@ -429,6 +429,17 @@ pub fn system_with_typed_table(
         sys.sqrt_q.push(t.sqrt_q);
         sys.chi.push(*chi);
     }
+    if table.typing_version == typing::TYPING_VERSION {
+        sys.inter_hb_soft_k2 = INTER_HB_SOFT_K2;
+        for b in &sys.bonds {
+            let (ti, tj) = (atom_types[b.i], atom_types[b.j]);
+            if typing::type_z(tj) == Some(1) && typing::ct_class(tj) == 1 {
+                sys.donor_bonds.push((b.i, b.j, b.r0));
+            } else if typing::type_z(ti) == Some(1) && typing::ct_class(ti) == 1 {
+                sys.donor_bonds.push((b.j, b.i, b.r0));
+            }
+        }
+    }
     let mut bond_lookup: HashMap<(usize, usize), (usize, usize, usize)> = HashMap::new();
     for (b_idx, b) in sys.bonds.iter().enumerate() {
         let key = if b.i < b.j { (b.i, b.j) } else { (b.j, b.i) };
@@ -568,14 +579,25 @@ pub fn apply_intra_table(
         }
     }
     let v2_physics = table.typing_version == typing::TYPING_VERSION;
+    params.donor_bonds.clear();
     if v2_physics {
         params.angle_anharm = ANGLE_ANHARM_GAMMA;
         params.ub_anharm = UB_ANHARM_GAMMA;
         params.intra_hb_amp = INTRA_HB_AMP;
+        params.inter_hb_soft_k2 = INTER_HB_SOFT_K2;
+        for b in &params.bonds {
+            let (ti, tj) = (types[b.i], types[b.j]);
+            if typing::type_z(tj) == Some(1) && typing::ct_class(tj) == 1 {
+                params.donor_bonds.push((b.i, b.j, b.r0));
+            } else if typing::type_z(ti) == Some(1) && typing::ct_class(ti) == 1 {
+                params.donor_bonds.push((b.j, b.i, b.r0));
+            }
+        }
     } else {
         params.angle_anharm = 0.0;
         params.ub_anharm = 0.0;
         params.intra_hb_amp = 0.0;
+        params.inter_hb_soft_k2 = 0.0;
     }
     let bond_pairs: Vec<(usize, usize)> = params.bonds.iter().map(|b| (b.i, b.j)).collect();
     let neigh = neighbour_lists(types.len(), &bond_pairs);

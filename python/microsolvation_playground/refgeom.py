@@ -45,6 +45,9 @@ BOND_TOLERANCE = 1.3
 _PLANAR_SP2_TYPES = frozenset({"B3", "C2", "Cco", "Car", "N2", "Nam", "Nar", "Nar+", "Nno2"})
 _AROMATIC_SP2_TYPES = frozenset({"Car", "Nar", "Nar+"})
 _LINEAR_SP_TYPES = frozenset({"C1", "N1"})
+_UNSAT_TYPES = frozenset({"B3", "C1", "C2", "Cco", "Car", "N1", "N2", "Nar", "Nar+", "Nno2", "Oco", "Oco2-", "Ono2", "S1"})
+_R_COV2 = {5: 0.78, 6: 0.67, 7: 0.60, 8: 0.57, 15: 1.02, 16: 0.94, 34: 1.07}
+_R_COV3 = {6: 0.60, 7: 0.54, 8: 0.53}
 
 _HALF_SPACE_OFFSETS = tuple(
     (dx, dy, dz)
@@ -179,6 +182,8 @@ def shellff_bonds(z: np.ndarray, pos: np.ndarray) -> list[tuple[int, int]]:
     out: list[tuple[int, int]] = []
     for idx in order.tolist():
         a, b = int(iu[idx]), int(ju[idx])
+        if z_list[a] == 8 and z_list[b] == 8 and (deg[a] >= 2 or deg[b] >= 2):
+            continue
         if deg[a] < max_v[a] and deg[b] < max_v[b]:
             deg[a] += 1
             deg[b] += 1
@@ -885,6 +890,17 @@ def _idealise_unseen(
             ti, tj = types[i], types[j]
             bk = f"{ti}-{tj}" if ti <= tj else f"{tj}-{ti}"
             r0 = db["r0_by_bond_type"].get(bk)
+            if r0 is None and ti in _UNSAT_TYPES and tj in _UNSAT_TYPES:
+                zi, zj = int(z_sub[i]), int(z_sub[j])
+                is_triple = (
+                    (len(adj[i]) == 1 and len(adj[j]) == 1)
+                    or (ti in _LINEAR_SP_TYPES and len(adj[i]) == 1 and len(adj[j]) <= 2)
+                    or (tj in _LINEAR_SP_TYPES and len(adj[j]) == 1 and len(adj[i]) <= 2)
+                )
+                if is_triple and zi in _R_COV3 and zj in _R_COV3:
+                    r0 = _R_COV3[zi] + _R_COV3[zj]
+                elif zi in _R_COV2 and zj in _R_COV2:
+                    r0 = _R_COV2[zi] + _R_COV2[zj]
         if r0 is None:
             zi, zj = int(z_sub[i]), int(z_sub[j])
             ek = f"{min(zi, zj)}-{max(zi, zj)}"

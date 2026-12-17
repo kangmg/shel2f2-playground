@@ -577,7 +577,10 @@ pub fn is_pi_capable_type(t: &str) -> bool {
 /// Graph-aware torsion key for central bond `j-k` (`shellff-typing-2`):
 /// - `"A~B"` when `j-k` lies in a <=6-membered ring (intra-ring planarity/puckering),
 /// - `"A=B"` when `j-k` is an acyclic forced `C2=C2` / `C2=N2` double bond,
-/// - `"A-B"` when `j-k` is an acyclic rotatable single/conjugated bond.
+/// - `"C3-C3"` / `"C3:C3"` / `"C3*C3"` for acyclic `sp3-sp3` carbon-carbon bonds carrying 0, 1, or 2
+///   polar heteroatom ends (`Z not in {1, 6, 14}`), separating hydrocarbon anti preference from
+///   1-end polar substitution and the vicinal 1,2-diheteroatom stereoelectronic gauche effect,
+/// - `"A-B"` otherwise for acyclic rotatable single/conjugated bonds.
 pub fn torsion_key_at(neigh: &[Vec<usize>], types: &[&str], j: usize, k: usize) -> String {
     let (lo, hi) = if types[j] <= types[k] {
         (types[j], types[k])
@@ -600,6 +603,19 @@ pub fn torsion_key_at(neigh: &[Vec<usize>], types: &[&str], j: usize, k: usize) 
         if forced_j || forced_k {
             return format!("{lo}={hi}");
         }
+    }
+    if lo == "C3" && hi == "C3" {
+        let has_het = |u: usize, other: usize| {
+            neigh[u]
+                .iter()
+                .any(|&w| w != other && !matches!(type_z(types[w]), Some(1 | 6 | 14)))
+        };
+        let n_het = usize::from(has_het(j, k)) + usize::from(has_het(k, j));
+        return match n_het {
+            0 => "C3-C3".to_string(),
+            1 => "C3:C3".to_string(),
+            _ => "C3*C3".to_string(),
+        };
     }
     format!("{lo}-{hi}")
 }

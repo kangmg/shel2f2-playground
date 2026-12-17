@@ -18,7 +18,7 @@ from pathlib import Path
 
 PKG_PARENT = Path(__file__).resolve().parents[1]      # .../python
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-TASKS = ("singlepoint", "optimize", "microsolvate", "ir")
+TASKS = ("singlepoint", "optimize", "microsolvate", "ir", "md_ir")
 TERMINAL = ("done", "failed", "cancelled")
 
 

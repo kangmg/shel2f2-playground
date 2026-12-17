@@ -467,6 +467,9 @@ pub fn detect_bonds(
     let mut deg = vec![0usize; n];
     let mut bonds = Vec::with_capacity(cands.len());
     for &(_ratio, i, j) in &cands {
+        if z[i] == 8 && z[j] == 8 && (deg[i] >= 2 || deg[j] >= 2) {
+            continue;
+        }
         if deg[i] < max_deg[i] && deg[j] < max_deg[j] {
             deg[i] += 1;
             deg[j] += 1;

@@ -60,6 +60,16 @@ pub const INTRA_HB_AMP: f64 = 0.0135;
 pub const INTRA_HB_X0: f64 = 8.05;
 /// Dimensionless Slater-overlap Gaussian width of intramolecular H-bonds.
 pub const INTRA_HB_SIGMA: f64 = 1.55;
+/// Intermolecular 3-body H-bond donor `n_B -> sigma*_{D-H}` antibonding curvature softening `k_2` (hartree/bohr^2).
+pub const INTER_HB_SOFT_K2: f64 = 2.55;
+/// Saturation width `W_s` (bohr) of donor bond stretch `tanh((r_DH - r0) / W_s)` in 3-body H-bond softening.
+pub const INTER_HB_SOFT_WS: f64 = 0.25;
+/// Anionic Stark donor-softening amplitude for formally negative H-bond acceptors (`F-, Cl-, Br-, I-, Oco2-`).
+pub const INTER_HB_ION_AMP: f64 = 0.145;
+/// Characteristic screening range `R_ion` (bohr) of anionic H-bond Stark donor softening.
+pub const INTER_HB_R_ION: f64 = 5.10;
+/// Smooth soft-cap scale on `c_H * c_B` in 3-body H-bond donor softening.
+pub const INTER_HB_CC_CAP: f64 = 0.65;
 
 /// UFF effective charge `Z*` of the bond force-constant rule.
 fn uff_charge(z: i32) -> f64 {
@@ -327,6 +337,10 @@ pub struct IntraParams {
     pub ub_anharm: f64,
     /// Amplitude (hartree) of `1-5+` intramolecular H-bond stabilization (`0.0` = off).
     pub intra_hb_amp: f64,
+    /// Polar-hydrogen covalent donor bonds `(donor_heavy, h_polar, r0_bohr)` eligible for 3-body H-bond softening.
+    pub donor_bonds: Vec<(usize, usize, f64)>,
+    /// Curvature amplitude `k_2` (hartree/bohr^2) of 3-body intermolecular H-bond donor softening (`0.0` = off).
+    pub inter_hb_soft_k2: f64,
 }
 
 type V3 = [f64; 3];

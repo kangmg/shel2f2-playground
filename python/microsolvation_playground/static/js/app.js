@@ -322,6 +322,7 @@ function syncCompareMode() {
   $("cmp-box").hidden = !on;
   $("single-engine-row").hidden = on;
   $("run-sp").hidden = on;
+  if ($("run-md-ir")) $("run-md-ir").hidden = on;
   $("run-opt").textContent = on ? "Optimise (compare)" : "Optimise";
   $("run-ir").textContent = on ? "IR (compare engines)" : "IR spectrum";
 }
@@ -367,7 +368,7 @@ function handleResult(task, spec, d) {
                      title: `${task} result · ${fmt(d.energy, 5)} eV`}, {keepView: true});
     }
   }
-  if (task === "ir") showIR(d, state.job && state.job.id);
+  if (task === "ir" || task === "md_ir") showIR(d, state.job && state.job.id);
   renderDownloads();
 }
 function showClusters(d) {
@@ -424,10 +425,17 @@ function showIR(d, jobId) {
   if (!d.has_intensities) {
     tab.append(el("p", {class: "note"}, "This engine returned no dipole: frequencies only."));
   }
-  const head = `${d.engine} · ${d.n_modes} modes (${d.hessian === "partial" ? `partial Hessian, ${d.active_atoms.length} atoms displaced` : d.linear ? "linear, 3N−5" : "3N−6"})` +
-    (d.n_imaginary ? ` · ${d.n_imaginary} imaginary` : "") + ` · FWHM ${d.fwhm} cm⁻¹ · intensities normalised to the strongest band`;
+  const isMd = typeof d.hessian === "string" && d.hessian.startsWith("md_dacf");
+  const head = isMd
+    ? `${d.engine} · Dynamic DACF IR (${(d.ensemble || "nve").toUpperCase()} MD, ${d.steps} steps × ${d.dt_fs} fs, ⟨T⟩ ${fmt(d.mean_temperature_K, 1)} K${d.etot_std_meV_per_atom != null ? `, σ(E) ${fmt(d.etot_std_meV_per_atom, 3)} meV/atom` : ""}) · smoothing ${d.fwhm} cm⁻¹`
+    : `${d.engine} · ${d.n_modes} modes (${d.hessian === "partial" ? `partial Hessian, ${d.active_atoms.length} atoms displaced` : d.linear ? "linear, 3N−5" : "3N−6"})` +
+      (d.n_imaginary ? ` · ${d.n_imaginary} imaginary` : "") + ` · FWHM ${d.fwhm} cm⁻¹ · intensities normalised to the strongest band`;
   tab.append(el("p", {class: "note"}, head));
   if (d.has_intensities) tab.append(irPlot(d));
+  if (isMd) {
+    switchTab("ir");
+    return;
+  }
   const tbody = el("tbody");
   d.frequencies.forEach((f, i) => {
     const tr = el("tr", {tabindex: "0"}, el("td", {}, i + 1), el("td", {}, f < 0 ? `${fmt(-f, 1)}i` : fmt(f, 1)),
@@ -553,6 +561,12 @@ function renderDownloads() {
     add("Modes (CSV)", () => download(`ir_${ir.d.engine}_modes.csv`, "mode,frequency_cm-1,intensity_normalised,intensity_km_mol\n" +
       ir.d.frequencies.map((f, i) => `${i + 1},${f},${ir.d.intensity ? ir.d.intensity[i] : ""},${ir.d.intensity_km_mol ? ir.d.intensity_km_mol[i] : ""}`).join("\n") + "\n", "text/csv"));
   }
+  const mdir = state.last.md_ir;
+  if (mdir) {
+    if (mdir.d.trajectory_xyz) add("MD trajectory (multi-frame XYZ)", () => download("md_trajectory.xyz", mdir.d.trajectory_xyz));
+    if (mdir.d.spectrum) add("MD DACF IR spectrum (CSV)", () => download(`md_dacf_ir_${mdir.d.engine}.csv`,
+      "wavenumber_cm-1,intensity_normalised\n" + mdir.d.spectrum.x.map((x, i) => `${x},${mdir.d.spectrum.y[i]}`).join("\n") + "\n", "text/csv"));
+  }
   if (typeof compareDownloads === "function") compareDownloads(add);
   for (const [task, v] of Object.entries(state.last)) {
     add(`Recipe: ${task} (JSON)`, () => download(`recipe_${task}.json`, JSON.stringify(v.spec, null, 2), "application/json"));
@@ -599,6 +613,9 @@ function wire() {
     if ($("cmp-mode").checked) runCompare("ir");
     else if ($("bare-solute").checked && !$("bare-solute").disabled) runCompare("ir", [$("ir-engine").value]);
     else runJob("ir", {engine: $("ir-engine").value, device: $("ir-device").value, ...irParams()});
+  });
+  if ($("run-md-ir")) $("run-md-ir").addEventListener("click", () => {
+    runJob("md_ir", {engine: $("ir-engine").value, device: $("ir-device").value, optimize: $("pre-opt").checked, fwhm: +$("fwhm").value, steps: 1200, dt_fs: 0.5, temp_k: 300.0});
   });
   $("run-sp").addEventListener("click", () => runJob("singlepoint", {engine: $("ir-engine").value, device: $("ir-device").value}));
   $("cancel").addEventListener("click", async () => {

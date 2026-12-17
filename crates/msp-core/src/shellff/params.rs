@@ -131,6 +131,10 @@ pub struct ShellSystem {
     pub bonds: Vec<Bond>,
     /// Intramolecular angle-bend charge-flux couplings.
     pub angle_fluxes: Vec<AngleFlux>,
+    /// Polar H-bond donor bonds `(d_idx, h_idx, r0_bohr)` for 3-body intermolecular `n_B -> sigma*_{D-H}` softening.
+    pub donor_bonds: Vec<(usize, usize, f64)>,
+    /// Amplitude `k_2` (hartree/bohr^2) of 3-body intermolecular H-bond donor softening (`0.0` for `v1`/provisional).
+    pub inter_hb_soft_k2: f64,
 }
 
 /// Evaluation options (atomic units).
@@ -272,6 +276,8 @@ impl ShellSystem {
             sqrt_q: pick(&self.sqrt_q),
             bonds: sub_bonds,
             angle_fluxes: sub_angle_fluxes,
+            donor_bonds: Vec::new(),
+            inter_hb_soft_k2: 0.0,
         }
     }
 
@@ -341,6 +347,8 @@ impl ShellSystem {
                     sqrt_q: pick(&self.sqrt_q),
                     bonds,
                     angle_fluxes,
+                    donor_bonds: Vec::new(),
+                    inter_hb_soft_k2: 0.0,
                 };
                 (atoms, sub)
             })

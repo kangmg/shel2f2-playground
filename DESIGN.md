@@ -91,7 +91,7 @@ class Engine:
 ## Job spec (UI, server and saved recipes share it)
 
 ```json
-{"task": "optimize" | "microsolvate" | "ir" | "singlepoint",
+{"task": "optimize" | "microsolvate" | "ir" | "md_ir" | "singlepoint",
  "structure": {"format": "xyz", "text": "...", "charge": 0, "spin": 1},
  "params": {...}}
 ```

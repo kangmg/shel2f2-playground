@@ -2967,7 +2967,7 @@
    "sigma_scale": 0.536468417108109
   },
   "HO-OH": {
-   "de_scale": 0.64,
+   "de_scale": 1.2,
    "flux": -0.031509309636110074,
    "k_scale": 0.9672779037824424,
    "sigma_scale": 0.7360932546967791
@@ -3015,7 +3015,7 @@
    "sigma_scale": 1.0024704046812718
   },
   "Hw-Ow": {
-   "de_scale": 0.68,
+   "de_scale": 1.45,
    "flux": -0.044,
    "k_scale": 0.996,
    "sigma_scale": 1.2627875216989355
@@ -3156,7 +3156,7 @@
   },
   "Nam": {
    "k_scale": 0.2849999999999999,
-   "wag_k": -0.0341
+   "wag_k": -0.0317
   },
   "Nar+": {
    "k_scale": 0.9981139483313743,
@@ -3175,7 +3175,7 @@
  "provenance": {
   "base_table_version": "2026.12.3",
   "charge_teacher": "orbmol",
-  "created": "2026-12-17T16:26:09Z",
+  "created": "2026-12-17T18:06:17Z",
   "dataset_content_sha256": "7882517aa6ab0e8da69ecd5eec0cc19b30367c7e9884f66edd0b7823df052398",
   "dataset_labels": 92160,
   "dataset_parent": "2026.12.16-orbmol-v4",
@@ -3202,28 +3202,28 @@
      "limit": 0.06504617295,
      "note": "",
      "passed": true,
-     "value": 0.04423663234540199
+     "value": 0.044236632345401955
     },
     {
      "check": "holdout.interaction_energy_mae vs base table",
-     "limit": 0.15677824189133868,
+     "limit": 0.15677824189133865,
      "note": "base table provisional: 0.14931",
      "passed": true,
-     "value": 0.04423663234540199
+     "value": 0.044236632345401955
     },
     {
      "check": "holdout.interaction_force_mae",
      "limit": 0.1,
      "note": "",
      "passed": true,
-     "value": 0.02809334660325931
+     "value": 0.028093346603259316
     },
     {
      "check": "holdout.interaction_force_mae vs base table",
-     "limit": 0.054165630547926495,
+     "limit": 0.0541656305479265,
      "note": "base table provisional: 0.051586",
      "passed": true,
-     "value": 0.02809334660325931
+     "value": 0.028093346603259316
     },
     {
      "check": "train.interaction_energy_mae",
@@ -3234,7 +3234,7 @@
     },
     {
      "check": "train.interaction_energy_mae vs base table",
-     "limit": 0.1811284716581693,
+     "limit": 0.18112847165816928,
      "note": "base table provisional: 0.1725",
      "passed": true,
      "value": 0.07328271359408783
@@ -3278,44 +3278,44 @@
   "headline": {
    "holdout.charge_mae": 0.031334109658174826,
    "holdout.charge_rmse": 0.057209903893953036,
-   "holdout.dipole_mae": 0.055983611319105425,
-   "holdout.dipole_rmse": 0.09753444581843931,
-   "holdout.interaction_energy_mae": 0.04423663234540199,
-   "holdout.interaction_energy_rmse": 0.07473202201160552,
-   "holdout.interaction_force_mae": 0.02809334660325931,
-   "holdout.interaction_force_rmse": 0.06866112313948401,
-   "holdout.intra_energy_mae": 0.09631528215385832,
-   "holdout.intra_energy_rmse": 0.24586634384821052,
-   "holdout.intra_force_mae": 0.12963176373569557,
-   "holdout.intra_force_rmse": 0.2798487306494696,
+   "holdout.dipole_mae": 0.05598361131910543,
+   "holdout.dipole_rmse": 0.09753444581843933,
+   "holdout.interaction_energy_mae": 0.044236632345401955,
+   "holdout.interaction_energy_rmse": 0.07473202201160549,
+   "holdout.interaction_force_mae": 0.028093346603259316,
+   "holdout.interaction_force_rmse": 0.068661123139484,
+   "holdout.intra_energy_mae": 0.08760489703709264,
+   "holdout.intra_energy_rmse": 0.23923641027041995,
+   "holdout.intra_force_mae": 0.12751587341467707,
+   "holdout.intra_force_rmse": 0.27186815258749886,
    "holdout.n_frames": 10782,
    "holdout.n_molecules": 34,
-   "holdout.vib_charge_mae": 0.00013198679659862588,
+   "holdout.vib_charge_mae": 0.0001319867965986259,
    "holdout.vib_charge_rmse": 0.0003521794713511685,
-   "holdout.vib_dipole_mae": 0.00034313113951751906,
-   "holdout.vib_dipole_rmse": 0.0008172215990413672,
-   "holdout.vib_force_mae": 0.0024688494234078916,
-   "holdout.vib_force_rmse": 0.006056613943414373,
+   "holdout.vib_dipole_mae": 0.0003431311395175188,
+   "holdout.vib_dipole_rmse": 0.0008172215990413654,
+   "holdout.vib_force_mae": 0.002464913966766731,
+   "holdout.vib_force_rmse": 0.006048574116806005,
    "train.charge_mae": 0.03244846843583659,
    "train.charge_rmse": 0.06128531153410888,
    "train.dipole_mae": 0.05160304544747837,
    "train.dipole_rmse": 0.09283693392422178,
    "train.interaction_energy_mae": 0.07328271359408783,
    "train.interaction_energy_rmse": 0.2877818357176911,
-   "train.interaction_force_mae": 0.030153024109495902,
-   "train.interaction_force_rmse": 0.1195214812831067,
-   "train.intra_energy_mae": 0.052780192786394946,
-   "train.intra_energy_rmse": 0.18380933313171272,
-   "train.intra_force_mae": 0.10521519473468742,
-   "train.intra_force_rmse": 0.20747519570456294,
+   "train.interaction_force_mae": 0.030153024109495913,
+   "train.interaction_force_rmse": 0.11952148128310787,
+   "train.intra_energy_mae": 0.046279699930071486,
+   "train.intra_energy_rmse": 0.17416529085133034,
+   "train.intra_force_mae": 0.10407468712069722,
+   "train.intra_force_rmse": 0.20528623613877098,
    "train.n_frames": 78310,
    "train.n_molecules": 275,
    "train.vib_charge_mae": 0.00012041802856000295,
-   "train.vib_charge_rmse": 0.0003227605323752136,
-   "train.vib_dipole_mae": 0.0003012380283989993,
-   "train.vib_dipole_rmse": 0.000644114495300958,
-   "train.vib_force_mae": 0.0022150174566847513,
-   "train.vib_force_rmse": 0.005136491789724676
+   "train.vib_charge_rmse": 0.00032276053237521364,
+   "train.vib_dipole_mae": 0.0003012380283989995,
+   "train.vib_dipole_rmse": 0.0006441144953009582,
+   "train.vib_force_mae": 0.002209645851207158,
+   "train.vib_force_rmse": 0.005129403457400526
   },
   "holdout_molecules": [
    "cat.1_2_dichloroethane",
@@ -3353,9 +3353,9 @@
    "cat.trimethylborane",
    "cat.trimethylphosphine"
   ],
-  "n_parameters": 2452,
+  "n_parameters": 2462,
   "n_train_molecules": 275,
-  "note": "Pure OrbMol v2 universal release across 309 species (190 universal solvents, 32 ions, 86 solutes) covering all 68/68 shellff-typing-2 atom types across 21 elements (H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs; zero unseen atom types): upgrades to shellff-typing-2 with valence-safe covalent bond perception, exact H\u00fcckel edge-fused polycyclic Nar+/Npl typing, ring/double/rotatable torsion-key separation (A~B, A=B, A-B), permutation-invariant priority-substituent torsional sharing + 4-fold torsion (tors.v4), pseudo-Huber high-strain angle & Urey-Bradley anharmonicity, universal 1-5+ intramolecular H-bond attraction, short-range polar-H / cation-pi core calibration, and non-rigid H-bond donor O-H stretch red-shift supervision.",
+  "note": "Pure OrbMol v2 universal release across 309 species (190 universal solvents, 32 ions, 86 solutes) covering all 68/68 shellff-typing-2 atom types across 21 elements (H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs; zero unseen atom types): upgrades to shellff-typing-2 with valence-safe covalent bond perception, exact H\u00fcckel edge-fused polycyclic Nar+/Npl typing, ring/double/rotatable torsion-key separation (A~B, A=B, A-B) + stereoelectronic C3-C3 / C3:C3 / C3*C3 gauche-effect splitting, permutation-invariant priority-substituent torsional sharing + 4-fold torsion (tors.v4), pseudo-Huber high-strain angle & Urey-Bradley anharmonicity, universal 1-5+ intramolecular H-bond attraction, 3-body intermolecular H-bond donor n_B -> sigma*_{D-H} antibonding curvature softening, and short-range polar-H / cation-pi core calibration.",
   "source": "shellff_fit release (global joint fit of the universal type table)",
   "teachers": {
    "orbmol": {
@@ -3404,11 +3404,11 @@
    "v4": -6.886023651601805e-05
   },
   "C2-Cco": {
-   "scale": 0.9772050143059979,
-   "v1": 0.00023830755013894972,
-   "v2": 0.001004413182011855,
-   "v3": -0.001308484658751107,
-   "v4": 0.0025596652606127935
+   "scale": 0.8632521860605588,
+   "v1": 0.0004470941085500509,
+   "v2": 0.002309208965323883,
+   "v3": -0.0013505872172317114,
+   "v4": 0.0019433828136064426
   },
   "C2-Npl": {
    "scale": 0.85,
@@ -3447,12 +3447,19 @@
    "v2": -0.012,
    "v3": -0.005666268630281961
   },
+  "C3*C3": {
+   "scale": 1.0006134626103103,
+   "v1": -0.00044219735502947454,
+   "v2": 0.0017871345478218548,
+   "v3": 0.0006350541132391169,
+   "v4": 0.00046865884799229547
+  },
   "C3-C3": {
-   "scale": 1.0000148564050857,
-   "v1": -0.001050982115559557,
-   "v2": 0.001285447526901419,
-   "v3": 0.0007575926549789287,
-   "v4": 0.0002913193071237836
+   "scale": 1.0005696294758835,
+   "v1": -0.00025,
+   "v2": 0.00025,
+   "v3": 0.0005982655711520842,
+   "v4": 5.4619302247802585e-05
   },
   "C3-Car": {
    "scale": 0.010051835744633586,
@@ -3462,11 +3469,12 @@
    "v6": 3.5e-05
   },
   "C3-Cco": {
-   "scale": 0.7080958540508877,
-   "v1": -0.012,
-   "v2": -0.0019979394192738945,
-   "v3": 0.003953490714911573,
-   "v6": 0.00034199299507794924
+   "scale": 0.8503218123444073,
+   "v1": -0.0008537544959621566,
+   "v2": -0.0040590916533120285,
+   "v3": 0.005377332475542814,
+   "v4": -0.0010924925280543802,
+   "v6": 0.0012798000233857172
   },
   "C3-N2": {
    "scale": 0.9787479810248534,
@@ -3490,11 +3498,11 @@
    "v4": 0.006017874282720523
   },
   "C3-Nam": {
-   "scale": 0.8792228933596572,
-   "v1": -0.000546459989460259,
-   "v2": -0.003108338302125003,
-   "v3": 0.003939514893424801,
-   "v4": -0.0006393000682387562
+   "scale": 0.11213848674533475,
+   "v1": -0.00012409663997713137,
+   "v2": -0.0031685391216873665,
+   "v3": 0.0036464642132875077,
+   "v4": -0.00030695377081398545
   },
   "C3-Nar+": {
    "scale": 0.010051835744633586,
@@ -3518,11 +3526,11 @@
    "v6": -5e-05
   },
   "C3-OH": {
-   "scale": 1.0000178502404167,
-   "v1": -0.0001102953189329802,
-   "v2": -6.541038446289263e-05,
-   "v3": 0.0007309761054294517,
-   "v4": 0.0001391039116921736
+   "scale": 1.0003403948551106,
+   "v1": -0.00020516858033686113,
+   "v2": -0.00012903554908418846,
+   "v3": 0.0007001607802373084,
+   "v4": 0.00017985692468611101
   },
   "C3-Oes": {
    "scale": 0.9687594049990271,
@@ -3532,11 +3540,11 @@
    "v4": -0.0010137178103656519
   },
   "C3-Os": {
-   "scale": 0.991369632320196,
-   "v1": -0.0009811138600110047,
-   "v2": -0.00020947765076285722,
-   "v3": 0.0012027309995724966,
-   "v4": -0.00037313810925304673
+   "scale": 0.8244656004475657,
+   "v1": -0.001032461001922844,
+   "v2": 0.0003626819360723971,
+   "v3": 0.0012971370008097644,
+   "v4": -0.0004378993939530075
   },
   "C3-S2": {
    "scale": 0.9865991903139855,
@@ -3572,6 +3580,13 @@
    "v2": 0.012,
    "v3": 0.0015198814569721082,
    "v4": 0.01
+  },
+  "C3:C3": {
+   "scale": 1.001073297125821,
+   "v1": -0.0006575113996084695,
+   "v2": 0.0018057707417253445,
+   "v3": 0.0011071042541205315,
+   "v4": 0.0010974867274550911
   },
   "C3~C3": {
    "scale": 0.9982461565800501,
@@ -3631,18 +3646,18 @@
    "v4": -0.0004117728290520701
   },
   "Car-Cco": {
-   "scale": 0.9962438013494083,
-   "v1": 0.0005305459501319993,
-   "v2": -0.004916881774986306,
-   "v3": 0.0025381257019573104,
-   "v4": -0.00010462055791355079
+   "scale": 0.9253376267686887,
+   "v1": 0.0007807415574408032,
+   "v2": -0.006690530602492703,
+   "v3": 0.0016549899668252895,
+   "v4": -0.0002681078810314892
   },
   "Car-Nam": {
-   "scale": 1.0035838971803854,
-   "v1": 0.00046130617028194645,
-   "v2": -0.0008904964329326855,
-   "v3": 0.000785558554080917,
-   "v4": -0.0016010835714486674
+   "scale": 1.0156478432387872,
+   "v1": -0.0022495902232294858,
+   "v2": -0.008116877124209202,
+   "v3": 0.0011911420920056174,
+   "v4": 0.00023761204837630654
   },
   "Car-Nno2": {
    "scale": 1.0044409425300496,
@@ -3722,11 +3737,11 @@
    "v3": -0.012
   },
   "Cco-Nam": {
-   "scale": 1.25,
-   "v1": 0.0,
-   "v2": -0.0025,
-   "v3": 0.0,
-   "v4": 0.0072
+   "scale": 1.4333294145603401,
+   "v1": -0.006570616248418722,
+   "v2": -0.010943955165975622,
+   "v3": 0.011566445188544022,
+   "v4": 0.0015
   },
   "Cco-OHc": {
    "scale": 0.962436472249262,

@@ -244,3 +244,37 @@ def test_structure_endpoint_hessian_estimate(server):
     est = body["hessian_estimate"]
     assert st == 200 and est["solute_atoms"] == 3 and est["shell_atoms"] == 3 and est["has_solvent"]
     assert est["full_force_calls"] == 36 and est["partial_force_calls"] == 18
+
+
+@needs_shellff
+def test_server_v030_engine_label_21_elements_and_md_ir_job(server):
+    st, eng = req(server, "GET", "/api/engines")
+    assert st == 200
+    names = {e["name"]: e for e in eng["engines"]}
+    assert names["shellff"]["label"] == "shellff 2026.12.4 (Rust)"
+
+    st, info_zn = req(server, "POST", "/api/structure", {"text": "1\n\nZn 0 0 0\n", "charge": 2})
+    assert st == 200 and info_zn["shellff_supported"] is True
+
+    st, info_fe = req(server, "POST", "/api/structure", {"text": "1\n\nFe 0 0 0\n", "charge": 2})
+    assert st == 200 and info_fe["shellff_supported"] is False
+    assert any("Zn, Se, Br, Rb, I, Cs" in n for n in info_fe["notes"])
+
+    md_res, ev = run(server, {
+        "task": "md_ir",
+        "structure": {"text": WATER, "charge": 0},
+        "params": {
+            "engine": "shellff",
+            "ensemble": "nve",
+            "steps": 300,
+            "dt_fs": 0.5,
+            "temp_k": 300.0,
+            "optimize": True,
+        },
+    })
+    assert md_res["engine"] == "shellff"
+    assert md_res["quantum_correction"] == "harmonic_dipole_velocity_Ramirez2004"
+    assert md_res["etot_std_meV_per_atom"] < 0.25
+    assert len(md_res["spectrum"]["x"]) > 50 and max(md_res["spectrum"]["y"]) == pytest.approx(1.0)
+    assert "3\n" in md_res["trajectory_xyz"] and any(k == "progress" for k, _ in ev)
+

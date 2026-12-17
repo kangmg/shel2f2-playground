@@ -1,4 +1,4 @@
-"""shellff force field through the Rust extension ``msp_core`` (released table 2026.12.3)."""
+"""shellff force field through the Rust extension ``msp_core`` (released table 2026.12.4)."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -9,17 +9,19 @@ import numpy as np
 from .. import chem
 from .base import Engine
 
-TABLE_VERSION = "2026.12.3"
+TABLE_VERSION = "2026.12.4"
 TABLE_PATH = Path(__file__).resolve().parents[1] / "data" / f"shellff_table_{TABLE_VERSION}.json"
-SUPPORTED_Z = {1, 3, 5, 6, 7, 8, 9, 11, 15, 16, 17, 19, 35}   # H Li B C N O F Na P S Cl K Br
+SUPPORTED_Z = {1, 3, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 19, 20, 30, 34, 35, 37, 53, 55}
 
 
 def check_elements(z) -> None:
     bad = sorted({int(k) for k in z} - SUPPORTED_Z)
     if bad:
         names = ", ".join(chem.SYMBOLS[k] if k < len(chem.SYMBOLS) else str(k) for k in bad)
-        raise ValueError(f"shellff does not support {names}; supported elements: "
-                         "H, Li, B, C, N, O, F, Na, P, S, Cl, K, Br")
+        raise ValueError(
+            f"shellff does not support {names}; supported elements: "
+            "H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs"
+        )
 
 
 @lru_cache(maxsize=1)
@@ -66,6 +68,22 @@ class ShellffEngine(Engine):
         self.device = "cpu"
         self.table = load_table()
 
+    @classmethod
+    def from_xyz(cls, xyz_text_or_path: str | Path, charge: int | None = None, spin: int | None = None) -> "ShellffEngine":
+        """Zero-topology constructor: give only raw ``.xyz`` text or file path (+ optional total
+        charge) and automatically perceive covalent fragments, valence-safe bonds, per-atom formal
+        charges, isolated equilibrium ``ref_pos``, and universal ``shellff`` parameters."""
+        if isinstance(xyz_text_or_path, Path) or (
+            isinstance(xyz_text_or_path, str) and "\n" not in xyz_text_or_path and Path(xyz_text_or_path).is_file()
+        ):
+            text = Path(xyz_text_or_path).read_text(encoding="utf-8")
+        else:
+            text = str(xyz_text_or_path)
+        parsed = chem.parse_xyz(text)
+        q = int(parsed.get("charge", 0)) if charge is None else int(charge)
+        spn = int(parsed.get("spin", 1)) if spin is None else int(spin)
+        return cls().setup(parsed["z"], parsed["pos"], charge=q, spin=spn)
+
     def setup(self, z, pos, charge=0, spin=1, fragment_ids=None, formal_charges=None, ref_pos=None, **_ignored):
         """``ref_pos``: the intramolecular reference geometry (resolved per covalent fragment when
         omitted). For clusters from ``microsolvate`` it must be the cluster's ``ref_pos`` to
@@ -87,6 +105,7 @@ class ShellffEngine(Engine):
                 raise ValueError("ref_pos must have one row per atom")
             frag, fc = prepare_topology(z, ref, charge, fragment_ids, formal_charges)
         super().setup(z, pos_a, charge, spin, frag, fc)
+        self.pos = pos_a.copy()
         self.ref_pos = ref
         self.model = msp_core.ShellffModel(self.table, self.z, ref, frag, fc)
         return self

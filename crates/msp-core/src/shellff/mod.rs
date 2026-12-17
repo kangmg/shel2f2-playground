@@ -17,6 +17,7 @@ pub mod params;
 pub mod provisional;
 pub mod reference;
 pub mod ssqe;
+pub mod topo;
 pub mod topology;
 pub mod typed;
 pub mod typing;
@@ -88,6 +89,36 @@ fn interaction_unchecked(
     opts: &ShellOptions,
     guess: Option<&SsqeSolution>,
 ) -> Result<Interaction, ShellffError> {
+    let single_frag = sys.frag.first().is_none_or(|&f0| sys.frag.iter().all(|&f| f == f0));
+    if single_frag {
+        // Without other fragments, inter-fragment charge fields and CT edges vanish identically
+        // (`mu == 0`, `E_inter == 0`, and the cluster solution IS the isolated-fragment reference).
+        let eff_opts = if sys.n_atoms() > 128 && matches!(opts.solver, Solver::Auto) {
+            ShellOptions {
+                dipoles: false,
+                inter_ct: false,
+                ..*opts
+            }
+        } else {
+            *opts
+        };
+        let solution = ssqe::solve(sys, pos, &eff_opts, guess)?;
+        let iso_grad = ssqe::gradient(sys, &solution);
+        let isolated = IsolatedReference {
+            energy: solution.energy,
+            gradient: iso_grad,
+            charges: solution.q.clone(),
+        };
+        return Ok(Interaction {
+            energy: 0.0,
+            gradient: vec![[0.0; 3]; sys.n_atoms()],
+            charge_functional: 0.0,
+            exchange_repulsion: 0.0,
+            dispersion: 0.0,
+            solution,
+            isolated,
+        });
+    }
     let solution = ssqe::solve(sys, pos, opts, guess)?;
     let mut gradient = ssqe::gradient(sys, &solution);
     let isolated = reference::isolated_reference(sys, pos, opts)?;

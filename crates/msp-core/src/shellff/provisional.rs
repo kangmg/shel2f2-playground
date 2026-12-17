@@ -59,6 +59,15 @@ const BR_ANION: AtomType = atom_type([7.0, 1.45, 0.13, 35.0, 3.90, 210.0, 4.24])
 // the rows above, free-atom D3 C6 and r2r4. No reference data has touched them.
 const B: AtomType = atom_type([3.0, 1.95, 0.25, 9.5, 2.70, 99.5, 3.644]);
 const P: AtomType = atom_type([5.0, 1.70, 0.20, 20.0, 4.00, 185.0, 4.297]);
+const SI: AtomType = atom_type([4.0, 1.72, 0.20, 22.0, 3.80, 190.0, 4.35]);
+const SE: AtomType = atom_type([6.0, 1.68, 0.18, 25.0, 4.50, 210.0, 4.45]);
+const I: AtomType = atom_type([7.0, 1.60, 0.16, 32.0, 4.80, 285.0, 4.85]);
+const I_ANION: AtomType = atom_type([7.0, 1.32, 0.11, 47.0, 4.30, 360.0, 4.85]);
+const RB_CATION: AtomType = atom_type([1.0, 2.35, 0.40, 8.8, 10.20, 42.0, 8.60]);
+const CS_CATION: AtomType = atom_type([1.0, 2.15, 0.35, 15.0, 11.50, 78.0, 9.40]);
+const MG_CATION: AtomType = atom_type([2.0, 3.30, 0.75, 0.48, 6.80, 0.65, 5.60]);
+const CA_CATION: AtomType = atom_type([2.0, 2.65, 0.50, 3.20, 8.80, 11.5, 7.20]);
+const ZN_CATION: AtomType = atom_type([2.0, 2.95, 0.65, 1.85, 7.60, 4.50, 6.10]);
 
 /// Bonded if `r < BOND_TOLERANCE (r_cov_i + r_cov_j)` and both atoms share a fragment.
 pub const BOND_TOLERANCE: f64 = 1.3;
@@ -82,17 +91,27 @@ fn element(z: i32) -> Result<(f64, f64), ShellffError> {
         8 => (0.66, 3.44),
         9 => (0.57, 3.98),
         11 => (1.66, 0.93),
+        12 => (1.41, 1.31),
+        14 => (1.11, 1.90),
         15 => (1.07, 2.19),
         16 => (1.05, 2.58),
         17 => (1.02, 3.16),
         19 => (2.03, 0.82),
+        20 => (1.76, 1.00),
+        30 => (1.22, 1.65),
+        34 => (1.20, 2.55),
         35 => (1.20, 2.96),
+        37 => (2.20, 0.82),
+        53 => (1.39, 2.66),
+        55 => (2.44, 0.79),
         _ => return Err(ShellffError::UnsupportedElement(z)),
     })
 }
 
-/// Supported atomic numbers.
-pub const ELEMENTS: [i32; 13] = [1, 3, 5, 6, 7, 8, 9, 11, 15, 16, 17, 19, 35];
+/// Supported atomic numbers (21 elements).
+pub const ELEMENTS: [i32; 21] = [
+    1, 3, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 19, 20, 30, 34, 35, 37, 53, 55,
+];
 
 /// Covalent radius (Angstrom).
 pub fn covalent_radius(z: i32) -> Result<f64, ShellffError> {
@@ -140,15 +159,29 @@ pub fn atom_type_table() -> Vec<(&'static str, [f64; 7])> {
         ("Br-", row(&BR_ANION)),
         ("B", row(&B)),
         ("P", row(&P)),
+        ("Si", row(&SI)),
+        ("Se", row(&SE)),
+        ("I", row(&I)),
+        ("I-", row(&I_ANION)),
+        ("Rb+", row(&RB_CATION)),
+        ("Cs+", row(&CS_CATION)),
+        ("Mg2+", row(&MG_CATION)),
+        ("Ca2+", row(&CA_CATION)),
+        ("Zn2+", row(&ZN_CATION)),
     ]
 }
 
+/// Whether `z` is supported solely as a monatomic metal cation (`Li+, Na+, K+, Rb+, Cs+, Mg2+, Ca2+, Zn2+`).
+pub fn is_monatomic_cation_element(z: i32) -> bool {
+    matches!(z, 3 | 11 | 12 | 19 | 20 | 30 | 37 | 55)
+}
+
 fn is_alkali(z: i32) -> bool {
-    matches!(z, 3 | 11 | 19)
+    is_monatomic_cation_element(z)
 }
 
 fn is_halogen(z: i32) -> bool {
-    matches!(z, 9 | 17 | 35)
+    matches!(z, 9 | 17 | 35 | 53)
 }
 
 /// Index into [`TYPE_NAMES`] of the atom type of one atom.
@@ -158,11 +191,14 @@ fn select_type(
     bonded: bool,
     formal_charge: f64,
 ) -> Result<usize, ShellffError> {
-    if is_alkali(z) && (bonded || formal_charge <= 0.0) {
-        return Err(ShellffError::InvalidInput(format!(
-            "atom {atom}: Z={z} is supported only as a monatomic cation (its own fragment, \
-             formal charge +1, no bonds); neutral or bonded alkali atoms have no parameters"
-        )));
+    if is_alkali(z) {
+        let req = if matches!(z, 12 | 20 | 30) { 2.0 } else { 1.0 };
+        if bonded || (formal_charge - req).abs() > 1.0e-6 {
+            return Err(ShellffError::InvalidInput(format!(
+                "atom {atom}: Z={z} is supported only as a monatomic cation (its own fragment, \
+                 formal charge {req:+}, no bonds); neutral or bonded metal atoms have no parameters"
+            )));
+        }
     }
     let cation = !bonded && formal_charge > 0.0;
     let anion = !bonded && formal_charge < 0.0;
@@ -174,9 +210,16 @@ fn select_type(
         16 => 5,
         5 => 14,
         15 => 15,
+        14 => 16,
+        34 => 17,
         3 if cation => 8,
         11 if cation => 9,
         19 if cation => 10,
+        37 if cation => 20,
+        55 if cation => 21,
+        12 if cation => 22,
+        20 if cation => 23,
+        30 if cation => 24,
         9 => {
             if anion {
                 11
@@ -198,13 +241,21 @@ fn select_type(
                 7
             }
         }
+        53 => {
+            if anion {
+                19
+            } else {
+                18
+            }
+        }
         _ => return Err(ShellffError::UnsupportedElement(z)),
     })
 }
 
 /// Names of the atom types, in the order of [`atom_type_table`] and [`ParameterTable`].
-pub const TYPE_NAMES: [&str; 16] = [
+pub const TYPE_NAMES: [&str; 25] = [
     "H", "C", "N", "O", "F", "S", "Cl", "Br", "Li+", "Na+", "K+", "F-", "Cl-", "Br-", "B", "P",
+    "Si", "Se", "I", "I-", "Rb+", "Cs+", "Mg2+", "Ca2+", "Zn2+",
 ];
 
 /// Parameters of one atom type in a [`ParameterTable`] (atomic units).
@@ -341,27 +392,88 @@ impl ParameterTable {
     }
 }
 
-/// Covalent bonds inside fragments from covalent radii (alkali metals never bond).
+/// Maximum covalent coordination number for valence-safe bond perception.
+pub fn max_covalent_valence(z: i32, hypervalent_halogen: bool) -> usize {
+    if is_monatomic_cation_element(z) {
+        return 0;
+    }
+    match z {
+        1 | 9 => 1,
+        17 | 35 | 53 => {
+            if hypervalent_halogen {
+                6
+            } else {
+                1
+            }
+        }
+        8 => 3,
+        5 | 6 | 7 => 4,
+        14 => 5,
+        15 | 16 | 34 => 6,
+        _ => 6,
+    }
+}
+
+/// Covalent bonds inside fragments from covalent radii with valence-safe coordination caps
+/// (monatomic metal cations never bond; H and F cap at 1 bond to their nearest covalent partner,
+/// preventing short H-bonds and steric clashes from creating 2-coordinate hydrogens).
 pub fn detect_bonds(
     z: &[i32],
     pos_ang: &[[f64; 3]],
     fragment_ids: &[u32],
 ) -> Result<Vec<(usize, usize)>, ShellffError> {
-    let mut bonds = Vec::new();
-    for i in 0..z.len() {
-        for j in (i + 1)..z.len() {
-            if fragment_ids[i] != fragment_ids[j] || is_alkali(z[i]) || is_alkali(z[j]) {
+    let n = z.len();
+    let mut rcov = Vec::with_capacity(n);
+    for &zi in z {
+        rcov.push(element(zi)?.0);
+    }
+    let mut cands: Vec<(f64, usize, usize)> = Vec::new();
+    let mut oxo_count = vec![0usize; n];
+    for i in 0..n {
+        if is_alkali(z[i]) {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if fragment_ids[i] != fragment_ids[j] || is_alkali(z[j]) {
                 continue;
             }
-            let cutoff = BOND_TOLERANCE * (element(z[i])?.0 + element(z[j])?.0);
+            let rsum = rcov[i] + rcov[j];
+            let cutoff = BOND_TOLERANCE * rsum;
             let d2: f64 = (0..3)
                 .map(|k| (pos_ang[i][k] - pos_ang[j][k]).powi(2))
                 .sum();
             if d2 < cutoff * cutoff {
-                bonds.push((i, j));
+                let ratio = d2.sqrt() / rsum;
+                if ratio < 1.22 {
+                    if matches!(z[i], 17 | 35 | 53) && matches!(z[j], 8 | 9) {
+                        oxo_count[i] += 1;
+                    }
+                    if matches!(z[j], 17 | 35 | 53) && matches!(z[i], 8 | 9) {
+                        oxo_count[j] += 1;
+                    }
+                }
+                cands.push((ratio, i, j));
             }
         }
     }
+    cands.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let max_deg: Vec<usize> = (0..n)
+        .map(|i| max_covalent_valence(z[i], oxo_count[i] >= 2))
+        .collect();
+    let mut deg = vec![0usize; n];
+    let mut bonds = Vec::with_capacity(cands.len());
+    for &(_ratio, i, j) in &cands {
+        if deg[i] < max_deg[i] && deg[j] < max_deg[j] {
+            deg[i] += 1;
+            deg[j] += 1;
+            bonds.push((i, j));
+        }
+    }
+    bonds.sort_unstable();
     Ok(bonds)
 }
 
@@ -387,9 +499,12 @@ pub fn assign_ct_classes(z: &[i32], formal_charges: &[f64], bonds: &[(usize, usi
             } else if z[i] == 1 {
                 i8::from(
                     nb.iter()
-                        .any(|&j| matches!(z[j], 7 | 8 | 16) || is_halogen(z[j])),
+                        .any(|&j| matches!(z[j], 7 | 8 | 16 | 34) || is_halogen(z[j])),
                 )
-            } else if matches!(z[i], 8 | 16) || is_halogen(z[i]) || (z[i] == 7 && nb.len() <= 3) {
+            } else if matches!(z[i], 8 | 16 | 34)
+                || (is_halogen(z[i]) && nb.len() == 1)
+                || (z[i] == 7 && nb.len() <= 3)
+            {
                 -1
             } else {
                 0

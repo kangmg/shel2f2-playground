@@ -42,7 +42,7 @@ def test_formal_charge_guess_sums_to_total():
 
 
 def test_solvent_catalog():
-    assert len(solvents.summary()) == 122
+    assert len(solvents.summary()) == 190
     w = solvents.get("water")
     assert w["z"] == [8, 1, 1] and len(w["coords"]) == 3
     assert solvents.get("H2O")["key"] == "water"  # alias

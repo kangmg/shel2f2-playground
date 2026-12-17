@@ -3,7 +3,7 @@
 A local web playground: one command starts a small Python server on `127.0.0.1`, the browser
 page talks to it, and every calculation runs on your own machine.
 
-- **Microsolvation** with the shellff force field (released table `2026.12.3`) and the Rust
+- **Microsolvation** with the shellff force field (released table `2026.12.4`, `shellff-typing-2`, 68 atom types across 21 elements, 190-solvent catalog) and the Rust
   placement / iterative growth from multi-step-reactions-harness (`msp_core`, no PyTorch).
 - **Geometry optimisation** with shellff (Rust L-BFGS, charges re-solved every step).
 - **IR spectra** by finite differences with one of four engines: `shellff`, Mena-LAM
@@ -77,7 +77,7 @@ takes the server down; **Cancel** kills the worker.
 ## Using the page
 
 1. Paste or upload an XYZ (or pick an example), set the total charge and multiplicity, **Check**.
-2. **Optimise** (shellff) or **Microsolvate** with a solvent from the 122-solvent catalog
+2. **Optimise** (shellff) or **Microsolvate** with a solvent from the 190-solvent catalog
    (OrbMol v2-optimised geometries) and a molecule count. Clusters come back ranked with
    total and interaction energies (kcal/mol and eV); click a row to view it, colour atoms by
    charge, or **use as input**.
@@ -103,7 +103,7 @@ takes the server down; **Cancel** kills the worker.
 5. **Downloads**: XYZ, multi-frame XYZ (trajectory, clusters), spectrum and mode CSV, and the
    job recipe JSON.
 
-shellff covers H, Li, B, C, N, O, F, Na, P, S, Cl, K, Br. A cluster from microsolvation carries
+shellff (`2026.12.4`, `shellff-typing-2`) covers 21 elements: `H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs` (68 atom types, up to 3,000+ atoms via `Solver::Auto` Jacobi-PCG). It operates **zero-topology directly from raw `.xyz` coordinates (+ optional total charge)** via `ShellffEngine.from_xyz(xyz_text, charge=...)` / `ShellffEngine().setup(z, pos, charge=...)` — no user topology, bond table, or atom-type file is required (valence-safe covalent bonds, disconnected fragments, per-atom formal charges, and isolated equilibrium `ref_pos` from 309 reference molecules + typed equilibrium rules are perceived automatically; coverage applies to non-reactive closed-shell systems with a fixed covalent graph per run). Python MD + dynamic IR utilities (`nve_velocity_verlet`, `langevin_md`, `dacf_ir_spectrum`) are also available in `microsolvation_playground.md`. A cluster from microsolvation carries
 its reference geometry (`ref_pos`); jobs on it rebuild the shellff model from that reference,
 so energies match the microsolvation run.
 

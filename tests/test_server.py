@@ -80,7 +80,7 @@ def test_static_and_catalog(server):
     assert req(server, "GET", "/vendor/3Dmol-min.js")[0] == 200
     assert req(server, "GET", "/../server.py")[0] == 404
     st, body = req(server, "GET", "/api/solvents")
-    assert st == 200 and len(body["solvents"]) == 122
+    assert st == 200 and len(body["solvents"]) == 190
     st, body = req(server, "GET", "/api/engines")
     names = {e["name"]: e for e in body["engines"]}
     assert names["toy"]["available"] and {"shellff", "mena", "orbmol"} <= set(names)

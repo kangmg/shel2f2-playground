@@ -50,6 +50,16 @@ pub const IMPROPER_K: f64 = 0.02;
 pub const IMPROPER_K_CARBONYL: f64 = 0.08;
 /// Saturation scale `s0` of the decoupled improper wagging term `1/2 wag_k s0^2 tanh^2(s/s0)`.
 pub const WAG_S0: f64 = 0.35;
+/// Pseudo-Huber anharmonic damping gamma (dimensionless) of large angle deformations in `shellff-typing-2`.
+pub const ANGLE_ANHARM_GAMMA: f64 = 0.45;
+/// Pseudo-Huber anharmonic damping gamma (bohr^-2) of Urey-Bradley 1-3 springs in `shellff-typing-2`.
+pub const UB_ANHARM_GAMMA: f64 = 0.35;
+/// Amplitude (hartree) of the `1-5+` dimensionless Slater-overlap intramolecular H-bond well in `shellff-typing-2`.
+pub const INTRA_HB_AMP: f64 = 0.0135;
+/// Universal dimensionless Slater-overlap equilibrium `x0 = sqrt(a_i a_j) r_hb` of intramolecular H-bonds.
+pub const INTRA_HB_X0: f64 = 8.05;
+/// Dimensionless Slater-overlap Gaussian width of intramolecular H-bonds.
+pub const INTRA_HB_SIGMA: f64 = 1.55;
 
 /// UFF effective charge `Z*` of the bond force-constant rule.
 fn uff_charge(z: i32) -> f64 {
@@ -60,10 +70,13 @@ fn uff_charge(z: i32) -> f64 {
         7 => 2.544,
         8 => 2.300,
         9 => 1.735,
+        14 => 2.323,
         15 => 2.863,
         16 => 2.703,
         17 => 2.348,
+        34 => 2.764,
         35 => 2.519,
+        53 => 2.650,
         _ => 2.0,
     }
 }
@@ -77,8 +90,10 @@ fn sp3_barrier(z: i32) -> f64 {
         6 => 2.119,
         7 => 1.8,
         8 => 0.5,
-        15 => 1.0, // UNFITTED placeholder
+        14 => 1.0,
+        15 => 1.0,
         16 => 0.76,
+        34 => 0.65,
         _ => 0.0,
     }
 }
@@ -94,7 +109,7 @@ pub enum Hybridisation {
 }
 
 /// Hybridisation from element and coordination number. Three-coordinate N and two-coordinate
-/// O / S next to a pi centre (amide, aniline, nitro, ester, phenol, enol) count as sp2
+/// O / S / Se next to a pi centre (amide, aniline, nitro, ester, phenol, enol) count as sp2
 /// because their lone pair conjugates.
 pub fn hybridisation(z: &[i32], neighbours: &[Vec<usize>]) -> Vec<Hybridisation> {
     use Hybridisation::{Sp, Sp2, Sp3, Terminal};
@@ -105,17 +120,18 @@ pub fn hybridisation(z: &[i32], neighbours: &[Vec<usize>]) -> Vec<Hybridisation>
             match (z[i], c) {
                 (_, 0) => Terminal,
                 (6, 1 | 2) | (7, 1) => Sp,
-                (5 | 6, 3) | (7, 2) | (8 | 16, 1) => Sp2,
-                (5 | 6 | 7 | 8 | 15 | 16, _) => Sp3,
+                (5 | 6, 3) | (7, 2) | (8 | 16 | 34, 1) => Sp2,
+                (5 | 6 | 7 | 8 | 14 | 15 | 16 | 34, _) => Sp3,
+                (17 | 35 | 53, 2..) => Sp3,
                 _ => Terminal,
             }
         })
         .collect();
-    let pi_centre = |j: usize| matches!((z[j], base[j]), (6 | 7, Sp | Sp2) | (8 | 16, Sp2));
+    let pi_centre = |j: usize| matches!((z[j], base[j]), (6 | 7, Sp | Sp2) | (8 | 16 | 34, Sp2));
     (0..n)
         .map(|i| {
             let c = neighbours[i].len();
-            let conjugating = matches!((z[i], c), (7, 3) | (8 | 16, 2));
+            let conjugating = matches!((z[i], c), (7, 3) | (8 | 16 | 34, 2));
             if conjugating && neighbours[i].iter().any(|&j| pi_centre(j)) {
                 Sp2
             } else {
@@ -291,6 +307,8 @@ pub struct IntraParams {
     pub impropers: Vec<ImproperTerm>,
     /// 1-4 (scaled) and 1-5+ pairs inside fragments.
     pub nb_pairs: Vec<WeightedPair>,
+    /// 1-5+ topological pairs inside fragments eligible for donor-acceptor H-bond stabilization.
+    pub hb_pairs: Vec<(usize, usize)>,
     /// 1-2, 1-3 and (if scaled) 1-4 pairs whose reference-charge Coulomb energy
     /// `weight q0_i q0_j J_ij(r)` is removed from the intramolecular electrostatics.
     pub es_exclusions: Vec<WeightedPair>,
@@ -303,6 +321,12 @@ pub struct IntraParams {
     /// Intramolecular electrostatic energy at the reference geometry (hartree), subtracted
     /// so that the term vanishes there.
     pub es_offset: f64,
+    /// Pseudo-Huber anharmonic damping gamma for angle bending (`0.0` = pure cosine-harmonic).
+    pub angle_anharm: f64,
+    /// Pseudo-Huber anharmonic damping gamma for Urey-Bradley 1-3 springs (`0.0` = pure harmonic).
+    pub ub_anharm: f64,
+    /// Amplitude (hartree) of `1-5+` intramolecular H-bond stabilization (`0.0` = off).
+    pub intra_hb_amp: f64,
 }
 
 type V3 = [f64; 3];
@@ -390,13 +414,28 @@ impl IntraParams {
             let (ru, rv) = (dot(u, u).sqrt(), dot(v, v).sqrt());
             let c = dot(u, v) / (ru * rv);
             let de_dc = if a.linear {
-                out.angle += a.k_theta * (1.0 + c);
-                a.k_theta
+                if self.angle_anharm > 0.0 {
+                    let w = (2.0 * (1.0 + c)).max(0.0);
+                    let sw = (1.0 + self.angle_anharm * w).sqrt();
+                    out.angle += (a.k_theta / self.angle_anharm) * (sw - 1.0);
+                    a.k_theta / sw
+                } else {
+                    out.angle += a.k_theta * (1.0 + c);
+                    a.k_theta
+                }
             } else {
                 let (s0, c0) = a.theta0.sin_cos();
-                let kc = a.k_theta / (s0 * s0);
-                out.angle += 0.5 * kc * (c - c0) * (c - c0);
-                kc * (c - c0)
+                if self.angle_anharm > 0.0 {
+                    let dc = c - c0;
+                    let u2 = (dc * dc) / (s0 * s0);
+                    let su = (1.0 + self.angle_anharm * u2).sqrt();
+                    out.angle += (a.k_theta / self.angle_anharm) * (su - 1.0);
+                    (a.k_theta / (s0 * s0)) * dc / su
+                } else {
+                    let kc = a.k_theta / (s0 * s0);
+                    out.angle += 0.5 * kc * (c - c0) * (c - c0);
+                    kc * (c - c0)
+                }
             };
             for x in 0..3 {
                 let gi = de_dc * (v[x] / (ru * rv) - c * u[x] / (ru * ru));
@@ -410,8 +449,14 @@ impl IntraParams {
             let d = sub(pos[ub.i], pos[ub.k]);
             let r = dot(d, d).sqrt();
             let dr = r - ub.r0;
-            out.angle += 0.5 * ub.k_ub * dr * dr;
-            let radial = ub.k_ub * dr / r;
+            let radial = if self.ub_anharm > 0.0 {
+                let sub_s = (1.0 + self.ub_anharm * dr * dr).sqrt();
+                out.angle += (ub.k_ub / self.ub_anharm) * (sub_s - 1.0);
+                ub.k_ub * dr / (sub_s * r)
+            } else {
+                out.angle += 0.5 * ub.k_ub * dr * dr;
+                ub.k_ub * dr / r
+            };
             axpy(grad, ub.i, radial, d);
             axpy(grad, ub.k, -radial, d);
         }
@@ -472,6 +517,27 @@ impl IntraParams {
             out.dispersion += p.weight * e_disp;
             axpy(grad, p.i, p.weight * radial / r, d);
             axpy(grad, p.j, -p.weight * radial / r, d);
+        }
+        if self.intra_hb_amp > 0.0 {
+            for &(i, j) in &self.hb_pairs {
+                if sys.ct_class[i] * sys.ct_class[j] != -1 {
+                    continue;
+                }
+                let amp = self.intra_hb_amp * sys.ct_c[i] * sys.ct_c[j];
+                if amp == 0.0 {
+                    continue;
+                }
+                let d = sub(pos[i], pos[j]);
+                let r = dot(d, d).sqrt();
+                let width = (sys.slater_a[i] * sys.slater_a[j]).sqrt();
+                let x = width * r;
+                let dx = (x - INTRA_HB_X0) / INTRA_HB_SIGMA;
+                let e_hb = -amp * (-0.5 * dx * dx).exp();
+                let de_dr = -e_hb * dx / INTRA_HB_SIGMA * width;
+                out.dispersion += e_hb;
+                axpy(grad, i, de_dr / r, d);
+                axpy(grad, j, -de_dr / r, d);
+            }
         }
         for p in &self.es_exclusions {
             let d = sub(pos[p.i], pos[p.j]);
@@ -711,7 +777,7 @@ pub fn provisional_intra(
             if quads.is_empty() {
                 continue;
             }
-            let chalcogen = |a: usize| matches!(z[a], 8 | 16);
+            let chalcogen = |a: usize| matches!(z[a], 8 | 16 | 34);
             let (periodicity, barrier, sign) = match (hyb[j], hyb[k]) {
                 (Sp3, Sp3) if chalcogen(j) && chalcogen(k) => (2, TORSION_CHALCOGEN, 1.0),
                 (Sp3, Sp3) => (3, (sp3_barrier(z[j]) * sp3_barrier(z[k])).sqrt(), 1.0),
@@ -744,7 +810,7 @@ pub fn provisional_intra(
         let carbonyl = z[c] == 6
             && nb
                 .iter()
-                .any(|&x| neighbours[x].len() == 1 && matches!(z[x], 7 | 8 | 16));
+                .any(|&x| neighbours[x].len() == 1 && matches!(z[x], 7 | 8 | 16 | 34));
         out.impropers.push(ImproperTerm {
             centre: c,
             a: nb[0],
@@ -790,6 +856,9 @@ pub fn provisional_intra(
                     j,
                     weight: nb_weight,
                 });
+            }
+            if depth >= 4 {
+                out.hb_pairs.push((i, j));
             }
             if es_weight != 0.0 {
                 out.es_exclusions.push(WeightedPair {

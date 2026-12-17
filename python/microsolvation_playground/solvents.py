@@ -1,4 +1,4 @@
-"""Solvent catalog: 122 solvents from the shellff catalog, OrbMol v2 optimised geometries."""
+"""Solvent catalog: 190 universal solvents from the shellff catalog, OrbMol v2 optimised geometries."""
 from __future__ import annotations
 
 import json

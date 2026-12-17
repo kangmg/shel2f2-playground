@@ -1,4 +1,5 @@
-//! Atom and bond typing of the universal parameter table (scheme `shellff-typing-1`).
+//! Atom and bond typing of the universal parameter table (scheme `shellff-typing-2`,
+//! backwards-compatible loader support for `shellff-typing-1`).
 //!
 //! The types are a deterministic function of the molecular graph: element, number of
 //! neighbours, the neighbours' elements and coordination, and ring aromaticity. Formal charges
@@ -10,11 +11,20 @@
 use super::params::ShellffError;
 use super::topology::neighbour_lists;
 
-/// Version tag of the typing rules; a typed parameter table made for another version is refused.
-pub const TYPING_VERSION: &str = "shellff-typing-1";
+/// Version tag of the typing rules; a typed parameter table made for an unsupported version is refused.
+pub const TYPING_VERSION: &str = "shellff-typing-2";
+/// Legacy v1 typing tag (58 atom types, tables `2026.12.0` .. `2026.12.3`).
+pub const LEGACY_TYPING_VERSION: &str = "shellff-typing-1";
+/// Number of atom types in `shellff-typing-1` (first 58 entries of [`ATOM_TYPES`]).
+pub const LEGACY_ATOM_TYPE_COUNT: usize = 58;
+
+/// Whether `version` is supported by this build (`shellff-typing-2` or legacy `shellff-typing-1`).
+pub fn is_supported_typing_version(version: &str) -> bool {
+    version == TYPING_VERSION || version == LEGACY_TYPING_VERSION
+}
 
 /// `(name, atomic number, charge-transfer class)` of every atom type (-1 donor, +1 acceptor).
-pub const ATOM_TYPES: [(&str, i32, i8); 58] = [
+pub const ATOM_TYPES: [(&str, i32, i8); 68] = [
     ("Hw", 1, 1),
     ("HO", 1, 1),
     ("HN", 1, 1),
@@ -73,11 +83,26 @@ pub const ATOM_TYPES: [(&str, i32, i8); 58] = [
     ("Li+", 3, 1),
     ("Na+", 11, 1),
     ("K+", 19, 1),
+    ("Clo", 17, 0),
+    ("Ic", 53, -1),
+    ("I-", 53, -1),
+    ("Si4", 14, 0),
+    ("Se2", 34, -1),
+    ("Rb+", 37, 1),
+    ("Cs+", 55, 1),
+    ("Mg2+", 12, 1),
+    ("Ca2+", 20, 1),
+    ("Zn2+", 30, 1),
 ];
 
 /// Index of a type name in [`ATOM_TYPES`].
 pub fn type_index(name: &str) -> Option<usize> {
     ATOM_TYPES.iter().position(|t| t.0 == name)
+}
+
+/// Atomic number `Z` of a known atom type.
+pub fn type_z(name: &str) -> Option<i32> {
+    type_index(name).map(|k| ATOM_TYPES[k].1)
 }
 
 /// Charge-transfer class of a type (-1 donor, +1 acceptor, 0 none).
@@ -90,12 +115,12 @@ fn invalid(msg: String) -> ShellffError {
 }
 
 fn is_chalcogen(z: i32) -> bool {
-    matches!(z, 8 | 16)
+    matches!(z, 8 | 16 | 34)
 }
 
 /// Smallest ring through the bond `a-b` with at most six atoms (breadth-first from `a` to `b`
 /// without the bond itself; neighbours are visited in index order).
-fn ring_through(neigh: &[Vec<usize>], a: usize, b: usize) -> Option<Vec<usize>> {
+pub fn ring_through(neigh: &[Vec<usize>], a: usize, b: usize) -> Option<Vec<usize>> {
     const UNSEEN: usize = usize::MAX;
     const ROOT: usize = usize::MAX - 1;
     let mut parent = vec![UNSEEN; neigh.len()];
@@ -124,8 +149,9 @@ fn ring_through(neigh: &[Vec<usize>], a: usize, b: usize) -> Option<Vec<usize>> 
     None
 }
 
-/// Per atom: 0, or a bit mask of the aromatic ring sizes it belongs to (1: five, 2: six).
-pub fn aromatic_atoms(z: &[i32], neigh: &[Vec<usize>]) -> Vec<u8> {
+/// Aromatic atom bitmask (`1` for 5-ring, `2` for 6-ring) AND the sorted unique elementary
+/// 5/6-membered aromatic rings.
+pub fn aromatic_rings(z: &[i32], neigh: &[Vec<usize>]) -> (Vec<u8>, Vec<Vec<usize>>) {
     let cn = |i: usize| neigh[i].len();
     let exocyclic_chalcogen = |i: usize| neigh[i].iter().any(|&j| is_chalcogen(z[j]) && cn(j) == 1);
     let member = |i: usize, size: usize| match z[i] {
@@ -136,7 +162,7 @@ pub fn aromatic_atoms(z: &[i32], neigh: &[Vec<usize>]) -> Vec<u8> {
     let lone_pair_donor =
         |i: usize| (z[i] == 7 && cn(i) == 3) || (is_chalcogen(z[i]) && cn(i) == 2);
     let mut out = vec![0u8; z.len()];
-    let mut seen: Vec<Vec<usize>> = Vec::new();
+    let mut rings: Vec<Vec<usize>> = Vec::new();
     for a in 0..z.len() {
         for &b in &neigh[a] {
             if b < a {
@@ -149,24 +175,99 @@ pub fn aromatic_atoms(z: &[i32], neigh: &[Vec<usize>]) -> Vec<u8> {
             if size != 5 && size != 6 {
                 continue;
             }
-            let mut key = ring.clone();
+            let mut key = ring;
             key.sort_unstable();
-            if seen.contains(&key) {
+            if rings.contains(&key) {
                 continue;
             }
-            seen.push(key);
-            if !ring.iter().all(|&i| member(i, size)) {
+            if !key.iter().all(|&i| member(i, size)) {
                 continue;
             }
-            if size == 5 && !ring.iter().any(|&i| lone_pair_donor(i)) {
+            if size == 5 && !key.iter().any(|&i| lone_pair_donor(i)) {
                 continue;
             }
-            for &i in &ring {
+            for &i in &key {
                 out[i] |= if size == 5 { 1 } else { 2 };
+            }
+            rings.push(key);
+        }
+    }
+    (out, rings)
+}
+
+/// Per atom: 0, or a bit mask of the aromatic ring sizes it belongs to (1: five, 2: six).
+pub fn aromatic_atoms(z: &[i32], neigh: &[Vec<usize>]) -> Vec<u8> {
+    aromatic_rings(z, neigh).0
+}
+
+/// Positive formal Hückel pi-electron excess `(N_pi - (|V_comp| + N_5))` per edge-fused aromatic
+/// ring system, and per-atom `Nar+` flag for 3-coordinate cationic aromatic nitrogens.
+pub fn cationic_aromatic_info(
+    z: &[i32],
+    neigh: &[Vec<usize>],
+    rings: &[Vec<usize>],
+) -> (Vec<bool>, Vec<(Vec<usize>, usize)>) {
+    let n = z.len();
+    let mut is_cat_nar = vec![false; n];
+    let mut comp_charges: Vec<(Vec<usize>, usize)> = Vec::new();
+    if rings.is_empty() {
+        return (is_cat_nar, comp_charges);
+    }
+    let pi = |u: usize| -> usize {
+        let c = neigh[u].len();
+        if (z[u] == 7 && c == 3) || (is_chalcogen(z[u]) && c == 2) {
+            2
+        } else {
+            1
+        }
+    };
+    let nr = rings.len();
+    let mut visited = vec![false; nr];
+    for start in 0..nr {
+        if visited[start] {
+            continue;
+        }
+        let mut comp_r = Vec::new();
+        let mut stack = vec![start];
+        visited[start] = true;
+        while let Some(ra) = stack.pop() {
+            comp_r.push(ra);
+            for rb in 0..nr {
+                if !visited[rb]
+                    && rings[ra].iter().filter(|u| rings[rb].contains(u)).count() >= 2
+                {
+                    visited[rb] = true;
+                    stack.push(rb);
+                }
+            }
+        }
+        let mut verts: Vec<usize> = comp_r.iter().flat_map(|&ri| rings[ri].iter().copied()).collect();
+        verts.sort_unstable();
+        verts.dedup();
+        let n5 = comp_r.iter().filter(|&&ri| rings[ri].len() == 5).count();
+        let n_pi: usize = verts.iter().map(|&u| pi(u)).sum();
+        let neutral_pi = verts.len() + n5;
+        if n_pi > neutral_pi {
+            let excess = n_pi - neutral_pi;
+            let mut carriers = Vec::new();
+            for &ri in &comp_r {
+                let r_pi: usize = rings[ri].iter().map(|&u| pi(u)).sum();
+                if r_pi > 6 {
+                    for &u in &rings[ri] {
+                        if z[u] == 7 && neigh[u].len() == 3 && !is_cat_nar[u] {
+                            is_cat_nar[u] = true;
+                            carriers.push(u);
+                        }
+                    }
+                }
+            }
+            if !carriers.is_empty() {
+                carriers.sort_unstable();
+                comp_charges.push((carriers, excess));
             }
         }
     }
-    out
+    (is_cat_nar, comp_charges)
 }
 
 /// Type name of every atom. `formal_charges` are only checked for monatomic ions.
@@ -181,7 +282,8 @@ pub fn atom_types(
     }
     let neigh = neighbour_lists(n, bonds);
     let cn = |i: usize| neigh[i].len();
-    let arom = aromatic_atoms(z, &neigh);
+    let (arom, rings) = aromatic_rings(z, &neigh);
+    let (cat_nar, _) = cationic_aromatic_info(z, &neigh, &rings);
     let terminal_chalcogens = |i: usize| {
         neigh[i]
             .iter()
@@ -190,21 +292,6 @@ pub fn atom_types(
     };
     let carbonyl_c = |i: usize| z[i] == 6 && cn(i) == 3 && terminal_chalcogens(i) >= 1;
     let unsaturated = |i: usize| (z[i] == 6 && cn(i) <= 3) || (z[i] == 7 && cn(i) <= 2);
-    let cationic_aromatic_n = |i: usize| {
-        if !(z[i] == 7 && cn(i) == 3 && arom[i] != 0) {
-            return false;
-        }
-        if arom[i] & 2 != 0 {
-            return true;
-        }
-        neigh[i].iter().any(|&c| {
-            z[c] == 6
-                && arom[c] != 0
-                && neigh[c]
-                    .iter()
-                    .any(|&m| m != i && z[m] == 7 && cn(m) == 3 && arom[m] != 0)
-        })
-    };
     let nitrogen = |i: usize| -> &'static str {
         match cn(i) {
             0 | 1 => "N1",
@@ -221,7 +308,7 @@ pub fn atom_types(
                 if terminal_chalcogens(i) >= 2 {
                     "Nno2"
                 } else if arom[i] != 0 {
-                    if cationic_aromatic_n(i) {
+                    if cat_nar[i] {
                         "Nar+"
                     } else {
                         "Npl"
@@ -314,8 +401,17 @@ pub fn atom_types(
                     "Fi"
                 }
             }
-            17 => "Clc",
+            17 => {
+                if cn(i) >= 2 {
+                    "Clo"
+                } else {
+                    "Clc"
+                }
+            }
             35 => "Brc",
+            53 => "Ic",
+            14 => "Si4",
+            34 => "Se2",
             5 => {
                 if cn(i) >= 4 {
                     "B4"
@@ -357,9 +453,15 @@ pub fn atom_types(
                 3 => ("Li+", 1.0),
                 11 => ("Na+", 1.0),
                 19 => ("K+", 1.0),
+                37 => ("Rb+", 1.0),
+                55 => ("Cs+", 1.0),
+                12 => ("Mg2+", 2.0),
+                20 => ("Ca2+", 2.0),
+                30 => ("Zn2+", 2.0),
                 9 => ("F-", -1.0),
                 17 => ("Cl-", -1.0),
                 35 => ("Br-", -1.0),
+                53 => ("I-", -1.0),
                 other => {
                     return Err(invalid(format!(
                         "atom {i}: an isolated atom of Z={other} has no shellff atom type"
@@ -373,7 +475,7 @@ pub fn atom_types(
                 )));
             }
             out[i] = name;
-        } else if matches!(z[i], 3 | 11 | 19) {
+        } else if matches!(z[i], 3 | 11 | 12 | 19 | 20 | 30 | 37 | 55) {
             return Err(invalid(format!(
                 "atom {i}: Z={} is supported only as a monatomic cation (no bonds)",
                 z[i]
@@ -432,7 +534,7 @@ pub fn bond_key(a: &str, b: &str) -> String {
 }
 
 /// Key of an angle type: `end-centre-end` with the ends sorted.
-pub fn angle_key(a: &str, centre: &str, c: &str) -> String {
+pub fn angle_key(a: &str, centre: &str, c: str_ref::Str) -> String {
     if a <= c {
         format!("{a}-{centre}-{c}")
     } else {
@@ -440,9 +542,66 @@ pub fn angle_key(a: &str, centre: &str, c: &str) -> String {
     }
 }
 
-/// Key of the torsions about the bond `b-c` (any end atoms).
+mod str_ref {
+    pub type Str<'a> = &'a str;
+}
+
+/// Legacy bond-pair key of the torsions about `b-c` (any end atoms).
 pub fn torsion_key(b: &str, c: &str) -> String {
     bond_key(b, c)
+}
+
+/// Whether `t` is an unsaturated/pi-capable heavy atom type (used to distinguish acyclic
+/// `C2=C2` / `C2=N2` double bonds from conjugated `=CH-CH=` single bonds).
+pub fn is_pi_capable_type(t: &str) -> bool {
+    matches!(
+        t,
+        "C2" | "Car"
+            | "Cco"
+            | "C1"
+            | "N2"
+            | "Nar"
+            | "Nar+"
+            | "Npl"
+            | "Nam"
+            | "Nno2"
+            | "N1"
+            | "Oco"
+            | "Oco2-"
+            | "Ono2"
+            | "S1"
+            | "B3"
+    )
+}
+
+/// Graph-aware torsion key for central bond `j-k` (`shellff-typing-2`):
+/// - `"A~B"` when `j-k` lies in a <=6-membered ring (intra-ring planarity/puckering),
+/// - `"A=B"` when `j-k` is an acyclic forced `C2=C2` / `C2=N2` double bond,
+/// - `"A-B"` when `j-k` is an acyclic rotatable single/conjugated bond.
+pub fn torsion_key_at(neigh: &[Vec<usize>], types: &[&str], j: usize, k: usize) -> String {
+    let (lo, hi) = if types[j] <= types[k] {
+        (types[j], types[k])
+    } else {
+        (types[k], types[j])
+    };
+    if ring_through(neigh, j, k).is_some() {
+        return format!("{lo}~{hi}");
+    }
+    let is_c2n2 = |t: &str| matches!(t, "C2" | "N2");
+    if is_c2n2(types[j]) && is_c2n2(types[k]) {
+        let forced_j = neigh[j]
+            .iter()
+            .filter(|&&w| w != k)
+            .all(|&w| !is_pi_capable_type(types[w]));
+        let forced_k = neigh[k]
+            .iter()
+            .filter(|&&w| w != j)
+            .all(|&w| !is_pi_capable_type(types[w]));
+        if forced_j || forced_k {
+            return format!("{lo}={hi}");
+        }
+    }
+    format!("{lo}-{hi}")
 }
 
 #[cfg(test)]

@@ -73,8 +73,8 @@ impl PyShellffTable {
     }
 
     #[getter]
-    fn typing_version(&self) -> &'static str {
-        crate::shellff::typing::TYPING_VERSION
+    fn typing_version(&self) -> String {
+        self.inner.table.typing_version.clone()
     }
 
     #[getter]
@@ -493,6 +493,22 @@ fn py_formal_charges(
     assign_formal_charges(&z, &pos, &frag, total_charge).map_err(verr)
 }
 
+/// Pure-topology `shellff-typing-2` atom types of one or more fragments at `pos`.
+#[pyfunction(name = "atom_types")]
+#[pyo3(signature = (z, pos, formal_charges=None))]
+fn py_atom_types(
+    z: &Bound<'_, PyAny>,
+    pos: PyArrayLike2<'_, f64, AllowTypeChange>,
+    formal_charges: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<&'static str>> {
+    let z = parse_z(z)?;
+    let pos = points(&pos, Some(z.len()), "pos")?;
+    let frag = detect_fragments(&z, &pos).map_err(verr)?;
+    let qf = parse_formal(formal_charges, &z, &pos, &frag)?;
+    let bonds = crate::shellff::provisional::detect_bonds(&z, &pos, &frag).map_err(verr)?;
+    crate::shellff::typing::atom_types(&z, &bonds, Some(&qf)).map_err(verr)
+}
+
 #[pymodule]
 fn msp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyShellffTable>()?;
@@ -501,6 +517,7 @@ fn msp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(microsolvate, m)?)?;
     m.add_function(wrap_pyfunction!(py_detect_fragments, m)?)?;
     m.add_function(wrap_pyfunction!(py_formal_charges, m)?)?;
+    m.add_function(wrap_pyfunction!(py_atom_types, m)?)?;
     m.add("DEFAULT_TABLE_JSON", DEFAULT_TABLE_JSON)?;
     m.add("TYPING_VERSION", crate::shellff::typing::TYPING_VERSION)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

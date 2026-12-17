@@ -1,6 +1,6 @@
 [package]
 name = "msp-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Rust core of microsolvation-playground: shellff force field, qdock-lite placement, L-BFGS and iterative microsolvation (extracted from multi-step-reactions-harness microsolv-core)"
 license = "MIT"

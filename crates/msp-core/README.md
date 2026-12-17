@@ -46,8 +46,7 @@ msp_core.detect_fragments(z, pos); msp_core.formal_charges(z, pos, total_charge)
 - `pos` is the **reference geometry** of the model: topology, atom types, electronegativities
   and the intramolecular minimum are fixed there. `fragment_ids=None` detects fragments from
   covalent connectivity; `formal_charges` is a per-atom array, a total charge (number) or None.
-- shellff supports H, Li, B, C, N, O, F, Na, P, S, Cl, K, Br (typing `shellff-typing-1`);
-  other elements raise `ValueError`.
+- shellff supports 21 elements (`H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs`) under `shellff-typing-2` (68 atom types, released table `2026.12.4` loaded by `engines/shellff.py`, while retaining backward compatibility with `shellff-typing-1` tables such as the built-in `2026.12.1` harness parity reference); other elements raise `ValueError`.
 - Charges are re-solved at every evaluation. Charge transfer between fragments is on, so a
   fragment's charge can differ slightly from its formal charge; the total is exact.
 - Each microsolvate result carries `ref_pos`: `ShellffModel(table, z, ref_pos, fragment_ids,

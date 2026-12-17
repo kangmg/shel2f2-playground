@@ -137,19 +137,21 @@ fn shielded_coulomb(
     }
 }
 
-fn build_pairs(
+fn build_pairs_range(
     sys: &ShellSystem,
     pos: &[[f64; 3]],
     opts: &ShellOptions,
-) -> Result<PairTable, ShellffError> {
+    r0: usize,
+    r1: usize,
+) -> Result<(Vec<Pair>, Vec<MatPair>, Vec<f64>, f64), ShellffError> {
     let n = sys.n_atoms();
     let with_core = opts.core_penetration && opts.kernel == CoulombKernel::Slater;
-    let n_pairs = n * n.saturating_sub(1) / 2;
-    let mut pairs = Vec::with_capacity(n_pairs);
-    let mut mat = Vec::with_capacity(n_pairs);
+    let cap: usize = (r0..r1).map(|i| n - 1 - i).sum();
+    let mut pairs = Vec::with_capacity(cap);
+    let mut mat = Vec::with_capacity(cap);
     let mut phi_core = vec![0.0; n];
     let mut e_core = 0.0;
-    for i in 0..n {
+    for i in r0..r1 {
         for j in (i + 1)..n {
             let d = sub(pos[i], pos[j]);
             let r = dot3(d, d).sqrt();
@@ -157,8 +159,6 @@ fn build_pairs(
                 return Err(coincident_atoms(i, j));
             }
             let inter = sys.frag[i] != sys.frag[j];
-            // Different fragments with core penetration: one call shares the exponentials
-            // of J_ij and of the two point-density potentials.
             let slater =
                 (inter && with_core).then(|| slater_pair(sys.slater_a[i], sys.slater_a[j], r));
             let (coul, dcoul) = match slater {
@@ -214,6 +214,61 @@ fn build_pairs(
             pairs.push(pair);
         }
     }
+    Ok((pairs, mat, phi_core, e_core))
+}
+
+fn build_pairs(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+) -> Result<PairTable, ShellffError> {
+    let n = sys.n_atoms();
+    #[cfg(feature = "rayon")]
+    if n >= 256 {
+        use rayon::prelude::*;
+        let n_pairs = n * n.saturating_sub(1) / 2;
+        // Partition rows into ~16 work-balanced ranges
+        let target = n_pairs.div_ceil(16).max(1);
+        let mut ranges = Vec::with_capacity(16);
+        let mut r0 = 0usize;
+        let mut acc = 0usize;
+        for i in 0..n {
+            acc += n - 1 - i;
+            if acc >= target || i + 1 == n {
+                ranges.push((r0, i + 1));
+                r0 = i + 1;
+                acc = 0;
+            }
+        }
+        let chunks: Vec<Result<(Vec<Pair>, Vec<MatPair>, Vec<f64>, f64), ShellffError>> =
+            crate::run_in_rayon_pool(|| {
+                ranges
+                    .into_par_iter()
+                    .map(|(a, b)| build_pairs_range(sys, pos, opts, a, b))
+                    .collect()
+            });
+        let mut pairs = Vec::with_capacity(n_pairs);
+        let mut mat = Vec::with_capacity(n_pairs);
+        let mut phi_core = vec![0.0; n];
+        let mut e_core = 0.0;
+        for item in chunks {
+            let (mut cp, mut cm, cphi, ce) = item?;
+            pairs.append(&mut cp);
+            mat.append(&mut cm);
+            for (dst, &src) in phi_core.iter_mut().zip(&cphi) {
+                *dst += src;
+            }
+            e_core += ce;
+        }
+        return Ok(PairTable {
+            pairs,
+            mat,
+            phi_core,
+            e_core,
+        });
+    }
+
+    let (pairs, mat, phi_core, e_core) = build_pairs_range(sys, pos, opts, 0, n)?;
     Ok(PairTable {
         pairs,
         mat,
@@ -394,6 +449,46 @@ impl Operators<'_> {
         }
         for (k, o) in out_mu.iter_mut().enumerate() {
             *o = mu[k] / self.sys.alpha[k / 3];
+        }
+        #[cfg(feature = "rayon")]
+        if self.table.mat.len() >= 32768 {
+            use rayon::prelude::*;
+            let n = w.len();
+            let chunk_sz = (self.table.mat.len() / 16).max(4096);
+            let parts: Vec<(Vec<f64>, Vec<f64>)> = crate::run_in_rayon_pool(|| {
+                self.table
+                    .mat
+                    .par_chunks(chunk_sz)
+                    .map(|slice| {
+                        let mut lw = vec![0.0; n];
+                        let mut lmu = vec![0.0; 3 * n];
+                        for p in slice {
+                            let (i, j) = (p.i as usize, p.j as usize);
+                            let (qi, qj) = (q[i], q[j]);
+                            let mi = [mu[3 * i], mu[3 * i + 1], mu[3 * i + 2]];
+                            let mj = [mu[3 * j], mu[3 * j + 1], mu[3 * j + 2]];
+                            let (di, dj) = (dot3(mi, p.d), dot3(mj, p.d));
+                            lw[i] += p.coul * qj + p.t3c * dj;
+                            lw[j] += p.coul * qi - p.t3c * di;
+                            let (ai, aj) = (p.t5 * dj + p.t3c * qj, p.t5 * di - p.t3c * qi);
+                            for k in 0..3 {
+                                lmu[3 * i + k] -= ai * p.d[k] - p.t3 * mj[k];
+                                lmu[3 * j + k] -= aj * p.d[k] - p.t3 * mi[k];
+                            }
+                        }
+                        (lw, lmu)
+                    })
+                    .collect()
+            });
+            for (lw, lmu) in parts {
+                for (dst, &src) in w.iter_mut().zip(&lw) {
+                    *dst += src;
+                }
+                for (dst, &src) in out_mu.iter_mut().zip(&lmu) {
+                    *dst += src;
+                }
+            }
+            return;
         }
         for p in &self.table.mat {
             let (i, j) = (p.i as usize, p.j as usize);

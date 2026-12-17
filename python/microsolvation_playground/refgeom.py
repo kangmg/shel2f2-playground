@@ -7,15 +7,17 @@ bond lengths and angles the input happened to have.
 
 When ``ref_pos`` is omitted (`None`), this module resolves each covalent fragment independently:
 
-1. **Tier 1 (Exact catalog graph-isomorphism match)**: matches the fragment's covalent bond graph
-   and integer formal charge against 206 OrbMol-v2-optimised reference molecules (catalog
-   solvents/ions/solutes covering all 58/58 ``shellff-typing-1`` atom types) and aligns the matched template onto the input fragment via
-   optimal ``O(3)`` Procrustes (handling arbitrary atom orderings and both enantiomers of chiral
-   molecules).
-2. **Tier 2 (Typed internal-coordinate idealisation for unseen molecules)**: types the fragment
-   with ``shellff-typing-1`` (via ``msp_core``) and relaxes its bond lengths, bond angles, and
-   conjugated ``sp2`` planar centres toward OrbMol-v2 typed equilibrium medians while gently
-   tethering rotatable dihedrals so the input conformer is preserved.
+1. **Tier 1 (Exact catalog graph-isomorphism match)**: matches the fragment's valence-safe covalent
+   bond graph and integer formal charge against OrbMol-v2-optimised reference molecules (covering
+   all 68 ``shellff-typing-2`` atom types across 21 elements) and aligns the matched template onto
+   the input fragment via optimal ``O(3)`` Procrustes (handling arbitrary atom orderings, both
+   enantiomers of chiral molecules, and conformer-preserving internal-coordinate transfer).
+2. **Tier 2 (Vectorised typed internal-coordinate idealisation for unseen molecules)**: types the
+   fragment with ``shellff-typing-2`` and relaxes its bond lengths, bond angles, and conjugated
+   ``sp2`` planar centres (with automatic bicyclic small-ring bridgehead exemption and non-bonded
+   steric clash guard) toward OrbMol-v2 typed equilibrium medians while tethering rotatable
+   dihedrals so the input conformer is preserved. Vectorised NumPy evaluation solves 600-3,000+
+   atom macromolecules in tens of milliseconds.
 """
 from __future__ import annotations
 
@@ -32,15 +34,25 @@ from . import optim
 
 REF_DATA_PATH = Path(__file__).resolve().parent / "data" / "reference_geometries.json"
 
-# Exact shellff covalent radii (Angstrom) and bond tolerance from crates/msp-core/src/shellff/provisional.rs
+# Exact shellff covalent radii (Angstrom) and valence-safe bond rule from provisional.rs (21 elements)
 _COV_SHELLFF = {
     1: 0.31, 3: 1.28, 5: 0.84, 6: 0.76, 7: 0.71, 8: 0.66, 9: 0.57,
-    11: 1.66, 15: 1.07, 16: 1.05, 17: 1.02, 19: 2.03, 35: 1.20,
+    11: 1.66, 12: 1.41, 14: 1.11, 15: 1.07, 16: 1.05, 17: 1.02, 19: 2.03,
+    20: 1.76, 30: 1.22, 34: 1.20, 35: 1.20, 37: 2.20, 53: 1.39, 55: 2.44,
 }
-_ALKALI = {3, 11, 19}
+_ALKALI = {3, 11, 12, 19, 20, 30, 37, 55}
 BOND_TOLERANCE = 1.3
-_PLANAR_SP2_TYPES = frozenset({"B3", "C2", "Cco", "Car", "N2", "Nam", "Nar", "Nno2"})
+_PLANAR_SP2_TYPES = frozenset({"B3", "C2", "Cco", "Car", "N2", "Nam", "Nar", "Nar+", "Nno2"})
+_AROMATIC_SP2_TYPES = frozenset({"Car", "Nar", "Nar+"})
 _LINEAR_SP_TYPES = frozenset({"C1", "N1"})
+
+_HALF_SPACE_OFFSETS = tuple(
+    (dx, dy, dz)
+    for dx in (-1, 0, 1)
+    for dy in (-1, 0, 1)
+    for dz in (-1, 0, 1)
+    if (dx, dy, dz) > (0, 0, 0)
+)
 
 
 @dataclass(frozen=True)
@@ -55,25 +67,123 @@ class _Template:
     wl_sig: tuple[int, ...]
 
 
+def _close_pairs(pos: np.ndarray, cutoff: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(i_idx, j_idx, dist)`` with ``i < j`` and ``dist < cutoff`` in pure NumPy."""
+    n = len(pos)
+    if n < 2:
+        empty_i = np.empty(0, dtype=np.int64)
+        return empty_i, empty_i, np.empty(0, dtype=np.float64)
+    if n <= 300:
+        diff = pos[:, None, :] - pos[None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        iu, ju = np.where(np.triu((d2 < cutoff * cutoff) & (d2 >= 0.0), 1))
+        return iu.astype(np.int64), ju.astype(np.int64), np.sqrt(d2[iu, ju])
+
+    cell_sz = float(cutoff)
+    cells = np.floor(pos / cell_sz).astype(np.int64)
+    buckets: dict[tuple[int, int, int], list[int]] = {}
+    for idx, (cx, cy, cz) in enumerate(cells.tolist()):
+        buckets.setdefault((cx, cy, cz), []).append(idx)
+
+    i_chunks: list[np.ndarray] = []
+    j_chunks: list[np.ndarray] = []
+    c2 = cutoff * cutoff
+    for key, idxs in buckets.items():
+        arr_a = np.asarray(idxs, dtype=np.int64)
+        if len(arr_a) > 1:
+            pa = pos[arr_a]
+            diff = pa[:, None, :] - pa[None, :, :]
+            d2 = np.einsum("ijk,ijk->ij", diff, diff)
+            la, lb = np.where(np.triu(d2 < c2, 1))
+            if len(la):
+                i_chunks.append(arr_a[la])
+                j_chunks.append(arr_a[lb])
+        cx, cy, cz = key
+        for dx, dy, dz in _HALF_SPACE_OFFSETS:
+            nb_idxs = buckets.get((cx + dx, cy + dy, cz + dz))
+            if not nb_idxs:
+                continue
+            arr_b = np.asarray(nb_idxs, dtype=np.int64)
+            diff = pos[arr_a][:, None, :] - pos[arr_b][None, :, :]
+            d2 = np.einsum("ijk,ijk->ij", diff, diff)
+            la, lb = np.where(d2 < c2)
+            if len(la):
+                ia = arr_a[la]
+                jb = arr_b[lb]
+                lo = np.minimum(ia, jb)
+                hi = np.maximum(ia, jb)
+                i_chunks.append(lo)
+                j_chunks.append(hi)
+    if not i_chunks:
+        empty_i = np.empty(0, dtype=np.int64)
+        return empty_i, empty_i, np.empty(0, dtype=np.float64)
+    iu = np.concatenate(i_chunks)
+    ju = np.concatenate(j_chunks)
+    d = np.linalg.norm(pos[iu] - pos[ju], axis=1)
+    return iu, ju, d
+
+
+def _max_covalent_valence(zi: int, oxf_close: int) -> int:
+    if zi in _ALKALI:
+        return 0
+    if zi in (1, 9):
+        return 1
+    if zi in (17, 35, 53):
+        return 6 if oxf_close >= 2 else 1
+    if zi == 8:
+        return 3
+    if zi in (5, 6, 7):
+        return 4
+    if zi == 14:
+        return 5
+    if zi in (15, 16, 34):
+        return 6
+    return 6
+
+
 def shellff_bonds(z: np.ndarray, pos: np.ndarray) -> list[tuple[int, int]]:
-    """Covalent bonds within one fragment using the exact ``shellff`` rule."""
-    n = len(z)
+    """Valence-safe covalent bonds within one fragment matching ``provisional.rs::detect_bonds``."""
+    z_a = np.asarray(z, dtype=np.int64)
+    pos_a = np.asarray(pos, dtype=np.float64).reshape(-1, 3)
+    n = len(z_a)
     if n < 2:
         return []
+    rcov = np.array([_COV_SHELLFF.get(int(zi), 1.5) for zi in z_a], dtype=np.float64)
+    max_rcov = float(rcov.max())
+    iu, ju, d = _close_pairs(pos_a, BOND_TOLERANCE * 2.0 * max_rcov + 1.0e-9)
+    if len(iu) == 0:
+        return []
+
+    non_metal = np.array([int(zi) not in _ALKALI for zi in z_a], dtype=bool)
+    rsum = rcov[iu] + rcov[ju]
+    mask = non_metal[iu] & non_metal[ju] & (d < BOND_TOLERANCE * rsum)
+    if not np.any(mask):
+        return []
+    iu = iu[mask]
+    ju = ju[mask]
+    rho = d[mask] / rsum[mask]
+
+    oxf_close = [0] * n
+    z_list = z_a.tolist()
+    for idx in range(len(iu)):
+        if rho[idx] < 1.22:
+            a, b = int(iu[idx]), int(ju[idx])
+            if z_list[b] in (8, 9):
+                oxf_close[a] += 1
+            if z_list[a] in (8, 9):
+                oxf_close[b] += 1
+
+    max_v = [_max_covalent_valence(z_list[a], oxf_close[a]) for a in range(n)]
+    order = np.lexsort((ju, iu, rho))
+    deg = [0] * n
     out: list[tuple[int, int]] = []
-    for i in range(n):
-        zi = int(z[i])
-        if zi in _ALKALI:
-            continue
-        ri = _COV_SHELLFF.get(zi, 1.5)
-        for j in range(i + 1, n):
-            zj = int(z[j])
-            if zj in _ALKALI:
-                continue
-            rj = _COV_SHELLFF.get(zj, 1.5)
-            d = float(np.linalg.norm(pos[i] - pos[j]))
-            if d < BOND_TOLERANCE * (ri + rj):
-                out.append((i, j))
+    for idx in order.tolist():
+        a, b = int(iu[idx]), int(ju[idx])
+        if deg[a] < max_v[a] and deg[b] < max_v[b]:
+            deg[a] += 1
+            deg[b] += 1
+            out.append((a, b))
+    out.sort()
     return out
 
 
@@ -87,7 +197,6 @@ def _adj_list(n: int, bonds) -> tuple[tuple[int, ...], ...]:
 
 def _wl_colors(z, adj: tuple[tuple[int, ...], ...], rounds: int = 4) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Deterministic Weisfeiler-Lehman node labels invariant across isomorphic graphs."""
-    # Note: to ensure canonical integer IDs across two separate graphs, hash structural tuples!
     colors = [hash((int(z[i]), len(adj[i]))) for i in range(len(z))]
     for _ in range(rounds):
         colors = [
@@ -118,7 +227,6 @@ def _symmetrise_terminal_tops(
         if len(non_leaves) == 1:
             axis_nb = non_leaves[0]
         elif len(non_leaves) == 0:
-            # Molecule with 1 central polyvalent atom + 1 unique heavy/hetero leaf (e.g. CH3O- methoxide)
             by_z: dict[int, list[int]] = {}
             for nb in nbs:
                 by_z.setdefault(int(z[nb]), []).append(nb)
@@ -133,7 +241,6 @@ def _symmetrise_terminal_tops(
         if m not in (2, 3) or len({int(z[d]) for d in leaves}) != 1:
             continue
         if m == 2 and int(z[leaves[0]]) != 8:
-            # Keep non-oxygen m=2 groups (e.g. cis/trans amide -NH2) untouched
             continue
         axis = out[center] - out[axis_nb]
         anorm = float(np.linalg.norm(axis))
@@ -145,7 +252,6 @@ def _symmetrise_terminal_tops(
         if min(r_vals) < 1.0e-8:
             continue
         r_mean = float(np.mean(r_vals))
-        # alpha = angle(axis_nb - center - leaf), so dot(d_vec, -u_hat) / r = cos(alpha)
         alphas = [math.acos(max(-1.0, min(1.0, float(np.dot(dv, -u_hat)) / rv))) for dv, rv in zip(d_vecs, r_vals)]
         alpha_mean = float(np.mean(alphas))
         axial = -r_mean * math.cos(alpha_mean) * u_hat
@@ -296,7 +402,6 @@ def _best_leaf_bijection(src_pts: np.ndarray, dst_pts: np.ndarray) -> tuple[int,
                 best_c = c
                 best_p = p
         return best_p
-    # Fallback for m >= 6: greedy + pairwise 2-opt refinement
     used = set()
     perm = []
     for k in range(m):
@@ -354,7 +459,6 @@ def _core_isomorphisms(
             return []
         cands[u] = cu
 
-    # Order core_t by fewest candidates, then BFS connectivity to prune immediately
     ordered: list[int] = []
     placed: set[int] = set()
     while len(ordered) < len(core_t):
@@ -401,7 +505,7 @@ def _core_isomorphisms(
 def _batch_best_permutation(t_coords: np.ndarray, pos_sub: np.ndarray, perms: np.ndarray) -> tuple[np.ndarray, float]:
     """Vectorised O(3) Procrustes over ``(P, N)`` permutations for small/collinear-core molecules."""
     x = t_coords - t_coords.mean(axis=0)
-    y_all = pos_sub[perms]  # (P, N, 3)
+    y_all = pos_sub[perms]
     y_mean = y_all.mean(axis=1, keepdims=True)
     y = y_all - y_mean
     h = np.einsum("ni,pnj->pij", x, y)
@@ -411,7 +515,6 @@ def _batch_best_permutation(t_coords: np.ndarray, pos_sub: np.ndarray, perms: np
     rmsd = np.sqrt(np.mean(np.sum(diff * diff, axis=2), axis=1))
     best_idx = int(np.argmin(rmsd))
     best_pi = perms[best_idx]
-    # Recompute with proper/improper tie-breaking so planar molecules prefer det=+1
     r_opt, t_opt, best_rmsd = _o3_procrustes(t_coords, pos_sub[best_pi], allow_reflection=True)
     aligned = t_coords @ r_opt + t_opt
     out = np.empty_like(pos_sub)
@@ -436,7 +539,6 @@ def _match_catalog(z_sub: np.ndarray, pos_sub: np.ndarray, bonds_sub: list[tuple
         return None
 
     if n <= 2:
-        # Diatomic molecule (e.g. OH-, HCl, H2)
         for tmpl in wl_matches:
             perms = [p for p in itertools.permutations(range(n)) if all(int(tmpl.z[k]) == int(z_sub[p[k]]) for k in range(n))]
             if perms:
@@ -477,8 +579,6 @@ def _match_catalog(z_sub: np.ndarray, pos_sub: np.ndarray, bonds_sub: list[tuple
                         s_leaves_by_v.setdefault((v, int(z_sub[nb])), []).append(nb)
 
             if not non_collinear_core:
-                # Collinear / single-atom core (e.g. H2O, NH4+, BF4-, PF6-, CO2, ethane, methanol, MeCN):
-                # enumerate exact leaf permutations in one vectorised SVD batch (<= 720 perms).
                 groups_t: list[list[int]] = []
                 group_perms: list[list[tuple[int, ...]]] = []
                 total_p = 1
@@ -505,7 +605,6 @@ def _match_catalog(z_sub: np.ndarray, pos_sub: np.ndarray, bonds_sub: list[tuple
                         best_rmsd = rmsd_cand
                         best_out = out_cand
                         best_tmpl = tmpl
-                        # Recover winning permutation
                         x_t = tmpl.coords - tmpl.coords.mean(axis=0)
                         y_all = pos_sub[perms_np]
                         y_c = y_all - y_all.mean(axis=1, keepdims=True)
@@ -515,7 +614,6 @@ def _match_catalog(z_sub: np.ndarray, pos_sub: np.ndarray, bonds_sub: list[tuple
                         best_pi_arr = perms_np[int(np.argmin(np.mean(np.sum(d_b * d_b, axis=2), axis=1)))]
                     continue
 
-            # Non-collinear core (>= 3 non-collinear heavy atoms): test both det=+1 and det=-1 core frames
             src_core = tmpl.coords[core_t]
             dst_core = pos_sub[[cmap[u] for u in core_t]]
             for r_core, t_core in _both_o3_rotations(src_core, dst_core):
@@ -541,7 +639,7 @@ def _match_catalog(z_sub: np.ndarray, pos_sub: np.ndarray, bonds_sub: list[tuple
 
     if best_out is not None and best_tmpl is not None and best_pi_arr is not None:
         if _has_distinct_conformer(z_sub, pos_sub, best_out, bonds_sub, adj_sub):
-            return _transfer_template_internals_to_conformer(best_tmpl, best_pi_arr, z_sub, pos_sub, adj_sub)
+            return _transfer_template_internals_to_conformer(best_tmpl, best_pi_arr, z_sub, pos_sub, bonds_sub, adj_sub)
     return best_out
 
 
@@ -581,7 +679,7 @@ def _has_distinct_conformer(
     adj_sub: tuple[tuple[int, ...], ...],
 ) -> bool:
     """True when ``pos_sub`` differs from ``aligned_tmpl`` by a non-trivial heavy-atom conformer
-    rotation (> 25 deg on any non-terminal heavy-atom dihedral, e.g. anti vs gauche 1,2-DCE)."""
+    rotation (> 25 deg on any non-terminal heavy-atom dihedral)."""
     thresh = math.radians(25.0)
     for j, k in bonds_sub:
         if len(adj_sub[j]) < 2 or len(adj_sub[k]) < 2:
@@ -610,11 +708,11 @@ def _transfer_template_internals_to_conformer(
     pi_arr: np.ndarray,
     z_sub: np.ndarray,
     pos_sub: np.ndarray,
+    bonds_sub: list[tuple[int, int]],
     adj_sub: tuple[tuple[int, ...], ...],
 ) -> np.ndarray:
     """Transfer graph-orbit-averaged OrbMol bond lengths ``r0`` and angles ``theta0`` of ``tmpl``
-    onto the user's conformer ``pos_sub`` while preserving ``pos_sub``'s dihedrals (snapping
-    near-0 / near-180 deg dihedrals to exact symmetry)."""
+    onto the user's conformer ``pos_sub`` while preserving ``pos_sub``'s dihedrals."""
     n = len(z_sub)
     wl = tmpl.wl_colors
     bond_orbits: dict[tuple[int, int], list[float]] = {}
@@ -685,13 +783,15 @@ def _transfer_template_internals_to_conformer(
                     phi0 = math.pi if phi0 >= 0.0 else -math.pi
                 dih_targets.append((i, j, k, l, phi0))
 
-    return _solve_ic_lbfgs(n, pos_sub, bond_targets, angle_targets, planar_centres_s, dih_targets,
-                           k_bond=80.0, k_imp=8.0, k_dih=0.06, fmax=1.0e-5, max_steps=160)
+    return _solve_ic_lbfgs(
+        n, pos_sub, bond_targets, angle_targets, planar_centres_s, dih_targets,
+        z_sub=z_sub, bonds_sub=bonds_sub, adj_sub=adj_sub,
+        k_bond=80.0, k_imp=8.0, k_dih=0.06, fmax=1.0e-5, max_steps=160,
+    )
 
 
 def _smallest_ring_for_angle(adj: tuple[tuple[int, ...], ...], i: int, j: int, k: int) -> int | None:
     """Size (3, 4, or 5) of the smallest ring containing path ``i - j - k``, or ``None``."""
-    # Shortest path from i to k avoiding vertex j: length L -> ring size L + 2
     queue = [(i, 0)]
     seen = {i, j}
     while queue:
@@ -751,6 +851,9 @@ def _dihedral_val_grad(pos: np.ndarray, i: int, j: int, k: int, l: int):
 def _atom_types_for_unseen(z_sub: np.ndarray, pos_sub: np.ndarray, fc_sub: np.ndarray) -> list[str] | None:
     try:
         import msp_core
+
+        if hasattr(msp_core, "atom_types"):
+            return list(msp_core.atom_types(z_sub, pos_sub, fc_sub))
         from .engines.shellff import load_table
 
         frag0 = np.zeros(len(z_sub), dtype=np.int64)
@@ -766,7 +869,7 @@ def _idealise_unseen(
     bonds_sub: list[tuple[int, int]],
     fc_sub: np.ndarray,
 ) -> np.ndarray:
-    """Tier-2 internal-coordinate idealisation for molecules outside the 206-molecule catalog."""
+    """Tier-2 internal-coordinate idealisation for molecules outside the catalog."""
     n = len(z_sub)
     if n <= 1 or not bonds_sub:
         return pos_sub.copy()
@@ -799,8 +902,8 @@ def _idealise_unseen(
             continue
         small_ring = _in_small_ring(n, adj, j, max_ring=5)
         tj = types[j] if types is not None else ""
-        if deg == 3 and tj in _PLANAR_SP2_TYPES:
-            improper_centres.append((j, nbs[0], nbs[1], nbs[2]))
+        local_angles: list[list] = []
+        n_small_angles = 0
         for a_idx in range(deg):
             for c_idx in range(a_idx + 1, deg):
                 i, k = nbs[a_idx], nbs[c_idx]
@@ -817,43 +920,118 @@ def _idealise_unseen(
                     elif deg == 3 and tj in _PLANAR_SP2_TYPES:
                         th0 = 2.0 * math.pi / 3.0
                     else:
-                        th0 = 1.910633  # 109.47 deg
+                        th0 = 1.910633
                 is_lin = float(th0) >= math.radians(170.0)
                 ring_sz = _smallest_ring_for_angle(adj, i, j, k)
                 if ring_sz == 3:
                     th0 = math.radians(60.0)
                     is_lin = False
                     k_ang = 10.0
+                    n_small_angles += 1
                 elif ring_sz == 4:
                     th0 = math.radians(90.5)
                     is_lin = False
                     k_ang = 8.0
+                    n_small_angles += 1
                 elif ring_sz == 5:
                     th0 = min(float(th0), math.radians(108.5))
                     k_ang = 3.0
+                    n_small_angles += 1
                 else:
                     k_ang = 2.5 if small_ring else 8.0
-                angle_targets.append((i, j, k, float(th0), k_ang, is_lin))
+                local_angles.append([i, j, k, float(th0), k_ang, is_lin, ring_sz])
 
-    # Light dihedral tether (one representative proper torsion per internal bond) to keep conformer
+        if deg == 3 and tj in _PLANAR_SP2_TYPES:
+            # Exempt non-aromatic bicyclic small-ring bridgeheads (e.g. beta-lactam/thiazolidine Nam in bpn)
+            # where >= 2 angles are locked inside <= 5-membered rings so planarity (sum = 360 deg) is impossible.
+            is_bridgehead = (n_small_angles >= 2) and (tj not in _AROMATIC_SP2_TYPES)
+            if not is_bridgehead:
+                if n_small_angles == 1:
+                    # Exocyclic sp2 centre on a single 3/4/5-membered ring (e.g. beta-lactam / cyclobutanone C=O):
+                    # open the two exocyclic angles symmetrically so the 3 target angles sum cleanly to 2*pi.
+                    th_sum = sum(a[3] for a in local_angles)
+                    if th_sum < 2.0 * math.pi - 1.0e-3:
+                        deficit = 0.5 * (2.0 * math.pi - th_sum)
+                        for a in local_angles:
+                            if a[6] is None:
+                                a[3] = min(math.radians(152.0), a[3] + deficit)
+                th_sum_final = sum(a[3] for a in local_angles)
+                if th_sum_final >= math.radians(352.0):
+                    improper_centres.append((j, nbs[0], nbs[1], nbs[2]))
+
+        for i, jc, k, th0_f, k_ang, is_lin, _rsz in local_angles:
+            angle_targets.append((i, jc, k, th0_f, k_ang, is_lin))
+
+    # Dihedral tethering (up to 2 heavy-atom quadruples per internal bond) to keep conformer without twisting clashes
     dih_targets: list[tuple[int, int, int, int, float]] = []
     for j, k in bonds_sub:
         if len(adj[j]) < 2 or len(adj[k]) < 2:
             continue
-        i_cands = [a for a in adj[j] if a != k]
-        l_cands = [d for d in adj[k] if d != j and d != i_cands[0]]
-        if not i_cands or not l_cands:
-            continue
-        i = min(i_cands, key=lambda a: (int(z_sub[a]) == 1, a))
-        l = min(l_cands, key=lambda a: (int(z_sub[a]) == 1, a))
-        if i == l:
-            continue
-        dg = _dihedral_val_grad(pos_sub, i, j, k, l)
-        if dg is not None:
-            dih_targets.append((i, j, k, l, dg[0]))
+        i_cands = sorted((a for a in adj[j] if a != k), key=lambda a: (int(z_sub[a]) == 1, a))
+        l_cands = sorted((d for d in adj[k] if d != j), key=lambda a: (int(z_sub[a]) == 1, a))
+        added = 0
+        for i in i_cands[:2]:
+            for l in l_cands[:2]:
+                if i == l:
+                    continue
+                dg = _dihedral_val_grad(pos_sub, i, j, k, l)
+                if dg is not None:
+                    dih_targets.append((i, j, k, l, dg[0]))
+                    added += 1
+                    if added >= 2:
+                        break
+            if added >= 2:
+                break
 
-    return _solve_ic_lbfgs(n, pos_sub, bond_targets, angle_targets, improper_centres, dih_targets,
-                           k_bond=60.0, k_imp=6.0, k_dih=0.08, fmax=1.0e-3, max_steps=100)
+    return _solve_ic_lbfgs(
+        n, pos_sub, bond_targets, angle_targets, improper_centres, dih_targets,
+        z_sub=z_sub, bonds_sub=bonds_sub, adj_sub=adj,
+        k_bond=65.0, k_imp=6.0, k_dih=0.14, k_clash=50.0, fmax=2.0e-4, max_steps=160,
+    )
+
+
+def _build_nb14p_clash_targets(
+    n: int,
+    z_sub: np.ndarray,
+    pos_sub: np.ndarray,
+    adj_sub: tuple[tuple[int, ...], ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Candidate 1-4+ non-bonded pairs ``(u, v, r_min)`` preventing steric ring collapse / fake bonds."""
+    iu, ju, d_in = _close_pairs(pos_sub, 6.5 if n > 250 else 1.0e9)
+    if len(iu) == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        return empty_i, empty_i, np.empty(0, dtype=np.float64)
+
+    # Filter out 1-2 bonded and 1-3 geminal pairs via fast integer pair hash
+    excl: set[int] = set()
+    for center in range(n):
+        nbs = adj_sub[center]
+        m = len(nbs)
+        for a in nbs:
+            lo, hi = (center, a) if center < a else (a, center)
+            excl.add(lo * n + hi)
+        for idx1 in range(m):
+            a = nbs[idx1]
+            for idx2 in range(idx1 + 1, m):
+                b = nbs[idx2]
+                lo, hi = (a, b) if a < b else (b, a)
+                excl.add(lo * n + hi)
+
+    keys = iu * n + ju
+    keep = np.array([int(k) not in excl for k in keys.tolist()], dtype=bool)
+    if not np.any(keep):
+        empty_i = np.empty(0, dtype=np.int64)
+        return empty_i, empty_i, np.empty(0, dtype=np.float64)
+    iu = iu[keep]
+    ju = ju[keep]
+    d_in = d_in[keep]
+
+    rcov = np.array([_COV_SHELLFF.get(int(zi), 0.76) for zi in z_sub], dtype=np.float64)
+    r_sum = rcov[iu] + rcov[ju]
+    r_min = np.maximum(1.34 * r_sum, np.minimum(1.45 * r_sum, 0.98 * d_in))
+    # Only keep pairs within 3.0 A of their clash wall so large systems evaluate in O(N)
+    near_wall = d_in < (r_min + 3.0)
+    return iu[near_wall], ju[near_wall], r_min[near_wall]
 
 
 def _solve_ic_lbfgs(
@@ -863,78 +1041,180 @@ def _solve_ic_lbfgs(
     angle_targets: list[tuple[int, int, int, float, float, bool]],
     improper_centres: list[tuple[int, int, int, int]],
     dih_targets: list[tuple[int, int, int, int, float]],
+    z_sub: np.ndarray | None = None,
+    bonds_sub: list[tuple[int, int]] | None = None,
+    adj_sub: tuple[tuple[int, ...], ...] | None = None,
     k_bond: float = 60.0,
     k_imp: float = 6.0,
     k_dih: float = 0.08,
-    fmax: float = 1.0e-3,
-    max_steps: int = 100,
+    k_clash: float = 50.0,
+    fmax: float = 2.0e-4,
+    max_steps: int = 160,
 ) -> np.ndarray:
-    def eval_ic(x: np.ndarray) -> dict:
-        p = x.reshape(n, 3)
-        e = 0.0
-        g = np.zeros((n, 3), dtype=np.float64)
-        for i, j, r0 in bond_targets:
-            d = p[i] - p[j]
-            r = max(float(np.linalg.norm(d)), 1.0e-8)
-            dr = r - r0
-            e += 0.5 * k_bond * dr * dr
-            gv = (k_bond * dr / r) * d
-            g[i] += gv
-            g[j] -= gv
-        for i, j, k, th0, k_ang, is_lin in angle_targets:
-            u = p[i] - p[j]
-            v = p[k] - p[j]
-            ru = max(float(np.linalg.norm(u)), 1.0e-8)
-            rv = max(float(np.linalg.norm(v)), 1.0e-8)
-            c = max(-1.0, min(1.0, float(np.dot(u, v)) / (ru * rv)))
-            if is_lin:
-                e += k_ang * (1.0 + c)
-                de_dc = k_ang
-            else:
-                s0 = max(math.sin(th0), 0.15)
-                c0 = math.cos(th0)
-                kc = k_ang / (s0 * s0)
-                e += 0.5 * kc * (c - c0) * (c - c0)
-                de_dc = kc * (c - c0)
-            gi = de_dc * (v / (ru * rv) - c * u / (ru * ru))
-            gk = de_dc * (u / (ru * rv) - c * v / (rv * rv))
-            g[i] += gi
-            g[k] += gk
-            g[j] -= gi + gk
-        for centre, a, b, c_at in improper_centres:
-            da = p[a] - p[centre]
-            db_v = p[b] - p[centre]
-            dc = p[c_at] - p[centre]
-            la = max(float(np.linalg.norm(da)), 1.0e-8)
-            lb = max(float(np.linalg.norm(db_v)), 1.0e-8)
-            lc = max(float(np.linalg.norm(dc)), 1.0e-8)
-            ua, ub, uc = da / la, db_v / lb, dc / lc
-            s = float(np.dot(np.cross(ua, ub), uc))
-            e += 0.5 * k_imp * s * s
-            de_ds = k_imp * s
-            for atom, u_vec, length, dsu in (
-                (a, ua, la, np.cross(ub, uc)),
-                (b, ub, lb, np.cross(uc, ua)),
-                (c_at, uc, lc, np.cross(ua, ub)),
-            ):
-                gv = de_ds * (dsu - float(np.dot(dsu, u_vec)) * u_vec) / length
-                g[atom] += gv
-                g[centre] -= gv
-        for i, j, k, l, phi0 in dih_targets:
-            dg = _dihedral_val_grad(p, i, j, k, l)
-            if dg is None:
-                continue
-            phi, grads = dg
-            e += k_dih * (1.0 - math.cos(phi - phi0))
-            de_dphi = k_dih * math.sin(phi - phi0)
-            for atom, ga in zip((i, j, k, l), grads):
-                g[atom] += de_dphi * ga
-        return {"energy": e, "forces": -g}
+    """Fully vectorised NumPy internal-coordinate L-BFGS solver with non-bonded clash protection."""
+    # Pre-pack bond arrays
+    if bond_targets:
+        b_i = np.array([t[0] for t in bond_targets], dtype=np.int64)
+        b_j = np.array([t[1] for t in bond_targets], dtype=np.int64)
+        b_r0 = np.array([t[2] for t in bond_targets], dtype=np.float64)
+    else:
+        b_i = b_j = np.empty(0, dtype=np.int64)
+        b_r0 = np.empty(0, dtype=np.float64)
 
-    res = optim.lbfgs(eval_ic, pos_sub, fmax=fmax, max_steps=max_steps, maxstep=0.15)
-    ideal = np.asarray(res["pos"], dtype=np.float64).reshape(n, 3)
-    r_so3, t_so3, _ = _o3_procrustes(ideal, pos_sub, allow_reflection=False)
-    return ideal @ r_so3 + t_so3
+    # Pre-pack angle arrays
+    if angle_targets:
+        a_i = np.array([t[0] for t in angle_targets], dtype=np.int64)
+        a_j = np.array([t[1] for t in angle_targets], dtype=np.int64)
+        a_k = np.array([t[2] for t in angle_targets], dtype=np.int64)
+        a_th0 = np.array([t[3] for t in angle_targets], dtype=np.float64)
+        a_kang = np.array([t[4] for t in angle_targets], dtype=np.float64)
+        a_lin = np.array([t[5] for t in angle_targets], dtype=bool)
+        a_c0 = np.cos(a_th0)
+        a_s0 = np.maximum(np.sin(a_th0), 0.15)
+        a_kc = a_kang / (a_s0 * a_s0)
+    else:
+        a_i = a_j = a_k = np.empty(0, dtype=np.int64)
+        a_kang = a_c0 = a_kc = np.empty(0, dtype=np.float64)
+        a_lin = np.empty(0, dtype=bool)
+
+    # Pre-pack improper arrays
+    if improper_centres:
+        imp_c = np.array([t[0] for t in improper_centres], dtype=np.int64)
+        imp_a = np.array([t[1] for t in improper_centres], dtype=np.int64)
+        imp_b = np.array([t[2] for t in improper_centres], dtype=np.int64)
+        imp_d = np.array([t[3] for t in improper_centres], dtype=np.int64)
+    else:
+        imp_c = imp_a = imp_b = imp_d = np.empty(0, dtype=np.int64)
+
+    # Pre-pack dihedral arrays
+    if dih_targets:
+        d_i = np.array([t[0] for t in dih_targets], dtype=np.int64)
+        d_j = np.array([t[1] for t in dih_targets], dtype=np.int64)
+        d_k = np.array([t[2] for t in dih_targets], dtype=np.int64)
+        d_l = np.array([t[3] for t in dih_targets], dtype=np.int64)
+        d_phi0 = np.array([t[4] for t in dih_targets], dtype=np.float64)
+    else:
+        d_i = d_j = d_k = d_l = np.empty(0, dtype=np.int64)
+        d_phi0 = np.empty(0, dtype=np.float64)
+
+    # Pre-pack 1-4+ non-bonded clash guard arrays
+    if z_sub is not None and adj_sub is not None and k_clash > 0.0:
+        nb_u, nb_v, nb_rmin = _build_nb14p_clash_targets(n, z_sub, pos_sub, adj_sub)
+    else:
+        nb_u = nb_v = np.empty(0, dtype=np.int64)
+        nb_rmin = np.empty(0, dtype=np.float64)
+
+    def run_pass(kb: float, ki: float, kd: float, kc_nb: float) -> np.ndarray:
+        def eval_ic(x: np.ndarray) -> dict:
+            p = x.reshape(n, 3)
+            e = 0.0
+            g = np.zeros((n, 3), dtype=np.float64)
+
+            if len(b_i):
+                d_vec = p[b_i] - p[b_j]
+                r = np.maximum(np.linalg.norm(d_vec, axis=1), 1.0e-8)
+                dr = r - b_r0
+                e += 0.5 * kb * float(np.dot(dr, dr))
+                gv = ((kb * dr / r)[:, None]) * d_vec
+                np.add.at(g, b_i, gv)
+                np.add.at(g, b_j, -gv)
+
+            if len(a_i):
+                u = p[a_i] - p[a_j]
+                v = p[a_k] - p[a_j]
+                ru = np.maximum(np.linalg.norm(u, axis=1), 1.0e-8)
+                rv = np.maximum(np.linalg.norm(v, axis=1), 1.0e-8)
+                c = np.clip(np.einsum("ij,ij->i", u, v) / (ru * rv), -1.0, 1.0)
+                dc = c - a_c0
+                e_nonlin = 0.5 * a_kc * dc * dc
+                e_lin = a_kang * (1.0 + c)
+                e += float(np.sum(np.where(a_lin, e_lin, e_nonlin)))
+                de_dc = np.where(a_lin, a_kang, a_kc * dc)
+                inv_rurv = 1.0 / (ru * rv)
+                gi = de_dc[:, None] * (v * inv_rurv[:, None] - (c / (ru * ru))[:, None] * u)
+                gk = de_dc[:, None] * (u * inv_rurv[:, None] - (c / (rv * rv))[:, None] * v)
+                np.add.at(g, a_i, gi)
+                np.add.at(g, a_k, gk)
+                np.add.at(g, a_j, -(gi + gk))
+
+            if len(imp_c):
+                da = p[imp_a] - p[imp_c]
+                db_v = p[imp_b] - p[imp_c]
+                dc_v = p[imp_d] - p[imp_c]
+                la = np.maximum(np.linalg.norm(da, axis=1), 1.0e-8)
+                lb = np.maximum(np.linalg.norm(db_v, axis=1), 1.0e-8)
+                lc = np.maximum(np.linalg.norm(dc_v, axis=1), 1.0e-8)
+                ua = da / la[:, None]
+                ub = db_v / lb[:, None]
+                uc = dc_v / lc[:, None]
+                axb = np.cross(ua, ub)
+                s = np.einsum("ij,ij->i", axb, uc)
+                e += 0.5 * ki * float(np.dot(s, s))
+                de_ds = ki * s
+                bxc = np.cross(ub, uc)
+                cxa = np.cross(uc, ua)
+                ga = (de_ds / la)[:, None] * (bxc - np.einsum("ij,ij->i", bxc, ua)[:, None] * ua)
+                gb = (de_ds / lb)[:, None] * (cxa - np.einsum("ij,ij->i", cxa, ub)[:, None] * ub)
+                gd = (de_ds / lc)[:, None] * (axb - np.einsum("ij,ij->i", axb, uc)[:, None] * uc)
+                np.add.at(g, imp_a, ga)
+                np.add.at(g, imp_b, gb)
+                np.add.at(g, imp_d, gd)
+                np.add.at(g, imp_c, -(ga + gb + gd))
+
+            if len(d_i):
+                b1 = p[d_j] - p[d_i]
+                b2 = p[d_k] - p[d_j]
+                b3 = p[d_l] - p[d_k]
+                m_v = np.cross(b1, b2)
+                n_v = np.cross(b2, b3)
+                m2 = np.einsum("ij,ij->i", m_v, m_v)
+                n2 = np.einsum("ij,ij->i", n_v, n_v)
+                b22 = np.einsum("ij,ij->i", b2, b2)
+                valid = (b22 >= 1.0e-16) & (m2 > 1.0e-14 * b22) & (n2 > 1.0e-14 * b22)
+                if np.any(valid):
+                    b1v, b2v, b3v = b1[valid], b2[valid], b3[valid]
+                    mv, nv = m_v[valid], n_v[valid]
+                    m2v, n2v, b22v = m2[valid], n2[valid], b22[valid]
+                    b2n = np.sqrt(b22v)
+                    phi = np.arctan2(b2n * np.einsum("ij,ij->i", b1v, nv), np.einsum("ij,ij->i", mv, nv))
+                    dphi = phi - d_phi0[valid]
+                    e += kd * float(np.sum(1.0 - np.cos(dphi)))
+                    de_dphi = (kd * np.sin(dphi))[:, None]
+                    gi = (-b2n / m2v)[:, None] * mv
+                    gl = (b2n / n2v)[:, None] * nv
+                    s1 = (np.einsum("ij,ij->i", b1v, b2v) / b22v)[:, None]
+                    s3 = (np.einsum("ij,ij->i", b3v, b2v) / b22v)[:, None]
+                    gj = -(1.0 + s1) * gi + s3 * gl
+                    gk = s1 * gi - (1.0 + s3) * gl
+                    np.add.at(g, d_i[valid], de_dphi * gi)
+                    np.add.at(g, d_j[valid], de_dphi * gj)
+                    np.add.at(g, d_k[valid], de_dphi * gk)
+                    np.add.at(g, d_l[valid], de_dphi * gl)
+
+            if len(nb_u) and kc_nb > 0.0:
+                d_nb = p[nb_u] - p[nb_v]
+                r_nb = np.maximum(np.linalg.norm(d_nb, axis=1), 1.0e-6)
+                pen = nb_rmin - r_nb
+                hit = pen > 0.0
+                if np.any(hit):
+                    pen_h = pen[hit]
+                    e += 0.5 * kc_nb * float(np.dot(pen_h, pen_h))
+                    gv_nb = ((-kc_nb * pen_h / r_nb[hit])[:, None]) * d_nb[hit]
+                    np.add.at(g, nb_u[hit], gv_nb)
+                    np.add.at(g, nb_v[hit], -gv_nb)
+
+            return {"energy": e, "forces": -g}
+
+        res = optim.lbfgs(eval_ic, pos_sub, fmax=fmax, max_steps=max_steps, maxstep=0.15)
+        ideal_p = np.asarray(res["pos"], dtype=np.float64).reshape(n, 3)
+        r_so3, t_so3, _ = _o3_procrustes(ideal_p, pos_sub, allow_reflection=False)
+        return ideal_p @ r_so3 + t_so3
+
+    aligned = run_pass(k_bond, k_imp, k_dih, k_clash)
+    if z_sub is not None and bonds_sub is not None:
+        if shellff_bonds(z_sub, aligned) != bonds_sub:
+            aligned = run_pass(k_bond, k_imp, max(k_dih, 0.45), max(k_clash, 150.0))
+    return aligned
 
 
 def _resolve_fragment(z_sub: np.ndarray, pos_sub: np.ndarray, fc_sub: np.ndarray) -> np.ndarray:
@@ -957,12 +1237,7 @@ def resolve_reference_positions(
     formal_charges,
     spacing: float = 60.0,
 ) -> np.ndarray:
-    """Resolve isolated equilibrium ``ref_pos`` for every covalent fragment of ``(z, pos)``.
-
-    Single-fragment systems stay aligned at the input fragment's centroid and orientation;
-    multi-fragment systems place fragment ``k`` centred at ``[spacing * k, 0, 0]`` so fragments in
-    ``ref_pos`` are always well-separated.
-    """
+    """Resolve isolated equilibrium ``ref_pos`` for every covalent fragment of ``(z, pos)``."""
     z_a = np.asarray(z, dtype=np.int64)
     pos_a = np.asarray(pos, dtype=np.float64).reshape(-1, 3)
     frag_a = np.asarray(fragment_ids, dtype=np.int64)
@@ -982,8 +1257,7 @@ def resolve_reference_positions(
 
 
 def resolve_single_fragment(z, pos, charge: int = 0, fragment_ids=None, formal_charges=None) -> np.ndarray:
-    """Resolve ``pos`` preserving every fragment's original centroid and orientation (used by
-    ``microsolvate`` before docking solvents around the solute)."""
+    """Resolve ``pos`` preserving every fragment's original centroid and orientation."""
     from .engines.shellff import prepare_topology
 
     z_a = np.asarray(z, dtype=np.int64)

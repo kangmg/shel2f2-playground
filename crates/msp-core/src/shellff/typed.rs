@@ -11,7 +11,10 @@
 
 use std::collections::HashMap;
 
-use super::intra::{IntraParams, StretchBendTerm, TorsionTerm, UreyBradleyTerm, LINEAR_ANGLE};
+use super::intra::{
+    IntraParams, StretchBendTerm, TorsionTerm, UreyBradleyTerm, ANGLE_ANHARM_GAMMA, INTRA_HB_AMP,
+    LINEAR_ANGLE, UB_ANHARM_GAMMA,
+};
 use super::params::{AngleFlux, Bond, ShellOptions, ShellSystem, ShellffError};
 use super::topology::neighbour_lists;
 use super::provisional::{
@@ -31,9 +34,10 @@ pub const CHI_SEED_ORIGIN: f64 = 2.5;
 pub struct TorsionTypeParams {
     /// Multiplies the barrier of the generic rule.
     pub scale: f64,
-    /// Signed amplitudes (hartree) of the added terms `v_n / 2 (1 + cos n phi)`, n = 1, 2, 3,
-    /// shared evenly by the torsions about the bond.
+    /// Signed amplitudes (hartree) of the added terms `v_n / 2 (1 + cos n phi)`, n = 1, 2, 3.
     pub v: [f64; 3],
+    /// Signed amplitude (hartree) of the added 4-fold term `v4 / 2 (1 + cos 4 phi)`.
+    pub v4: f64,
     /// Signed amplitude (hartree) of the added 6-fold term `v6 / 2 (1 + cos 6 phi)`,
     /// shared evenly by the torsions about the bond.
     pub v6: f64,
@@ -44,6 +48,7 @@ impl Default for TorsionTypeParams {
         Self {
             scale: 1.0,
             v: [0.0; 3],
+            v4: 0.0,
             v6: 0.0,
         }
     }
@@ -123,6 +128,8 @@ impl Default for ImproperTypeParams {
 /// The universal table: one row per atom type and sparse maps of type tuples.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypedTable {
+    /// Typing scheme version (`"shellff-typing-2"` or legacy `"shellff-typing-1"`).
+    pub typing_version: String,
     /// `(parameters, chi)` in the order of [`ATOM_TYPES`].
     types: Vec<(TypeParams, f64)>,
     pub bond_sigma: f64,
@@ -131,7 +138,7 @@ pub struct TypedTable {
     pub bond_types: HashMap<String, BondTypeParams>,
     /// Key: [`typing::angle_key`].
     pub angle_types: HashMap<String, AngleTypeParams>,
-    /// Key: [`typing::torsion_key`].
+    /// Key: [`typing::torsion_key_at`] (or legacy [`typing::torsion_key`]).
     pub torsion_types: HashMap<String, TorsionTypeParams>,
     /// Key: the centre type.
     pub improper_types: HashMap<String, ImproperTypeParams>,
@@ -139,7 +146,10 @@ pub struct TypedTable {
 
 /// Name of the element-level provisional row a type starts from.
 fn provisional_parent(name: &'static str, z: i32) -> &'static str {
-    if matches!(name, "F-" | "Cl-" | "Br-" | "Li+" | "Na+" | "K+") {
+    if matches!(
+        name,
+        "F-" | "Cl-" | "Br-" | "I-" | "Li+" | "Na+" | "K+" | "Rb+" | "Cs+" | "Mg2+" | "Ca2+" | "Zn2+"
+    ) {
         return name;
     }
     match z {
@@ -149,10 +159,13 @@ fn provisional_parent(name: &'static str, z: i32) -> &'static str {
         7 => "N",
         8 => "O",
         9 => "F",
+        14 => "Si",
         15 => "P",
         16 => "S",
         17 => "Cl",
+        34 => "Se",
         35 => "Br",
+        53 => "I",
         _ => name,
     }
 }
@@ -188,6 +201,7 @@ impl TypedTable {
             })
             .collect();
         Self {
+            typing_version: typing::TYPING_VERSION.to_string(),
             types,
             bond_sigma: legacy.bond_sigma,
             ct_gap: legacy.ct_gap,
@@ -282,9 +296,17 @@ impl TypedTable {
                 ));
             }
         }
+        if !typing::is_supported_typing_version(&self.typing_version) {
+            return bad(format!(
+                "unsupported typing_version {:?} (expected {:?})",
+                self.typing_version,
+                typing::TYPING_VERSION
+            ));
+        }
         for (key, t) in &self.torsion_types {
             if !(t.scale >= 0.0 && t.scale.is_finite())
                 || t.v.iter().any(|x| !x.is_finite())
+                || !t.v4.is_finite()
                 || !t.v6.is_finite()
             {
                 return bad(format!(
@@ -545,40 +567,96 @@ pub fn apply_intra_table(
             }
         }
     }
-    let mut count: HashMap<(usize, usize), usize> = HashMap::new();
-    for t in &params.torsions {
-        *count.entry((t.j, t.k)).or_insert(0) += 1;
+    let v2_physics = table.typing_version == typing::TYPING_VERSION;
+    if v2_physics {
+        params.angle_anharm = ANGLE_ANHARM_GAMMA;
+        params.ub_anharm = UB_ANHARM_GAMMA;
+        params.intra_hb_amp = INTRA_HB_AMP;
+    } else {
+        params.angle_anharm = 0.0;
+        params.ub_anharm = 0.0;
+        params.intra_hb_amp = 0.0;
     }
+    let bond_pairs: Vec<(usize, usize)> = params.bonds.iter().map(|b| (b.i, b.j)).collect();
+    let neigh = neighbour_lists(types.len(), &bond_pairs);
+    let prio = |u: usize| (typing::type_z(types[u]).unwrap_or(0), neigh[u].len(), types[u]);
+
+    let mut quads_by_bond: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    for t in &params.torsions {
+        quads_by_bond.entry((t.j, t.k)).or_default().push((t.i, t.l));
+    }
+    type BondShareMeta<'a> = (usize, (i32, usize, &'a str), (i32, usize, &'a str), usize);
+    let mut meta_by_bond: HashMap<(usize, usize), BondShareMeta<'_>> = HashMap::new();
+    for (&bk, qs) in &quads_by_bond {
+        let max_pi = qs.iter().map(|&(i, _)| prio(i)).max().unwrap();
+        let max_pl = qs.iter().map(|&(_, l)| prio(l)).max().unwrap();
+        let p_cnt = qs
+            .iter()
+            .filter(|&&(i, l)| prio(i) == max_pi && prio(l) == max_pl)
+            .count();
+        meta_by_bond.insert(bk, (qs.len(), max_pi, max_pl, p_cnt));
+    }
+
     let mut extra = Vec::new();
     for t in &mut params.torsions {
-        let Some(entry) = table
-            .torsion_types
-            .get(&typing::torsion_key(types[t.j], types[t.k]))
-        else {
+        let entry_opt = if v2_physics {
+            let tk = typing::torsion_key_at(&neigh, types, t.j, t.k);
+            table
+                .torsion_types
+                .get(&tk)
+                .or_else(|| table.torsion_types.get(&typing::torsion_key(types[t.j], types[t.k])))
+        } else {
+            table
+                .torsion_types
+                .get(&typing::torsion_key(types[t.j], types[t.k]))
+        };
+        let Some(entry) = entry_opt else {
             continue;
         };
         t.v *= entry.scale;
+        let &(cnt, max_pi, max_pl, p_cnt) = &meta_by_bond[&(t.j, t.k)];
+        let all_share = 1.0 / cnt as f64;
+        let p_share = if !v2_physics || p_cnt == 0 {
+            all_share
+        } else if prio(t.i) == max_pi && prio(t.l) == max_pl {
+            1.0 / p_cnt as f64
+        } else {
+            0.0
+        };
         for (order, &v) in entry.v.iter().enumerate() {
-            if v != 0.0 {
+            let n_ord = order as u32 + 1;
+            let share = if n_ord <= 2 { p_share } else { all_share };
+            if v != 0.0 && share != 0.0 {
                 extra.push(TorsionTerm {
                     i: t.i,
                     j: t.j,
                     k: t.k,
                     l: t.l,
-                    n: order as u32 + 1,
-                    v: v / count[&(t.j, t.k)] as f64,
+                    n: n_ord,
+                    v: v * share,
                     sign: 1.0,
                 });
             }
         }
-        if entry.v6 != 0.0 {
+        if entry.v4 != 0.0 && p_share != 0.0 {
+            extra.push(TorsionTerm {
+                i: t.i,
+                j: t.j,
+                k: t.k,
+                l: t.l,
+                n: 4,
+                v: entry.v4 * p_share,
+                sign: 1.0,
+            });
+        }
+        if entry.v6 != 0.0 && all_share != 0.0 {
             extra.push(TorsionTerm {
                 i: t.i,
                 j: t.j,
                 k: t.k,
                 l: t.l,
                 n: 6,
-                v: entry.v6 / count[&(t.j, t.k)] as f64,
+                v: entry.v6 * all_share,
                 sign: 1.0,
             });
         }
@@ -926,6 +1004,7 @@ mod tests {
             TorsionTypeParams {
                 scale: 1.1,
                 v: [0.004, -0.006, 0.003],
+                v4: 0.002,
                 v6: 0.008,
             },
         );
@@ -1012,6 +1091,7 @@ mod tests {
 
     #[test]
     fn linear_angle_bb_flux_is_nonsingular_permutation_invariant_and_matches_fd() {
+        // Centrosymmetric linear CO2 (theta0 = 180 deg) with Oco2--C1-Oco2-.bb_flux active:
         let z = vec![6, 8, 8];
         let ref_pos = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.162], [0.0, 0.0, -1.162]];
         let mut table = TypedTable::provisional();
@@ -1029,8 +1109,8 @@ mod tests {
             AngleTypeParams {
                 k_scale: 1.15,
                 ub_k: 0.04,
-                sb_k: 0.03,
-                flux: -0.20,
+                sb_k: 0.03,   // ignored on linear angle
+                flux: -0.20,  // ignored on linear angle
                 bb_flux: -0.45,
             },
         );
@@ -1050,10 +1130,12 @@ mod tests {
         assert_eq!(model_a.system.angle_fluxes[0].flux, 0.0);
         assert!((model_a.system.angle_fluxes[0].bb_flux - (-0.45)).abs() < 1e-15);
 
+        // Stationarity at exact 180 deg reference geometry:
         let at_ref = model_a.eval(&ref_pos).unwrap();
         assert!(at_ref.energy_ev.abs() < 1e-11);
         assert!(at_ref.forces.iter().flatten().all(|f| f.abs() < 1e-10));
 
+        // Asymmetric + slightly bent distortion: exact FD gradient and permutation invariance:
         let moved = vec![[0.01, -0.02, 0.005], [0.0, 0.01, 1.215], [-0.01, 0.01, -1.125]];
         let out_a = model_a.eval(&moved).unwrap();
         let perm = [2usize, 0, 1];

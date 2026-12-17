@@ -9,7 +9,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::shellff::typing::{type_index, TYPING_VERSION};
+use crate::shellff::typing::{is_supported_typing_version, type_index, TYPING_VERSION};
 use crate::shellff::{
     AngleTypeParams, BondTypeParams, ImproperTypeParams, ShellOptions, TorsionTypeParams,
     TypeParams, TypedTable,
@@ -63,7 +63,7 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
         .get("typing_version")
         .and_then(Value::as_str)
         .ok_or("table has no typing_version (not a universal typed table)")?;
-    if version != TYPING_VERSION {
+    if !is_supported_typing_version(version) {
         return Err(format!(
             "table was made for typing scheme {version:?}, this code implements \
              {TYPING_VERSION:?}"
@@ -75,6 +75,7 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
         }
     }
     let mut out = TypedTable::provisional();
+    out.typing_version = version.to_string();
     let mut opts = ShellOptions::default();
 
     // atom types: dict rows (parameter file) or 9-value lists (param_table form)
@@ -199,6 +200,7 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
                 "v1" => t.v[0] = v,
                 "v2" => t.v[1] = v,
                 "v3" => t.v[2] = v,
+                "v4" => t.v4 = v,
                 "v6" => t.v6 = v,
                 other => return Err(unknown("torsion_types", &name, other)),
             }

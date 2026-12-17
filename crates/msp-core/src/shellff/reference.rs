@@ -53,20 +53,90 @@ pub fn invert_chi(
         let q_ref: Vec<f64> = atoms.iter().map(|&a| q0[a] + excess / n as f64).collect();
         // q0 - q^f = -L v  with L the sigma-weighted bond Laplacian; adding 1 1^T / n
         // removes the null space and selects the zero-mean solution.
-        let mut lap = vec![1.0 / n as f64; n * n];
-        for b in &sub.bonds {
-            lap[b.i * n + b.i] += b.sigma;
-            lap[b.j * n + b.j] += b.sigma;
-            lap[b.i * n + b.j] -= b.sigma;
-            lap[b.j * n + b.i] -= b.sigma;
-        }
         let mut v: Vec<f64> = (0..n).map(|x| sub.q_formal[x] - q_ref[x]).collect();
-        if !lu_solve(&mut lap, n, &mut v) {
-            return Err(ShellffError::SingularSystem(format!(
-                "fragment {}: bond Laplacian is singular (bond softness too small or the \
-                 fragment is not connected)",
-                sys.frag[atoms[0]]
-            )));
+        if n <= 200 {
+            let mut lap = vec![1.0 / n as f64; n * n];
+            for b in &sub.bonds {
+                lap[b.i * n + b.i] += b.sigma;
+                lap[b.j * n + b.j] += b.sigma;
+                lap[b.i * n + b.j] -= b.sigma;
+                lap[b.j * n + b.i] -= b.sigma;
+            }
+            if !lu_solve(&mut lap, n, &mut v) {
+                return Err(ShellffError::SingularSystem(format!(
+                    "fragment {}: bond Laplacian is singular (bond softness too small or the \
+                     fragment is not connected)",
+                    sys.frag[atoms[0]]
+                )));
+            }
+        } else {
+            // Sparse O(n) Jacobi-PCG on SPD `(L + 1 1^T / n) x = rhs` for large fragments
+            let inv_n = 1.0 / n as f64;
+            let mut diag = vec![inv_n; n];
+            for b in &sub.bonds {
+                diag[b.i] += b.sigma;
+                diag[b.j] += b.sigma;
+            }
+            if diag.iter().any(|&d| d <= 0.0 || !d.is_finite()) {
+                return Err(ShellffError::SingularSystem(format!(
+                    "fragment {}: bond Laplacian diagonal is invalid",
+                    sys.frag[atoms[0]]
+                )));
+            }
+            let apply_lap = |x: &[f64], out: &mut [f64]| {
+                let mean = x.iter().sum::<f64>() * inv_n;
+                out.fill(mean);
+                for b in &sub.bonds {
+                    let dv = b.sigma * (x[b.i] - x[b.j]);
+                    out[b.i] += dv;
+                    out[b.j] -= dv;
+                }
+            };
+            let rhs = v.clone();
+            v.fill(0.0);
+            let mut r = rhs.clone();
+            let mut z_vec: Vec<f64> = r.iter().zip(&diag).map(|(&ri, &di)| ri / di).collect();
+            let mut p = z_vec.clone();
+            let mut ap = vec![0.0; n];
+            let mut rz: f64 = r.iter().zip(&z_vec).map(|(a, b)| a * b).sum();
+            let rhs_norm = rhs.iter().map(|a| a * a).sum::<f64>().sqrt().max(1.0);
+            let mut ok = rhs.iter().all(|a| a.abs() < 1e-15);
+            for _ in 0..(4 * n + 200) {
+                if ok {
+                    break;
+                }
+                apply_lap(&p, &mut ap);
+                let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
+                if pap <= 0.0 || !pap.is_finite() {
+                    break;
+                }
+                let alpha = rz / pap;
+                let mut r2 = 0.0;
+                for i in 0..n {
+                    v[i] += alpha * p[i];
+                    r[i] -= alpha * ap[i];
+                    r2 += r[i] * r[i];
+                }
+                if r2.sqrt() <= 1e-13 * rhs_norm {
+                    ok = true;
+                    break;
+                }
+                for i in 0..n {
+                    z_vec[i] = r[i] / diag[i];
+                }
+                let rz_new: f64 = r.iter().zip(&z_vec).map(|(a, b)| a * b).sum();
+                let beta = rz_new / rz;
+                for i in 0..n {
+                    p[i] = z_vec[i] + beta * p[i];
+                }
+                rz = rz_new;
+            }
+            if !ok {
+                return Err(ShellffError::SingularSystem(format!(
+                    "fragment {}: sparse bond Laplacian PCG failed to converge",
+                    sys.frag[atoms[0]]
+                )));
+            }
         }
         for x in 0..n {
             let mut potential = sub.eta[x] * q_ref[x];
@@ -111,11 +181,11 @@ pub fn isolated_reference(
     opts: &ShellOptions,
 ) -> Result<IsolatedReference, ShellffError> {
     let n = sys.n_atoms();
-    // Fragments are small, so the direct solver is both faster and exact.
+    // Small fragments use the direct solver; macromolecular fragments (>200 atoms) switch to Auto/PCG.
     let iso_opts = ShellOptions {
         dipoles: false,
         inter_ct: false,
-        solver: Solver::Dense,
+        solver: if n > 200 { Solver::Auto } else { Solver::Dense },
         ..*opts
     };
     let mut out = IsolatedReference {

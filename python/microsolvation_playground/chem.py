@@ -33,10 +33,10 @@ MASSES = [
 # Cordero et al. 2008 covalent radii (Angstrom); default 1.5 beyond the table
 _COV = {1: 0.31, 2: 0.28, 3: 1.28, 4: 0.96, 5: 0.84, 6: 0.76, 7: 0.71, 8: 0.66, 9: 0.57, 10: 0.58,
         11: 1.66, 12: 1.41, 13: 1.21, 14: 1.11, 15: 1.07, 16: 1.05, 17: 1.02, 18: 1.06, 19: 2.03,
-        20: 1.76, 26: 1.32, 29: 1.32, 30: 1.22, 35: 1.20, 53: 1.39, 55: 2.44, 56: 2.15}
+        20: 1.76, 26: 1.32, 29: 1.32, 30: 1.22, 34: 1.20, 35: 1.20, 37: 2.20, 53: 1.39, 55: 2.44, 56: 2.15}
 METALS = {3, 4, 11, 12, 13, 19, 20} | set(range(21, 32)) | set(range(37, 51)) | set(range(55, 85))
 # typical neutral valences used by the formal-charge guess
-_VALENCE = {1: 1, 5: 3, 6: 4, 7: 3, 8: 2, 9: 1, 14: 4, 15: 3, 16: 2, 17: 1, 35: 1, 53: 1}
+_VALENCE = {1: 1, 5: 3, 6: 4, 7: 3, 8: 2, 9: 1, 14: 4, 15: 3, 16: 2, 17: 1, 34: 2, 35: 1, 53: 1}
 
 
 class StructureError(ValueError):
@@ -178,7 +178,7 @@ def guess_formal_charges(z, pos, total_charge: int = 0) -> tuple[np.ndarray, lis
         if deg == 0:
             if zi in (3, 11, 19, 37, 55):
                 fc[i] = 1
-            elif zi in (4, 12, 20, 38, 56):
+            elif zi in (4, 12, 20, 30, 38, 56):
                 fc[i] = 2
             elif zi in (9, 17, 35, 53):
                 fc[i] = -1

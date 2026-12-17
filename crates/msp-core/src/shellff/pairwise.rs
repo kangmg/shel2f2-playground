@@ -49,6 +49,61 @@ pub fn pair_terms(
     grad: &mut [[f64; 3]],
 ) -> PairEnergies {
     let n = sys.n_atoms();
+    #[cfg(feature = "rayon")]
+    if n >= 256 {
+        use rayon::prelude::*;
+        let n_chunks = 16usize;
+        let step = n.div_ceil(n_chunks);
+        let ranges: Vec<(usize, usize)> = (0..n_chunks)
+            .filter_map(|c| {
+                let s = c * step;
+                (s < n).then_some((s, ((c + 1) * step).min(n)))
+            })
+            .collect();
+        let parts: Vec<(PairEnergies, Vec<[f64; 3]>)> = crate::run_in_rayon_pool(|| {
+            ranges
+                .into_par_iter()
+                .map(|(r0, r1)| {
+                    let mut loc_e = PairEnergies::default();
+                    let mut loc_g = vec![[0.0; 3]; n];
+                    for i in r0..r1 {
+                        for j in (i + 1)..n {
+                            if sys.frag[i] == sys.frag[j] {
+                                continue;
+                            }
+                            let d = [
+                                pos[i][0] - pos[j][0],
+                                pos[i][1] - pos[j][1],
+                                pos[i][2] - pos[j][2],
+                            ];
+                            let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                            let (e_xr, e_disp, radial) = pair_energy(sys, opts, i, j, r);
+                            loc_e.exchange_repulsion += e_xr;
+                            loc_e.dispersion += e_disp;
+                            for k in 0..3 {
+                                let gk = radial * d[k] / r;
+                                loc_g[i][k] += gk;
+                                loc_g[j][k] -= gk;
+                            }
+                        }
+                    }
+                    (loc_e, loc_g)
+                })
+                .collect()
+        });
+        let mut out = PairEnergies::default();
+        for (pe, lg) in parts {
+            out.exchange_repulsion += pe.exchange_repulsion;
+            out.dispersion += pe.dispersion;
+            for (g, src) in grad.iter_mut().zip(&lg) {
+                g[0] += src[0];
+                g[1] += src[1];
+                g[2] += src[2];
+            }
+        }
+        return out;
+    }
+
     let mut out = PairEnergies::default();
     for i in 0..n {
         for j in (i + 1)..n {

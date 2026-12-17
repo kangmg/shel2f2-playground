@@ -63,12 +63,37 @@ pub enum Solver {
     Pcg,
 }
 
-/// Intramolecular covalent edge with constant softness `sigma` (= 1 / bond hardness).
+/// Width `W_cf` (bohr) of the saturating bond charge-flux bias `flux * W_cf * tanh((r - r0) / W_cf)`.
+pub const CHARGE_FLUX_WIDTH: f64 = 0.4;
+/// Width `W_af` (rad) of the saturating angle charge-flux bias `flux * W_af * tanh(-(cos - cos0) / (W_af * sin0))`.
+pub const ANGLE_FLUX_WIDTH: f64 = 0.4;
+
+/// Intramolecular covalent edge with constant softness `sigma` (= 1 / bond hardness)
+/// and optional bond-stretch charge-flux bias (`flux` in hartree/bohr about `r0` in bohr).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bond {
     pub i: usize,
     pub j: usize,
     pub sigma: f64,
+    pub flux: f64,
+    pub r0: f64,
+}
+
+/// Angle-bend and cross-bond (geminal) charge-flux coupling (AMOEBA+CF): bending non-linear
+/// angle `i-j-k` about `theta0` (rad) biases the two covalent bond edges `bond_ij` and `bond_kj`
+/// symmetrically (`flux`), while stretching one bond biases the other (`bb_flux`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngleFlux {
+    pub i: usize,
+    pub j: usize,
+    pub k: usize,
+    pub bond_ij: usize,
+    pub sign_ij: f64,
+    pub bond_kj: usize,
+    pub sign_kj: f64,
+    pub theta0: f64,
+    pub flux: f64,
+    pub bb_flux: f64,
 }
 
 /// Per-atom shellff parameters (atomic units).
@@ -104,6 +129,8 @@ pub struct ShellSystem {
     pub sqrt_q: Vec<f64>,
     /// Intramolecular edges.
     pub bonds: Vec<Bond>,
+    /// Intramolecular angle-bend charge-flux couplings.
+    pub angle_fluxes: Vec<AngleFlux>,
 }
 
 /// Evaluation options (atomic units).
@@ -196,6 +223,38 @@ impl ShellSystem {
         let index: std::collections::HashMap<usize, usize> =
             atoms.iter().enumerate().map(|(k, &a)| (a, k)).collect();
         let local = |g: usize| index.get(&g).copied();
+        let mut bond_map = std::collections::HashMap::new();
+        let mut sub_bonds = Vec::new();
+        for (b_idx, b) in self.bonds.iter().enumerate() {
+            if let (Some(i), Some(j)) = (local(b.i), local(b.j)) {
+                bond_map.insert(b_idx, sub_bonds.len());
+                sub_bonds.push(Bond {
+                    i,
+                    j,
+                    sigma: b.sigma,
+                    flux: b.flux,
+                    r0: b.r0,
+                });
+            }
+        }
+        let sub_angle_fluxes = self
+            .angle_fluxes
+            .iter()
+            .filter_map(|af| {
+                Some(AngleFlux {
+                    i: local(af.i)?,
+                    j: local(af.j)?,
+                    k: local(af.k)?,
+                    bond_ij: *bond_map.get(&af.bond_ij)?,
+                    sign_ij: af.sign_ij,
+                    bond_kj: *bond_map.get(&af.bond_kj)?,
+                    sign_kj: af.sign_kj,
+                    theta0: af.theta0,
+                    flux: af.flux,
+                    bb_flux: af.bb_flux,
+                })
+            })
+            .collect();
         ShellSystem {
             z_val: pick(&self.z_val),
             frag: atoms.iter().map(|&i| self.frag[i]).collect(),
@@ -211,18 +270,8 @@ impl ShellSystem {
             rep_k: pick(&self.rep_k),
             c6: pick(&self.c6),
             sqrt_q: pick(&self.sqrt_q),
-            bonds: self
-                .bonds
-                .iter()
-                .filter_map(|b| match (local(b.i), local(b.j)) {
-                    (Some(i), Some(j)) => Some(Bond {
-                        i,
-                        j,
-                        sigma: b.sigma,
-                    }),
-                    _ => None,
-                })
-                .collect(),
+            bonds: sub_bonds,
+            angle_fluxes: sub_angle_fluxes,
         }
     }
 
@@ -237,20 +286,43 @@ impl ShellSystem {
             }
         }
         let mut bonds: Vec<Vec<Bond>> = vec![Vec::new(); groups.len()];
-        for b in &self.bonds {
+        let mut bond_local = vec![usize::MAX; self.bonds.len()];
+        for (b_idx, b) in self.bonds.iter().enumerate() {
             let ((gi, i), (gj, j)) = (owner[b.i], owner[b.j]);
             if gi == gj {
+                bond_local[b_idx] = bonds[gi].len();
                 bonds[gi].push(Bond {
                     i,
                     j,
                     sigma: b.sigma,
+                    flux: b.flux,
+                    r0: b.r0,
+                });
+            }
+        }
+        let mut afs: Vec<Vec<AngleFlux>> = vec![Vec::new(); groups.len()];
+        for af in &self.angle_fluxes {
+            let ((gi, i), (gj, j), (gk, k)) = (owner[af.i], owner[af.j], owner[af.k]);
+            let (bij, bkj) = (bond_local[af.bond_ij], bond_local[af.bond_kj]);
+            if gi == gj && gk == gj && bij != usize::MAX && bkj != usize::MAX {
+                afs[gj].push(AngleFlux {
+                    i,
+                    j,
+                    k,
+                    bond_ij: bij,
+                    sign_ij: af.sign_ij,
+                    bond_kj: bkj,
+                    sign_kj: af.sign_kj,
+                    theta0: af.theta0,
+                    flux: af.flux,
+                    bb_flux: af.bb_flux,
                 });
             }
         }
         groups
             .into_iter()
-            .zip(bonds)
-            .map(|(atoms, bonds)| {
+            .zip(bonds.into_iter().zip(afs))
+            .map(|(atoms, (bonds, angle_fluxes))| {
                 let pick = |v: &[f64]| atoms.iter().map(|&i| v[i]).collect::<Vec<f64>>();
                 let sub = ShellSystem {
                     z_val: pick(&self.z_val),
@@ -268,6 +340,7 @@ impl ShellSystem {
                     c6: pick(&self.c6),
                     sqrt_q: pick(&self.sqrt_q),
                     bonds,
+                    angle_fluxes,
                 };
                 (atoms, sub)
             })
@@ -337,6 +410,27 @@ impl ShellSystem {
             }
             if b.sigma <= 0.0 || !b.sigma.is_finite() {
                 return invalid(format!("bond ({}, {}): sigma must be > 0", b.i, b.j));
+            }
+            if !b.flux.is_finite() || !b.r0.is_finite() || b.r0 < 0.0 {
+                return invalid(format!(
+                    "bond ({}, {}): flux and r0 must be finite (r0 >= 0)",
+                    b.i, b.j
+                ));
+            }
+        }
+        let nb = self.bonds.len();
+        for af in &self.angle_fluxes {
+            if af.i >= n || af.j >= n || af.k >= n || af.bond_ij >= nb || af.bond_kj >= nb {
+                return invalid("angle_flux index out of range".into());
+            }
+            if !af.flux.is_finite()
+                || !af.bb_flux.is_finite()
+                || !af.theta0.is_finite()
+                || af.theta0 <= 0.0
+            {
+                return invalid(
+                    "angle_flux flux, bb_flux and theta0 must be finite (theta0 > 0)".into(),
+                );
             }
         }
         let bond_pairs: Vec<(usize, usize)> = self.bonds.iter().map(|b| (b.i, b.j)).collect();

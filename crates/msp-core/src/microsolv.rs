@@ -120,11 +120,12 @@ fn relax_monomer(
     table: &LoadedTable,
     z: &[i32],
     pos: &[[f64; 3]],
+    ref_pos: &[[f64; 3]],
     frag: Vec<u32>,
     qf: Vec<f64>,
     opts: &MicrosolvOptions,
 ) -> Result<Monomer, String> {
-    let model = build_model(table, z, pos, &frag, &qf)?;
+    let model = build_model(table, z, ref_pos, &frag, &qf)?;
     let r = minimize(
         |p: &[[f64; 3]]| energy_forces(&model, p),
         pos.to_vec(),
@@ -136,7 +137,7 @@ fn relax_monomer(
     let (alpha0, c6, exp) = descriptor(z, &r.pos);
     Ok(Monomer {
         z: z.to_vec(),
-        ref_pos: pos.to_vec(),
+        ref_pos: ref_pos.to_vec(),
         pos: r.pos,
         frag,
         qf,
@@ -174,8 +175,8 @@ fn cluster_model(
         let shift = 60.0 * (j + 1) as f64;
         z.extend_from_slice(&sv.z);
         ref_pos.extend(sv.ref_pos.iter().map(|p| [p[0] + shift, p[1], p[2]]));
-        frag.extend(std::iter::repeat(n_sol_frag + j as u32).take(sv.z.len()));
-        qf.extend(std::iter::repeat(0.0).take(sv.z.len()));
+        frag.extend(std::iter::repeat_n(n_sol_frag + j as u32, sv.z.len()));
+        qf.extend(std::iter::repeat_n(0.0, sv.z.len()));
     }
     let model = build_model(table, &z, &ref_pos, &frag, &qf)?;
     Ok(ClusterModel {
@@ -277,15 +278,15 @@ fn jacobi4(mut a: [[f64; 4]; 4]) -> ([f64; 4], [[f64; 4]; 4]) {
                 let t = if theta == 0.0 { 1.0 } else { t };
                 let c = 1.0 / (t * t + 1.0).sqrt();
                 let s = t * c;
-                for k in 0..4 {
-                    let (akp, akq) = (a[k][p], a[k][q]);
-                    a[k][p] = c * akp - s * akq;
-                    a[k][q] = s * akp + c * akq;
+                for row in &mut a {
+                    let (akp, akq) = (row[p], row[q]);
+                    row[p] = c * akp - s * akq;
+                    row[q] = s * akp + c * akq;
                 }
+                let (row_p, row_q) = (a[p], a[q]);
                 for k in 0..4 {
-                    let (apk, aqk) = (a[p][k], a[q][k]);
-                    a[p][k] = c * apk - s * aqk;
-                    a[q][k] = s * apk + c * aqk;
+                    a[p][k] = c * row_p[k] - s * row_q[k];
+                    a[q][k] = s * row_p[k] + c * row_q[k];
                 }
                 for row in v.iter_mut() {
                     let (vkp, vkq) = (row[p], row[q]);
@@ -410,13 +411,17 @@ fn relax_all(
     fmax: f64,
     max_steps: usize,
 ) -> Vec<Cand> {
+    let lbfgs_opts = LbfgsOptions {
+        escape_saddles: false,
+        ..LbfgsOptions::default()
+    };
     let relax = |p: Vec<[f64; 3]>| -> Option<Cand> {
         let r = minimize(
             |x: &[[f64; 3]]| energy_forces(model, x),
             p,
             fmax,
             max_steps,
-            LbfgsOptions::default(),
+            lbfgs_opts,
         )
         .ok()?;
         r.energy.is_finite().then_some(Cand {
@@ -449,11 +454,46 @@ pub fn microsolvate(
     opts: &MicrosolvOptions,
     progress: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<Vec<Cluster>, String> {
+    microsolvate_with_refs(
+        table,
+        solute_z,
+        solute_pos,
+        None,
+        solute_charge,
+        solvent_z,
+        solvent_pos,
+        None,
+        opts,
+        progress,
+    )
+}
+
+/// Build `n_solvent` clusters of `solvent` around `solute` with optional independent
+/// intramolecular reference geometries `solute_ref_pos` / `solvent_ref_pos` so user input
+/// conformers (`solute_pos`) are preserved while bond/angle equilibria come from `ref_pos`.
+#[allow(clippy::too_many_arguments)]
+pub fn microsolvate_with_refs(
+    table: &LoadedTable,
+    solute_z: &[i32],
+    solute_pos: &[[f64; 3]],
+    solute_ref_pos: Option<&[[f64; 3]]>,
+    solute_charge: f64,
+    solvent_z: &[i32],
+    solvent_pos: &[[f64; 3]],
+    solvent_ref_pos: Option<&[[f64; 3]]>,
+    opts: &MicrosolvOptions,
+    progress: &mut dyn FnMut(&Progress) -> bool,
+) -> Result<Vec<Cluster>, String> {
     if solute_z.is_empty() || solvent_z.is_empty() {
         return Err("solute and solvent must have atoms".into());
     }
     if solute_pos.len() != solute_z.len() || solvent_pos.len() != solvent_z.len() {
         return Err("positions must match atomic numbers".into());
+    }
+    let sol_ref = solute_ref_pos.unwrap_or(solute_pos);
+    let sv_ref = solvent_ref_pos.unwrap_or(solvent_pos);
+    if sol_ref.len() != solute_z.len() || sv_ref.len() != solvent_z.len() {
+        return Err("reference positions must match atomic numbers".into());
     }
     let beam_w = opts.beam.max(1);
     let n_out = opts.n_out.max(1);
@@ -476,16 +516,17 @@ pub fn microsolvate(
         message: msg,
     };
 
-    // monomers
-    let sol_frag = detect_fragments(solute_z, solute_pos)?;
-    let sol_qf = assign_formal_charges(solute_z, solute_pos, &sol_frag, solute_charge)?;
-    let sol = relax_monomer(table, solute_z, solute_pos, sol_frag, sol_qf, opts)?;
+    // monomers (detect connectivity on ref_pos when given so slightly stretched user bonds match)
+    let sol_frag = detect_fragments(solute_z, sol_ref)?;
+    let sol_qf = assign_formal_charges(solute_z, sol_ref, &sol_frag, solute_charge)?;
+    let sol = relax_monomer(table, solute_z, solute_pos, sol_ref, sol_frag, sol_qf, opts)?;
     report(blank("solute", 0, format!("solute relaxed: E = {:.6} eV", sol.energy)))?;
-    let sv_frag = detect_fragments(solvent_z, solvent_pos)?;
+    let sv_frag = detect_fragments(solvent_z, sv_ref)?;
     if sv_frag.iter().any(|&f| f != 0) {
         return Err("the solvent must be one connected molecule".into());
     }
-    let sv = relax_monomer(table, solvent_z, solvent_pos, sv_frag, vec![0.0; solvent_z.len()], opts)?;
+    let sv_qf = assign_formal_charges(solvent_z, sv_ref, &sv_frag, 0.0)?;
+    let sv = relax_monomer(table, solvent_z, solvent_pos, sv_ref, sv_frag, sv_qf, opts)?;
     report(blank("solvent", 0, format!("solvent relaxed: E = {:.6} eV", sv.energy)))?;
     let (n_sol, n_sv) = (sol.z.len(), sv.z.len());
     let d_occ = solvent_d_occ(&sv.z, &sv.pos);
@@ -702,8 +743,8 @@ mod tests {
             .unwrap();
         let w = [[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]];
         let opts = MicrosolvOptions::default();
-        let sol = relax_monomer(&table, &[8, 1, 1], &w, vec![0; 3], vec![0.0; 3], &opts).unwrap();
-        let sv = relax_monomer(&table, &[8, 1, 1], &w, vec![0; 3], vec![0.0; 3], &opts).unwrap();
+        let sol = relax_monomer(&table, &[8, 1, 1], &w, &w, vec![0; 3], vec![0.0; 3], &opts).unwrap();
+        let sv = relax_monomer(&table, &[8, 1, 1], &w, &w, vec![0; 3], vec![0.0; 3], &opts).unwrap();
         let model = cluster_model(&table, &sol, &sv, 2).unwrap().model;
         let mut pos = sol.pos.clone();
         for j in 0..2 {

@@ -118,8 +118,8 @@ fn parse_formal(
     frag: &[u32],
 ) -> PyResult<Vec<f64>> {
     match q {
-        None => Ok(vec![0.0; z.len()]),
-        Some(q) if q.is_none() => Ok(vec![0.0; z.len()]),
+        None => assign_formal_charges(z, pos, frag, 0.0).map_err(verr),
+        Some(q) if q.is_none() => assign_formal_charges(z, pos, frag, 0.0).map_err(verr),
         Some(q) => {
             if let Ok(total) = q.extract::<f64>() {
                 if q.hasattr("__len__")? {
@@ -297,18 +297,45 @@ fn optimize<'py>(
     };
     let mut stopped = !call(0, opt.energy, opt.fmax(), &opt.pos)?;
     let mut last_reported = 0;
-    while !stopped && opt.fmax() > fmax && opt.steps < max_steps {
-        let target = (opt.steps + every).min(max_steps);
-        let o = &mut opt;
-        py.allow_threads(move || -> Result<(), String> {
-            while o.fmax() > fmax && o.steps < target {
-                o.step()?;
+    let mut eff_fmax = fmax;
+    let mut escapes = 0usize;
+    let post_escape_tol = if fmax <= 2.0e-3 { 1.0e-5 } else { 5.0e-4 };
+    loop {
+        while !stopped && opt.fmax() > eff_fmax && opt.steps < max_steps {
+            let target = (opt.steps + every).min(max_steps);
+            let o = &mut opt;
+            let tol = eff_fmax;
+            py.allow_threads(move || -> Result<(), String> {
+                while o.fmax() > tol && o.steps < target {
+                    o.step()?;
+                }
+                Ok(())
+            })
+            .map_err(verr)?;
+            last_reported = opt.steps;
+            stopped = !call(opt.steps, opt.energy, opt.fmax(), &opt.pos)?;
+        }
+        if !stopped
+            && opt.opts.escape_saddles
+            && opt.fmax() <= eff_fmax
+            && opt.steps < max_steps
+            && escapes < 6
+        {
+            let o = &mut opt;
+            let escaped = py
+                .allow_threads(move || o.try_escape_saddle(-2.0e-4))
+                .map_err(verr)?;
+            if escaped {
+                escapes += 1;
+                eff_fmax = eff_fmax.min(post_escape_tol);
+                if opt.steps.is_multiple_of(every) {
+                    last_reported = opt.steps;
+                    stopped = !call(opt.steps, opt.energy, opt.fmax(), &opt.pos)?;
+                }
+                continue;
             }
-            Ok(())
-        })
-        .map_err(verr)?;
-        last_reported = opt.steps;
-        stopped = !call(opt.steps, opt.energy, opt.fmax(), &opt.pos)?;
+        }
+        break;
     }
     if last_reported != opt.steps && callback.is_some() {
         call(opt.steps, opt.energy, opt.fmax(), &opt.pos)?;
@@ -345,7 +372,7 @@ fn progress_dict<'py>(py: Python<'py>, p: &Progress) -> PyResult<Bound<'py, PyDi
 /// (stages "solute", "solvent", "grow", "done"); returning False cancels (RuntimeError).
 #[pyfunction]
 #[pyo3(signature = (solute_z, solute_pos, solute_charge, solvent_z, solvent_pos, n_solvent, table,
-                    seed=0, beam=4, n_out=8, callback=None))]
+                    seed=0, beam=4, n_out=8, callback=None, solute_ref_pos=None, solvent_ref_pos=None))]
 #[allow(clippy::too_many_arguments)]
 fn microsolvate<'py>(
     py: Python<'py>,
@@ -360,11 +387,21 @@ fn microsolvate<'py>(
     beam: usize,
     n_out: usize,
     callback: Option<PyObject>,
+    solute_ref_pos: Option<PyArrayLike2<'py, f64, AllowTypeChange>>,
+    solvent_ref_pos: Option<PyArrayLike2<'py, f64, AllowTypeChange>>,
 ) -> PyResult<Bound<'py, PyList>> {
     let sz = parse_z(solute_z)?;
     let sp = points(&solute_pos, Some(sz.len()), "solute_pos")?;
+    let sref = match &solute_ref_pos {
+        Some(arr) => Some(points(arr, Some(sz.len()), "solute_ref_pos")?),
+        None => None,
+    };
     let vz = parse_z(solvent_z)?;
     let vp = points(&solvent_pos, Some(vz.len()), "solvent_pos")?;
+    let vref = match &solvent_ref_pos {
+        Some(arr) => Some(points(arr, Some(vz.len()), "solvent_ref_pos")?),
+        None => None,
+    };
     if (solute_charge - solute_charge.round()).abs() > 1e-9 {
         return Err(verr("solute_charge must be an integer"));
     }
@@ -391,7 +428,18 @@ fn microsolvate<'py>(
                 }
             })
         };
-        microsolv::microsolvate(&table, &sz, &sp, solute_charge, &vz, &vp, &opts, &mut progress)
+        microsolv::microsolvate_with_refs(
+            &table,
+            &sz,
+            &sp,
+            sref.as_deref(),
+            solute_charge,
+            &vz,
+            &vp,
+            vref.as_deref(),
+            &opts,
+            &mut progress,
+        )
     });
     if let Some(e) = py_err.lock().unwrap().take() {
         return Err(e);

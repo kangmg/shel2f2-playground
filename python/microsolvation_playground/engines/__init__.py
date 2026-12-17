@@ -10,7 +10,7 @@ from .base import Engine, EngineUnavailable
 ENGINES = {
     "shellff": {
         "module": "shellff", "class": "ShellffEngine", "requires": ["msp_core"],
-        "label": "shellff 2026.12.1 (Rust)", "devices": ["cpu"],
+        "label": "shellff 2026.12.3 (Rust)", "devices": ["cpu"],
         "charges": "re-solved charges + induced dipoles; dipole = sum q r + sum mu",
     },
     "mena": {

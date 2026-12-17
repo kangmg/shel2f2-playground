@@ -568,6 +568,8 @@ pub fn system_with_table(
                 i,
                 j,
                 sigma: table.bond_sigma,
+                flux: 0.0,
+                r0: 0.0,
             })
             .collect(),
         ..ShellSystem::default()

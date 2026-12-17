@@ -86,7 +86,13 @@ fn prototype_cluster(
         sqrt_q: vec![0.0; 10],
         bonds: (0..3)
             .flat_map(|w| [(3 * w, 3 * w + 1), (3 * w, 3 * w + 2)])
-            .map(|(i, j)| Bond { i, j, sigma: 1.5 })
+            .map(|(i, j)| Bond {
+                i,
+                j,
+                sigma: 1.5,
+                flux: 0.0,
+                r0: 0.0,
+            })
             .collect(),
         ..ShellSystem::default()
     };

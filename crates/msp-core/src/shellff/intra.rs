@@ -15,7 +15,9 @@
 
 use super::kernels::{erf_coulomb, slater_slater};
 use super::pairwise::pair_energy;
-use super::params::{CoulombKernel, ShellOptions, ShellSystem, ShellffError};
+use super::params::{
+    CoulombKernel, ShellOptions, ShellSystem, ShellffError, ANGLE_FLUX_WIDTH, CHARGE_FLUX_WIDTH,
+};
 use super::provisional::covalent_radius;
 use super::topology::{neighbour_lists, pairs_within};
 use super::units::ANGSTROM_TO_BOHR;
@@ -46,6 +48,8 @@ pub const BOND_ORDER_LENGTH: f64 = 0.3;
 /// carbonyl-like carbons (a one-coordinate O, S or N neighbour).
 pub const IMPROPER_K: f64 = 0.02;
 pub const IMPROPER_K_CARBONYL: f64 = 0.08;
+/// Saturation scale `s0` of the decoupled improper wagging term `1/2 wag_k s0^2 tanh^2(s/s0)`.
+pub const WAG_S0: f64 = 0.35;
 
 /// UFF effective charge `Z*` of the bond force-constant rule.
 fn uff_charge(z: i32) -> f64 {
@@ -101,7 +105,7 @@ pub fn hybridisation(z: &[i32], neighbours: &[Vec<usize>]) -> Vec<Hybridisation>
             match (z[i], c) {
                 (_, 0) => Terminal,
                 (6, 1 | 2) | (7, 1) => Sp,
-                (6, 3) | (7, 2) | (8 | 16, 1) => Sp2,
+                (5 | 6, 3) | (7, 2) | (8 | 16, 1) => Sp2,
                 (5 | 6 | 7 | 8 | 15 | 16, _) => Sp3,
                 _ => Terminal,
             }
@@ -162,8 +166,8 @@ pub struct TorsionTerm {
     pub sign: f64,
 }
 
-/// Out-of-plane term of a three-coordinate sp2 centre: `k/2 s^2` with
-/// `s = (u_a x u_b) . u_c` and `u` the unit vectors from the centre to its neighbours
+/// Out-of-plane term of a three-coordinate sp2 centre: `k/2 s^2 + wag_k/2 s0^2 tanh^2(s/s0)`
+/// with `s = (u_a x u_b) . u_c` and `u` the unit vectors from the centre to its neighbours
 /// (`s = 0` when the centre is planar). Smooth for every geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImproperTerm {
@@ -172,6 +176,52 @@ pub struct ImproperTerm {
     pub b: usize,
     pub c: usize,
     pub k: f64,
+    pub wag_k: f64,
+}
+
+/// Harmonic Urey-Bradley 1-3 spring `1/2 k_ub (r_ik - r0)^2` associated with an angle `i-j-k`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UreyBradleyTerm {
+    pub i: usize,
+    pub k: usize,
+    pub r0: f64,
+    pub k_ub: f64,
+}
+
+/// Symmetric Class-II valence stretch-bend coupling `k_sb ((r_ij - r_ij0) + (r_kj - r_kj0)) (-(cos - cos0) / sin0)`
+/// on a non-linear angle `i-j-k`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StretchBendTerm {
+    pub i: usize,
+    pub j: usize,
+    pub k: usize,
+    pub r_ij0: f64,
+    pub r_kj0: f64,
+    pub theta0: f64,
+    pub k_sb: f64,
+}
+
+/// Reference-charge covalent charge-flux counter-term `-p0 * flux * W * tanh((r - r0) / W)`
+/// cancelling the first-order charge-flux force at `r = r0` in the isolated-fragment reference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FluxExclusion {
+    pub i: usize,
+    pub j: usize,
+    pub r0: f64,
+    pub flux: f64,
+    pub p0: f64,
+}
+
+/// Reference-charge angle charge-flux counter-term `-p0_sum * flux * W_af * tanh(-(cos - cos0) / (W_af * sin0))`
+/// cancelling the first-order angle charge-flux force at `theta = theta0` in the isolated-fragment reference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngleFluxExclusion {
+    pub i: usize,
+    pub j: usize,
+    pub k: usize,
+    pub theta0: f64,
+    pub flux: f64,
+    pub p0_sum: f64,
 }
 
 /// Atom pair with a weight: non-bonded pairs carry the exchange-repulsion/dispersion scale,
@@ -235,6 +285,8 @@ impl IntraEnergies {
 pub struct IntraParams {
     pub bonds: Vec<BondTerm>,
     pub angles: Vec<AngleTerm>,
+    pub urey_bradley: Vec<UreyBradleyTerm>,
+    pub stretch_bend: Vec<StretchBendTerm>,
     pub torsions: Vec<TorsionTerm>,
     pub impropers: Vec<ImproperTerm>,
     /// 1-4 (scaled) and 1-5+ pairs inside fragments.
@@ -242,6 +294,10 @@ pub struct IntraParams {
     /// 1-2, 1-3 and (if scaled) 1-4 pairs whose reference-charge Coulomb energy
     /// `weight q0_i q0_j J_ij(r)` is removed from the intramolecular electrostatics.
     pub es_exclusions: Vec<WeightedPair>,
+    /// Reference-charge covalent charge-flux counter-terms `-p0 * Delta_b(r)`.
+    pub cf_exclusions: Vec<FluxExclusion>,
+    /// Reference-charge angle charge-flux counter-terms `-p0_sum * Delta_a(theta)`.
+    pub af_exclusions: Vec<AngleFluxExclusion>,
     /// Reference (isolated-molecule) charges q0 used by the exclusion term.
     pub q_ref: Vec<f64>,
     /// Intramolecular electrostatic energy at the reference geometry (hartree), subtracted
@@ -350,6 +406,33 @@ impl IntraParams {
                 grad[a.j][x] -= gi + gk;
             }
         }
+        for ub in &self.urey_bradley {
+            let d = sub(pos[ub.i], pos[ub.k]);
+            let r = dot(d, d).sqrt();
+            let dr = r - ub.r0;
+            out.angle += 0.5 * ub.k_ub * dr * dr;
+            let radial = ub.k_ub * dr / r;
+            axpy(grad, ub.i, radial, d);
+            axpy(grad, ub.k, -radial, d);
+        }
+        for sb in &self.stretch_bend {
+            let (u, v) = (sub(pos[sb.i], pos[sb.j]), sub(pos[sb.k], pos[sb.j]));
+            let (ru, rv) = (dot(u, u).sqrt(), dot(v, v).sqrt());
+            let c = dot(u, v) / (ru * rv);
+            let (s0, c0) = sb.theta0.sin_cos();
+            let sr = (ru - sb.r_ij0) + (rv - sb.r_kj0);
+            let dth = -(c - c0) / s0;
+            out.angle += sb.k_sb * sr * dth;
+            let g_rad = sb.k_sb * dth;
+            let de_dc = -sb.k_sb * sr / s0;
+            for x in 0..3 {
+                let gi = g_rad * u[x] / ru + de_dc * (v[x] / (ru * rv) - c * u[x] / (ru * ru));
+                let gk = g_rad * v[x] / rv + de_dc * (u[x] / (ru * rv) - c * v[x] / (rv * rv));
+                grad[sb.i][x] += gi;
+                grad[sb.k][x] += gk;
+                grad[sb.j][x] -= gi + gk;
+            }
+        }
         for t in &self.torsions {
             let Some((phi, dphi)) = dihedral(pos, t.i, t.j, t.k, t.l) else {
                 continue;
@@ -366,14 +449,16 @@ impl IntraParams {
             let len = d.map(|v| dot(v, v).sqrt());
             let u = [0, 1, 2].map(|x| d[x].map(|c| c / len[x]));
             let s = dot(cross(u[0], u[1]), u[2]);
-            out.improper += 0.5 * t.k * s * s;
+            let tw = (s / WAG_S0).tanh();
+            out.improper += 0.5 * t.k * s * s + 0.5 * t.wag_k * WAG_S0 * WAG_S0 * tw * tw;
+            let de_ds = t.k * s + t.wag_k * WAG_S0 * tw * (1.0 - tw * tw);
             let ds_du = [cross(u[1], u[2]), cross(u[2], u[0]), cross(u[0], u[1])];
             for (x, atom) in [t.a, t.b, t.c].into_iter().enumerate() {
                 // d s / d r = (1 - u u^T) (d s / d u) / |d|
                 let along = dot(ds_du[x], u[x]);
                 let mut g = [0.0; 3];
                 for c in 0..3 {
-                    g[c] = t.k * s * (ds_du[x][c] - along * u[x][c]) / len[x];
+                    g[c] = de_ds * (ds_du[x][c] - along * u[x][c]) / len[x];
                 }
                 axpy(grad, atom, 1.0, g);
                 axpy(grad, t.centre, -1.0, g);
@@ -399,6 +484,32 @@ impl IntraParams {
             out.electrostatic += qq * coul;
             axpy(grad, p.i, qq * dcoul / r, d);
             axpy(grad, p.j, -qq * dcoul / r, d);
+        }
+        for c in &self.cf_exclusions {
+            let d = sub(pos[c.i], pos[c.j]);
+            let r = dot(d, d).sqrt();
+            let t = ((r - c.r0) / CHARGE_FLUX_WIDTH).tanh();
+            out.electrostatic -= c.p0 * c.flux * CHARGE_FLUX_WIDTH * t;
+            let radial = -c.p0 * c.flux * (1.0 - t * t) / r;
+            axpy(grad, c.i, radial, d);
+            axpy(grad, c.j, -radial, d);
+        }
+        for af in &self.af_exclusions {
+            let (u, v) = (sub(pos[af.i], pos[af.j]), sub(pos[af.k], pos[af.j]));
+            let (ru, rv) = (dot(u, u).sqrt(), dot(v, v).sqrt());
+            let c = (dot(u, v) / (ru * rv)).clamp(-1.0, 1.0);
+            let (s0, c0) = af.theta0.sin_cos();
+            let x = -(c - c0) / (ANGLE_FLUX_WIDTH * s0);
+            let t = x.tanh();
+            out.electrostatic -= af.p0_sum * af.flux * ANGLE_FLUX_WIDTH * t;
+            let de_dc = af.p0_sum * (af.flux / s0) * (1.0 - t * t);
+            for ax in 0..3 {
+                let gi = de_dc * (v[ax] / (ru * rv) - c * u[ax] / (ru * ru));
+                let gk = de_dc * (u[ax] / (ru * rv) - c * v[ax] / (rv * rv));
+                grad[af.i][ax] += gi;
+                grad[af.k][ax] += gk;
+                grad[af.j][ax] -= gi + gk;
+            }
         }
         out
     }
@@ -627,7 +738,7 @@ pub fn provisional_intra(
 
     for c in 0..n {
         let nb = &neighbours[c];
-        if hyb[c] != Sp2 || nb.len() != 3 || !matches!(z[c], 6 | 7) {
+        if hyb[c] != Sp2 || nb.len() != 3 || !matches!(z[c], 5..=7) {
             continue;
         }
         let carbonyl = z[c] == 6
@@ -644,6 +755,7 @@ pub fn provisional_intra(
             } else {
                 IMPROPER_K
             },
+            wag_k: 0.0,
         });
     }
 

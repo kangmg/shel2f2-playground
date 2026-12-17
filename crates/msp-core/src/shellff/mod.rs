@@ -32,7 +32,9 @@ pub use params::{Bond, CoulombKernel, ShellOptions, ShellSystem, ShellffError, S
 pub use provisional::{ParameterTable, TypeParams};
 pub use reference::IsolatedReference;
 pub use ssqe::{SolveStats, SsqeSolution};
-pub use typed::{BondTypeParams, TorsionTypeParams, TypedTable};
+pub use typed::{
+    AngleTypeParams, BondTypeParams, ImproperTypeParams, TorsionTypeParams, TypedTable,
+};
 
 use units::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM, HARTREE_TO_EV};
 
@@ -371,7 +373,56 @@ impl ShellffModel {
             let mut params =
                 intra::provisional_intra(z, &ref_pos, &model.bonds, &model.ref_charges, &iopts)?;
             if let (Some(table), Some(types)) = (typed_table, model.atom_types.as_ref()) {
-                typed::apply_intra_table(&mut params, types, table);
+                typed::apply_intra_table(&mut params, &ref_pos, types, table);
+            }
+            let p0_by_bond: Vec<f64> = model
+                .system
+                .bonds
+                .iter()
+                .map(|b| -b.sigma * (model.system.v0[b.i] - model.system.v0[b.j]))
+                .collect();
+            for (b, &p0) in model.system.bonds.iter().zip(&p0_by_bond) {
+                if b.flux != 0.0 {
+                    params.cf_exclusions.push(intra::FluxExclusion {
+                        i: b.i,
+                        j: b.j,
+                        r0: b.r0,
+                        flux: b.flux,
+                        p0,
+                    });
+                }
+            }
+            for af in &model.system.angle_fluxes {
+                if af.flux != 0.0 {
+                    let p0_sum =
+                        af.sign_ij * p0_by_bond[af.bond_ij] + af.sign_kj * p0_by_bond[af.bond_kj];
+                    params.af_exclusions.push(intra::AngleFluxExclusion {
+                        i: af.i,
+                        j: af.j,
+                        k: af.k,
+                        theta0: af.theta0,
+                        flux: af.flux,
+                        p0_sum,
+                    });
+                }
+                if af.bb_flux != 0.0 {
+                    let b1 = &model.system.bonds[af.bond_ij];
+                    let b2 = &model.system.bonds[af.bond_kj];
+                    params.cf_exclusions.push(intra::FluxExclusion {
+                        i: b1.i,
+                        j: b1.j,
+                        r0: b1.r0,
+                        flux: af.bb_flux,
+                        p0: af.sign_kj * p0_by_bond[af.bond_kj],
+                    });
+                    params.cf_exclusions.push(intra::FluxExclusion {
+                        i: b2.i,
+                        j: b2.j,
+                        r0: b2.r0,
+                        flux: af.bb_flux,
+                        p0: af.sign_ij * p0_by_bond[af.bond_ij],
+                    });
+                }
             }
             // Make the intramolecular electrostatic term vanish at the reference geometry.
             let iso = reference::isolated_reference(&model.system, &ref_pos, &options)?;

@@ -10,7 +10,10 @@
 use serde_json::{Map, Value};
 
 use crate::shellff::typing::{type_index, TYPING_VERSION};
-use crate::shellff::{BondTypeParams, ShellOptions, TorsionTypeParams, TypeParams, TypedTable};
+use crate::shellff::{
+    AngleTypeParams, BondTypeParams, ImproperTypeParams, ShellOptions, TorsionTypeParams,
+    TypeParams, TypedTable,
+};
 
 /// Field order of an atom-type row (`shellff_params.TYPED_FIELDS`).
 pub const TYPED_FIELDS: [&str; 9] = [
@@ -132,7 +135,8 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
         }
     }
 
-    let section = |key: &str| -> Result<Vec<(String, Vec<(String, f64)>)>, String> {
+    type SectionRows = Vec<(String, Vec<(String, f64)>)>;
+    let section = |key: &str| -> Result<SectionRows, String> {
         let Some(v) = root.get(key) else {
             return Ok(Vec::new());
         };
@@ -155,26 +159,37 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
             match field.as_str() {
                 "k_scale" => b.k_scale = v,
                 "sigma_scale" => b.sigma_scale = v,
+                "de_scale" => b.de_scale = v,
+                "flux" => b.flux = v,
                 other => return Err(unknown("bond_types", &name, other)),
             }
         }
         out.bond_types.insert(name, b);
     }
-    for key in ["angle_types", "improper_types"] {
-        for (name, items) in section(key)? {
-            let mut scale = 1.0;
-            for (field, v) in items {
-                match field.as_str() {
-                    "k_scale" => scale = v,
-                    other => return Err(unknown(key, &name, other)),
-                }
-            }
-            if key == "angle_types" {
-                out.angle_types.insert(name, scale);
-            } else {
-                out.improper_types.insert(name, scale);
+    for (name, items) in section("angle_types")? {
+        let mut a = AngleTypeParams::default();
+        for (field, v) in items {
+            match field.as_str() {
+                "k_scale" => a.k_scale = v,
+                "ub_k" => a.ub_k = v,
+                "sb_k" => a.sb_k = v,
+                "flux" => a.flux = v,
+                "bb_flux" => a.bb_flux = v,
+                other => return Err(unknown("angle_types", &name, other)),
             }
         }
+        out.angle_types.insert(name, a);
+    }
+    for (name, items) in section("improper_types")? {
+        let mut imp = ImproperTypeParams::default();
+        for (field, v) in items {
+            match field.as_str() {
+                "k_scale" => imp.k_scale = v,
+                "wag_k" => imp.wag_k = v,
+                other => return Err(unknown("improper_types", &name, other)),
+            }
+        }
+        out.improper_types.insert(name, imp);
     }
     for (name, items) in section("torsion_types")? {
         let mut t = TorsionTypeParams::default();
@@ -184,6 +199,7 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
                 "v1" => t.v[0] = v,
                 "v2" => t.v[1] = v,
                 "v3" => t.v[2] = v,
+                "v6" => t.v6 = v,
                 other => return Err(unknown("torsion_types", &name, other)),
             }
         }
@@ -194,7 +210,7 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
             return Err("tables with a molecule library are not supported".into());
         }
     }
-    if !(opts.a_thole > 0.0) || !(opts.s6 >= 0.0) || !(opts.s8 >= 0.0) {
+    if !(opts.a_thole > 0.0 && opts.s6 >= 0.0 && opts.s8 >= 0.0) {
         return Err("a_thole must be > 0 and s6, s8 must be >= 0".into());
     }
     if out.ct_gap < opts.min_ct_gap * (1.0 - 1e-12) {

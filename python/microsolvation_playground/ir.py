@@ -47,7 +47,7 @@ def tr_vectors(pos: np.ndarray, m: np.ndarray) -> np.ndarray:
         vecs.append(v.ravel())
     b = np.array(vecs).T  # (3N, 6)
     u, s, _ = np.linalg.svd(b, full_matrices=False)
-    keep = s > 1e-6 * max(s.max(), 1.0)
+    keep = s > 5e-3 * max(s.max(), 1.0)
     return u[:, keep]
 
 

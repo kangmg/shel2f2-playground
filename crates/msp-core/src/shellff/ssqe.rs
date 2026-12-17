@@ -12,7 +12,7 @@ use super::kernels::{erf_coulomb, overlap, slater_pair, slater_slater, switch, t
 use super::linalg::{is_positive_definite, lu_solve, pcg};
 use super::params::{
     check_positions, coincident_atoms, CoulombKernel, ShellOptions, ShellSystem, ShellffError,
-    Solver,
+    Solver, ANGLE_FLUX_WIDTH, CHARGE_FLUX_WIDTH,
 };
 
 /// One edge of the charge-flow graph; `p > 0` moves charge from atom `j` to atom `i`.
@@ -23,8 +23,11 @@ pub struct Edge {
     /// Softness sigma_b and its radial derivative (zero for covalent edges).
     pub sigma: f64,
     pub dsigma: f64,
-    /// Bias Delta_b = (delta_i - v0_i) - (delta_j - v0_j); zero for covalent edges.
+    /// Bias Delta_b: saturating charge-flux bias for covalent edges, or
+    /// `(delta_i - v0_i) - (delta_j - v0_j)` for intermolecular edges.
     pub bias: f64,
+    /// Radial derivative `d Delta_b / d r` (non-zero only for covalent edges with `flux != 0`).
+    pub dbias: f64,
     pub inter: bool,
 }
 
@@ -93,6 +96,8 @@ pub struct SolveStats {
     pub ct_sign_violations: usize,
 }
 
+type AngleFluxGrad = ([f64; 3], [f64; 3]);
+
 /// Stationary point of the charge functional at one geometry.
 #[derive(Clone, Debug)]
 pub struct SsqeSolution {
@@ -108,6 +113,7 @@ pub struct SsqeSolution {
     pub energy: f64,
     pub stats: SolveStats,
     table: PairTable,
+    angle_grads: Vec<AngleFluxGrad>,
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -221,21 +227,75 @@ fn pair_index(n: usize, i: usize, j: usize) -> usize {
     i * (2 * n - i - 1) / 2 + (j - i - 1)
 }
 
-fn build_edges(sys: &ShellSystem, table: &PairTable, opts: &ShellOptions) -> Vec<Edge> {
+fn build_edges(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    table: &PairTable,
+    opts: &ShellOptions,
+) -> (Vec<Edge>, Vec<AngleFluxGrad>) {
+    let n = sys.n_atoms();
     let mut edges: Vec<Edge> = sys
         .bonds
         .iter()
-        .map(|b| Edge {
-            i: b.i,
-            j: b.j,
-            sigma: b.sigma,
-            dsigma: 0.0,
-            bias: 0.0,
-            inter: false,
+        .map(|b| {
+            let (bias, dbias) = if b.flux == 0.0 {
+                (0.0, 0.0)
+            } else {
+                let (lo, hi) = if b.i < b.j { (b.i, b.j) } else { (b.j, b.i) };
+                let r = table.pairs[pair_index(n, lo, hi)].r;
+                let t = ((r - b.r0) / CHARGE_FLUX_WIDTH).tanh();
+                (b.flux * CHARGE_FLUX_WIDTH * t, b.flux * (1.0 - t * t))
+            };
+            Edge {
+                i: b.i,
+                j: b.j,
+                sigma: b.sigma,
+                dsigma: 0.0,
+                bias,
+                dbias,
+                inter: false,
+            }
         })
         .collect();
+    let mut angle_grads = Vec::with_capacity(sys.angle_fluxes.len());
+    for af in &sys.angle_fluxes {
+        if af.bb_flux != 0.0 {
+            let b1 = &sys.bonds[af.bond_ij];
+            let b2 = &sys.bonds[af.bond_kj];
+            let (lo1, hi1) = if b1.i < b1.j { (b1.i, b1.j) } else { (b1.j, b1.i) };
+            let (lo2, hi2) = if b2.i < b2.j { (b2.i, b2.j) } else { (b2.j, b2.i) };
+            let r1 = table.pairs[pair_index(n, lo1, hi1)].r;
+            let r2 = table.pairs[pair_index(n, lo2, hi2)].r;
+            let t1 = ((r1 - b1.r0) / CHARGE_FLUX_WIDTH).tanh();
+            let t2 = ((r2 - b2.r0) / CHARGE_FLUX_WIDTH).tanh();
+            edges[af.bond_ij].bias += af.sign_ij * af.bb_flux * CHARGE_FLUX_WIDTH * t2;
+            edges[af.bond_kj].bias += af.sign_kj * af.bb_flux * CHARGE_FLUX_WIDTH * t1;
+        }
+        if af.flux == 0.0 {
+            angle_grads.push(([0.0; 3], [0.0; 3]));
+            continue;
+        }
+        let u = sub(pos[af.i], pos[af.j]);
+        let v = sub(pos[af.k], pos[af.j]);
+        let (ru, rv) = (dot3(u, u).sqrt(), dot3(v, v).sqrt());
+        let c = (dot3(u, v) / (ru * rv)).clamp(-1.0, 1.0);
+        let (s0, c0) = af.theta0.sin_cos();
+        let x = -(c - c0) / (ANGLE_FLUX_WIDTH * s0);
+        let t = x.tanh();
+        let delta = af.flux * ANGLE_FLUX_WIDTH * t;
+        edges[af.bond_ij].bias += af.sign_ij * delta;
+        edges[af.bond_kj].bias += af.sign_kj * delta;
+        let ddelta_dc = -(af.flux / s0) * (1.0 - t * t);
+        let mut gdi = [0.0; 3];
+        let mut gdk = [0.0; 3];
+        for ax in 0..3 {
+            gdi[ax] = ddelta_dc * (v[ax] / (ru * rv) - c * u[ax] / (ru * ru));
+            gdk[ax] = ddelta_dc * (u[ax] / (ru * rv) - c * v[ax] / (rv * rv));
+        }
+        angle_grads.push((gdi, gdk));
+    }
     if !opts.inter_ct {
-        return edges;
+        return (edges, angle_grads);
     }
     for pair in &table.pairs {
         let (i, j) = (pair.i, pair.j);
@@ -258,10 +318,11 @@ fn build_edges(sys: &ShellSystem, table: &PairTable, opts: &ShellOptions) -> Vec
             sigma: amplitude * s * f,
             dsigma: amplitude * (ds_dx * width * f + s * df),
             bias: (sys.ct_delta[i] - sys.v0[i]) - (sys.ct_delta[j] - sys.v0[j]),
+            dbias: 0.0,
             inter: true,
         });
     }
-    edges
+    (edges, angle_grads)
 }
 
 /// Matrix-free action of the blocks of the functional's Hessian.
@@ -592,7 +653,7 @@ pub fn solve(
     let n = sys.n_atoms();
     check_positions(pos, n)?;
     let table = build_pairs(sys, pos, opts)?;
-    let edges = build_edges(sys, &table, opts);
+    let (edges, angle_grads) = build_edges(sys, pos, &table, opts);
     let chi_eff: Vec<f64> = sys
         .chi
         .iter()
@@ -696,6 +757,7 @@ pub fn solve(
             ct_sign_violations,
         },
         table,
+        angle_grads,
     })
 }
 
@@ -725,13 +787,45 @@ pub fn gradient(sys: &ShellSystem, sol: &SsqeSolution) -> Vec<[f64; 3]> {
         }
     }
     let n = sys.n_atoms();
-    for (e, gb) in sol.edges.iter().zip(&sol.g).filter(|(e, _)| e.inter) {
+    for ((e, &gb), &pb) in sol.edges.iter().zip(&sol.g).zip(&sol.p) {
+        if e.dsigma == 0.0 && e.dbias == 0.0 {
+            continue;
+        }
         let (lo, hi) = if e.i < e.j { (e.i, e.j) } else { (e.j, e.i) };
         let p = &sol.table.pairs[pair_index(n, lo, hi)];
-        let scale = -0.5 * gb * gb * e.dsigma / p.r;
+        let scale = (-0.5 * gb * gb * e.dsigma + pb * e.dbias) / p.r;
         for (k, dk) in p.d.iter().enumerate() {
             grad[lo][k] += scale * dk;
             grad[hi][k] -= scale * dk;
+        }
+    }
+    for (af, &(gdi, gdk)) in sys.angle_fluxes.iter().zip(&sol.angle_grads) {
+        if af.bb_flux != 0.0 {
+            let b1 = &sys.bonds[af.bond_ij];
+            let b2 = &sys.bonds[af.bond_kj];
+            let (lo1, hi1) = if b1.i < b1.j { (b1.i, b1.j) } else { (b1.j, b1.i) };
+            let (lo2, hi2) = if b2.i < b2.j { (b2.i, b2.j) } else { (b2.j, b2.i) };
+            let p1 = &sol.table.pairs[pair_index(n, lo1, hi1)];
+            let p2 = &sol.table.pairs[pair_index(n, lo2, hi2)];
+            let t1 = ((p1.r - b1.r0) / CHARGE_FLUX_WIDTH).tanh();
+            let t2 = ((p2.r - b2.r0) / CHARGE_FLUX_WIDTH).tanh();
+            let s1 = (af.sign_kj * sol.p[af.bond_kj] * af.bb_flux * (1.0 - t1 * t1)) / p1.r;
+            let s2 = (af.sign_ij * sol.p[af.bond_ij] * af.bb_flux * (1.0 - t2 * t2)) / p2.r;
+            for (ax, (&d1, &d2)) in p1.d.iter().zip(&p2.d).enumerate() {
+                grad[lo1][ax] += s1 * d1;
+                grad[hi1][ax] -= s1 * d1;
+                grad[lo2][ax] += s2 * d2;
+                grad[hi2][ax] -= s2 * d2;
+            }
+        }
+        if af.flux == 0.0 {
+            continue;
+        }
+        let p_sum = af.sign_ij * sol.p[af.bond_ij] + af.sign_kj * sol.p[af.bond_kj];
+        for ax in 0..3 {
+            grad[af.i][ax] += p_sum * gdi[ax];
+            grad[af.k][ax] += p_sum * gdk[ax];
+            grad[af.j][ax] -= p_sum * (gdi[ax] + gdk[ax]);
         }
     }
     grad

@@ -147,7 +147,7 @@ pub fn is_protic(z: &[i32], pos: &[[f64; 3]]) -> bool {
     (0..z.len()).any(|h| {
         z[h] == 1
             && (0..z.len()).any(|a| {
-                matches!(z[a], 7 | 8 | 9)
+                matches!(z[a], 7..=9)
                     && dist(pos[h], pos[a])
                         <= 1.25 * (covalent_radius_ref(1) + covalent_radius_ref(z[a]))
             })
@@ -161,7 +161,7 @@ pub fn solvent_d_occ(z: &[i32], pos: &[[f64; 3]]) -> f64 {
     let r_vol = (3.0 * vol / (4.0 * std::f64::consts::PI)).cbrt();
     let r_probe = (if is_protic(z, pos) { 0.85 } else { 0.90 } * r_vol).max(1.40);
     let d_solv = 2.0 * r_probe;
-    (0.88 * d_solv).max(2.55).min(4.2)
+    (0.88 * d_solv).clamp(2.55, 4.2)
 }
 
 #[cfg(test)]

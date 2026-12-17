@@ -11,8 +11,9 @@
 
 use std::collections::HashMap;
 
-use super::intra::{IntraParams, TorsionTerm};
-use super::params::{Bond, ShellOptions, ShellSystem, ShellffError};
+use super::intra::{IntraParams, StretchBendTerm, TorsionTerm, UreyBradleyTerm, LINEAR_ANGLE};
+use super::params::{AngleFlux, Bond, ShellOptions, ShellSystem, ShellffError};
+use super::topology::neighbour_lists;
 use super::provisional::{
     self, detect_bonds, normalise_bonds, self_repulsion, ParameterTable, ProvisionalSystem,
     TypeParams,
@@ -33,6 +34,9 @@ pub struct TorsionTypeParams {
     /// Signed amplitudes (hartree) of the added terms `v_n / 2 (1 + cos n phi)`, n = 1, 2, 3,
     /// shared evenly by the torsions about the bond.
     pub v: [f64; 3],
+    /// Signed amplitude (hartree) of the added 6-fold term `v6 / 2 (1 + cos 6 phi)`,
+    /// shared evenly by the torsions about the bond.
+    pub v6: f64,
 }
 
 impl Default for TorsionTypeParams {
@@ -40,17 +44,23 @@ impl Default for TorsionTypeParams {
         Self {
             scale: 1.0,
             v: [0.0; 3],
+            v6: 0.0,
         }
     }
 }
 
-/// Scales of one bond type.
+/// Scales and charge-flux parameter of one bond type.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BondTypeParams {
     /// Multiplies the force constant of the generic rule.
     pub k_scale: f64,
     /// Multiplies the global bond softness.
     pub sigma_scale: f64,
+    /// Multiplies the Morse well depth of the generic rule.
+    pub de_scale: f64,
+    /// Signed bond-stretch charge-flux derivative `d Delta_b / d r` at `r = r0` (hartree/bohr)
+    /// oriented from the alphabetically second type toward the first (`A <= B`).
+    pub flux: f64,
 }
 
 impl Default for BondTypeParams {
@@ -58,6 +68,54 @@ impl Default for BondTypeParams {
         Self {
             k_scale: 1.0,
             sigma_scale: 1.0,
+            de_scale: 1.0,
+            flux: 0.0,
+        }
+    }
+}
+
+/// Angle scale, Urey-Bradley 1-3 spring, stretch-bend coupling, angle charge-flux, and cross-bond
+/// (geminal) charge-flux of one angle type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngleTypeParams {
+    /// Multiplies the generic angle force constant.
+    pub k_scale: f64,
+    /// Urey-Bradley 1-3 harmonic spring constant (hartree/bohr^2, >= 0).
+    pub ub_k: f64,
+    /// Symmetric Class-II stretch-bend coupling constant (hartree / (bohr * rad)).
+    pub sb_k: f64,
+    /// Symmetric AMOEBA+CF angle-bend charge-flux derivative (hartree / rad).
+    pub flux: f64,
+    /// Geminal cross-bond stretch charge-flux derivative (hartree / bohr).
+    pub bb_flux: f64,
+}
+
+impl Default for AngleTypeParams {
+    fn default() -> Self {
+        Self {
+            k_scale: 1.0,
+            ub_k: 0.0,
+            sb_k: 0.0,
+            flux: 0.0,
+            bb_flux: 0.0,
+        }
+    }
+}
+
+/// Out-of-plane scale and decoupled saturating wagging constant of one centre atom type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImproperTypeParams {
+    /// Multiplies the generic out-of-plane force constant.
+    pub k_scale: f64,
+    /// Signed amplitude (hartree) of `1/2 wag_k s0^2 tanh^2(s/s0)`.
+    pub wag_k: f64,
+}
+
+impl Default for ImproperTypeParams {
+    fn default() -> Self {
+        Self {
+            k_scale: 1.0,
+            wag_k: 0.0,
         }
     }
 }
@@ -71,12 +129,12 @@ pub struct TypedTable {
     pub ct_gap: f64,
     /// Key: [`typing::bond_key`].
     pub bond_types: HashMap<String, BondTypeParams>,
-    /// Key: [`typing::angle_key`]; value: scale of the generic force constant.
-    pub angle_types: HashMap<String, f64>,
+    /// Key: [`typing::angle_key`].
+    pub angle_types: HashMap<String, AngleTypeParams>,
     /// Key: [`typing::torsion_key`].
     pub torsion_types: HashMap<String, TorsionTypeParams>,
-    /// Key: the centre type; value: scale of the generic out-of-plane force constant.
-    pub improper_types: HashMap<String, f64>,
+    /// Key: the centre type.
+    pub improper_types: HashMap<String, ImproperTypeParams>,
 }
 
 /// Name of the element-level provisional row a type starts from.
@@ -191,24 +249,44 @@ impl TypedTable {
             return bad("ct_gap must be finite".into());
         }
         for (key, b) in &self.bond_types {
-            if !(b.k_scale > 0.0 && b.k_scale.is_finite())
-                || !(b.sigma_scale > 0.0 && b.sigma_scale.is_finite())
+            if !(b.k_scale > 0.0
+                && b.k_scale.is_finite()
+                && b.sigma_scale > 0.0
+                && b.sigma_scale.is_finite()
+                && b.de_scale > 0.0
+                && b.de_scale.is_finite()
+                && b.flux.is_finite())
             {
-                return bad(format!("bond type {key}: scales must be finite and > 0"));
+                return bad(format!(
+                    "bond type {key}: scales must be finite and > 0, flux must be finite"
+                ));
             }
         }
-        for (what, map) in [
-            ("angle", &self.angle_types),
-            ("improper", &self.improper_types),
-        ] {
-            for (key, s) in map {
-                if !(*s >= 0.0 && s.is_finite()) {
-                    return bad(format!("{what} type {key}: scale must be finite and >= 0"));
-                }
+        for (key, a) in &self.angle_types {
+            if !(a.k_scale >= 0.0
+                && a.k_scale.is_finite()
+                && a.ub_k.is_finite()
+                && a.sb_k.is_finite()
+                && a.flux.is_finite()
+                && a.bb_flux.is_finite())
+            {
+                return bad(format!(
+                    "angle type {key}: k_scale >= 0 and finite ub_k, sb_k, flux, bb_flux needed"
+                ));
+            }
+        }
+        for (key, imp) in &self.improper_types {
+            if !(imp.k_scale >= 0.0 && imp.k_scale.is_finite() && imp.wag_k.is_finite()) {
+                return bad(format!(
+                    "improper type {key}: k_scale >= 0 and finite wag_k needed"
+                ));
             }
         }
         for (key, t) in &self.torsion_types {
-            if !(t.scale >= 0.0 && t.scale.is_finite()) || t.v.iter().any(|x| !x.is_finite()) {
+            if !(t.scale >= 0.0 && t.scale.is_finite())
+                || t.v.iter().any(|x| !x.is_finite())
+                || !t.v6.is_finite()
+            {
                 return bad(format!(
                     "torsion type {key}: scale >= 0 and finite terms needed"
                 ));
@@ -269,6 +347,10 @@ pub fn system_with_typed_table(
     };
     let atom_types = typing::atom_types(z, &bonds, Some(formal_charges))?;
     let ct_class: Vec<i8> = atom_types.iter().map(|t| typing::ct_class(t)).collect();
+    let ref_pos: Vec<[f64; 3]> = ref_pos_ang
+        .iter()
+        .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
+        .collect();
     let mut sys = ShellSystem {
         frag: fragment_ids.to_vec(),
         q_formal: formal_charges.to_vec(),
@@ -279,14 +361,33 @@ pub fn system_with_typed_table(
         ct_class,
         bonds: bonds
             .iter()
-            .map(|&(i, j)| Bond {
-                i,
-                j,
-                sigma: table.bond_sigma
-                    * table
-                        .bond_types
-                        .get(&typing::bond_key(atom_types[i], atom_types[j]))
-                        .map_or(1.0, |b| b.sigma_scale),
+            .map(|&(i, j)| {
+                let (ti, tj) = (atom_types[i], atom_types[j]);
+                let bt = table
+                    .bond_types
+                    .get(&typing::bond_key(ti, tj))
+                    .copied()
+                    .unwrap_or_default();
+                let d = [
+                    ref_pos[i][0] - ref_pos[j][0],
+                    ref_pos[i][1] - ref_pos[j][1],
+                    ref_pos[i][2] - ref_pos[j][2],
+                ];
+                let r0 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let flux = if ti == tj {
+                    0.0
+                } else if ti < tj {
+                    bt.flux
+                } else {
+                    -bt.flux
+                };
+                Bond {
+                    i,
+                    j,
+                    sigma: table.bond_sigma * bt.sigma_scale,
+                    flux,
+                    r0,
+                }
             })
             .collect(),
         v0: vec![0.0; n],
@@ -306,10 +407,58 @@ pub fn system_with_typed_table(
         sys.sqrt_q.push(t.sqrt_q);
         sys.chi.push(*chi);
     }
-    let ref_pos: Vec<[f64; 3]> = ref_pos_ang
-        .iter()
-        .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
-        .collect();
+    let mut bond_lookup: HashMap<(usize, usize), (usize, usize, usize)> = HashMap::new();
+    for (b_idx, b) in sys.bonds.iter().enumerate() {
+        let key = if b.i < b.j { (b.i, b.j) } else { (b.j, b.i) };
+        bond_lookup.insert(key, (b_idx, b.i, b.j));
+    }
+    let neigh = neighbour_lists(n, &bonds);
+    for (j, nb) in neigh.iter().enumerate() {
+        for (x, &i) in nb.iter().enumerate() {
+            for &k in &nb[x + 1..] {
+                let u = [
+                    ref_pos[i][0] - ref_pos[j][0],
+                    ref_pos[i][1] - ref_pos[j][1],
+                    ref_pos[i][2] - ref_pos[j][2],
+                ];
+                let v = [
+                    ref_pos[k][0] - ref_pos[j][0],
+                    ref_pos[k][1] - ref_pos[j][1],
+                    ref_pos[k][2] - ref_pos[j][2],
+                ];
+                let ru = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+                let rv = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                let theta0 = ((u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (ru * rv))
+                    .clamp(-1.0, 1.0)
+                    .acos();
+                if let Some(entry) = table
+                    .angle_types
+                    .get(&typing::angle_key(atom_types[i], atom_types[j], atom_types[k]))
+                {
+                    let flux = if theta0 > LINEAR_ANGLE { 0.0 } else { entry.flux };
+                    let bb_flux = entry.bb_flux;
+                    if flux != 0.0 || bb_flux != 0.0 {
+                        let kij = if i < j { (i, j) } else { (j, i) };
+                        let kkj = if k < j { (k, j) } else { (j, k) };
+                        let &(bij, bi0, _) = &bond_lookup[&kij];
+                        let &(bkj, bk0, _) = &bond_lookup[&kkj];
+                        sys.angle_fluxes.push(AngleFlux {
+                            i,
+                            j,
+                            k,
+                            bond_ij: bij,
+                            sign_ij: if bi0 == i { 1.0 } else { -1.0 },
+                            bond_kj: bkj,
+                            sign_kj: if bk0 == k { 1.0 } else { -1.0 },
+                            theta0,
+                            flux,
+                            bb_flux,
+                        });
+                    }
+                }
+            }
+        }
+    }
     let mut q0 = match ref_charges {
         Some(q) => q.to_vec(),
         None => {
@@ -336,21 +485,64 @@ pub fn system_with_typed_table(
 }
 
 /// Apply the type-tuple entries of `table` to the generic intramolecular terms.
-pub fn apply_intra_table(params: &mut IntraParams, types: &[&str], table: &TypedTable) {
+pub fn apply_intra_table(
+    params: &mut IntraParams,
+    ref_pos: &[[f64; 3]],
+    types: &[&str],
+    table: &TypedTable,
+) {
     for b in &mut params.bonds {
         if let Some(t) = table
             .bond_types
             .get(&typing::bond_key(types[b.i], types[b.j]))
         {
             b.k *= t.k_scale;
+            b.de *= t.de_scale;
         }
     }
     for a in &mut params.angles {
-        if let Some(s) = table
+        if let Some(entry) = table
             .angle_types
             .get(&typing::angle_key(types[a.i], types[a.j], types[a.k]))
         {
-            a.k_theta *= s;
+            a.k_theta *= entry.k_scale;
+            if entry.ub_k != 0.0 {
+                let d = [
+                    ref_pos[a.i][0] - ref_pos[a.k][0],
+                    ref_pos[a.i][1] - ref_pos[a.k][1],
+                    ref_pos[a.i][2] - ref_pos[a.k][2],
+                ];
+                let r0 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                params.urey_bradley.push(UreyBradleyTerm {
+                    i: a.i,
+                    k: a.k,
+                    r0,
+                    k_ub: entry.ub_k,
+                });
+            }
+            if !a.linear && entry.sb_k != 0.0 {
+                let u = [
+                    ref_pos[a.i][0] - ref_pos[a.j][0],
+                    ref_pos[a.i][1] - ref_pos[a.j][1],
+                    ref_pos[a.i][2] - ref_pos[a.j][2],
+                ];
+                let v = [
+                    ref_pos[a.k][0] - ref_pos[a.j][0],
+                    ref_pos[a.k][1] - ref_pos[a.j][1],
+                    ref_pos[a.k][2] - ref_pos[a.j][2],
+                ];
+                let r_ij0 = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+                let r_kj0 = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                params.stretch_bend.push(StretchBendTerm {
+                    i: a.i,
+                    j: a.j,
+                    k: a.k,
+                    r_ij0,
+                    r_kj0,
+                    theta0: a.theta0,
+                    k_sb: entry.sb_k,
+                });
+            }
         }
     }
     let mut count: HashMap<(usize, usize), usize> = HashMap::new();
@@ -379,11 +571,23 @@ pub fn apply_intra_table(params: &mut IntraParams, types: &[&str], table: &Typed
                 });
             }
         }
+        if entry.v6 != 0.0 {
+            extra.push(TorsionTerm {
+                i: t.i,
+                j: t.j,
+                k: t.k,
+                l: t.l,
+                n: 6,
+                v: entry.v6 / count[&(t.j, t.k)] as f64,
+                sign: 1.0,
+            });
+        }
     }
     params.torsions.extend(extra);
     for t in &mut params.impropers {
-        if let Some(s) = table.improper_types.get(types[t.centre]) {
-            t.k *= s;
+        if let Some(entry) = table.improper_types.get(types[t.centre]) {
+            t.k *= entry.k_scale;
+            t.wag_k = entry.wag_k;
         }
     }
 }
@@ -473,14 +677,424 @@ mod tests {
             BondTypeParams {
                 k_scale: 2.0,
                 sigma_scale: 1.0,
+                de_scale: 1.5,
+                flux: 0.12,
             },
         );
-        table
-            .angle_types
-            .insert(typing::angle_key("Hw", "Ow", "Hw"), 0.5);
+        table.angle_types.insert(
+            typing::angle_key("Hw", "Ow", "Hw"),
+            AngleTypeParams {
+                k_scale: 0.5,
+                ub_k: 0.03,
+                ..Default::default()
+            },
+        );
         let scaled = build(&table);
         let (a, b) = (base.intra.as_ref().unwrap(), scaled.intra.as_ref().unwrap());
         assert!((b.bonds[0].k / a.bonds[0].k - 2.0).abs() < 1e-12);
+        assert!((b.bonds[0].de / a.bonds[0].de - 1.5).abs() < 1e-12);
         assert!((b.angles[0].k_theta / a.angles[0].k_theta - 0.5).abs() < 1e-12);
+        assert_eq!(b.urey_bradley.len(), 2);
+        assert_eq!(b.cf_exclusions.len(), 4);
+
+        // Stationarity at reference geometry for a monomer with flux and Urey-Bradley active:
+        let w_pos = &pos[..3];
+        let mono = ShellffModel::build_with_typed_table(
+            &[8, 1, 1],
+            w_pos,
+            &[0, 0, 0],
+            &[0.0; 3],
+            None,
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        let at_ref = mono.eval(w_pos).unwrap();
+        assert!(at_ref.energy_ev.abs() < 1e-11);
+        assert!(at_ref.forces.iter().flatten().all(|f| f.abs() < 1e-10));
+
+        // Exact FD force match on a distorted dimer with flux + Urey-Bradley + de_scale active:
+        let mut moved = pos.clone();
+        moved[1][0] += 0.06;
+        moved[2][1] -= 0.04;
+        moved[3][0] -= 0.12;
+        let out = scaled.eval(&moved).unwrap();
+        let h = 1e-5;
+        for atom in 0..6 {
+            for axis in 0..3 {
+                let mut p = moved.clone();
+                p[atom][axis] += h;
+                let ep = scaled.eval(&p).unwrap().energy_ev;
+                p[atom][axis] -= 2.0 * h;
+                let em = scaled.eval(&p).unwrap().energy_ev;
+                let fd = -(ep - em) / (2.0 * h);
+                assert!(
+                    (fd - out.forces[atom][axis]).abs() < 1e-7,
+                    "atom {atom} axis {axis}: {fd} vs {}",
+                    out.forces[atom][axis]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn charge_flux_and_wag_are_permutation_invariant_and_match_fd() {
+        // Formamide: C(=O)NH2 (6 atoms: C, O, N, H_c, H_n1, H_n2).
+        let z = vec![6, 8, 7, 1, 1, 1];
+        let ref_pos = vec![
+            [0.0000, 0.0000, 0.0000],
+            [1.2150, 0.0000, 0.0000],
+            [-0.7500, 1.1300, 0.0000],
+            [-0.5800, -0.9400, 0.0000],
+            [-1.7600, 1.0700, 0.0000],
+            [-0.2900, 2.0300, 0.0000],
+        ];
+        let mut table = TypedTable::provisional();
+        table.bond_types.insert(
+            typing::bond_key("Cco", "Oco"),
+            BondTypeParams {
+                k_scale: 1.1,
+                sigma_scale: 1.2,
+                de_scale: 0.85,
+                flux: -0.25,
+            },
+        );
+        table.bond_types.insert(
+            typing::bond_key("Cco", "Nam"),
+            BondTypeParams {
+                k_scale: 1.05,
+                sigma_scale: 0.9,
+                de_scale: 1.1,
+                flux: 0.18,
+            },
+        );
+        table.angle_types.insert(
+            typing::angle_key("Nam", "Cco", "Oco"),
+            AngleTypeParams {
+                k_scale: 0.9,
+                ub_k: 0.04,
+                ..Default::default()
+            },
+        );
+        table.improper_types.insert(
+            "Nam".to_string(),
+            ImproperTypeParams {
+                k_scale: 0.2,
+                wag_k: -0.035,
+            },
+        );
+        let mut distorted = ref_pos.clone();
+        distorted[1][0] += 0.05; // stretch C=O
+        distorted[4][2] += 0.22; // wag NH2 out of plane
+        distorted[5][2] += 0.18;
+
+        let model_a = ShellffModel::build_with_typed_table(
+            &z,
+            &ref_pos,
+            &[0; 6],
+            &[0.0; 6],
+            None,
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        let out_a = model_a.eval(&distorted).unwrap();
+
+        // Reverse atom ordering completely so every bond flips `i < j` vs `ti < tj` and
+        // improper neighbours permute cleanly:
+        let perm = [5usize, 2, 4, 1, 0, 3];
+        let z_b: Vec<i32> = perm.iter().map(|&k| z[k]).collect();
+        let ref_b: Vec<[f64; 3]> = perm.iter().map(|&k| ref_pos[k]).collect();
+        let dist_b: Vec<[f64; 3]> = perm.iter().map(|&k| distorted[k]).collect();
+        let model_b = ShellffModel::build_with_typed_table(
+            &z_b,
+            &ref_b,
+            &[0; 6],
+            &[0.0; 6],
+            None,
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        let out_b = model_b.eval(&dist_b).unwrap();
+        assert!((out_a.energy_ev - out_b.energy_ev).abs() < 1e-11);
+        for (slot, &orig) in perm.iter().enumerate() {
+            assert!((out_a.charges[orig] - out_b.charges[slot]).abs() < 1e-12);
+            for axis in 0..3 {
+                assert!((out_a.forces[orig][axis] - out_b.forces[slot][axis]).abs() < 1e-10);
+            }
+        }
+        // Check FD gradient on distorted formamide with wag_k < 0 and flux != 0:
+        let h = 1e-4;
+        for atom in 0..6 {
+            for axis in 0..3 {
+                let mut p = distorted.clone();
+                p[atom][axis] += h;
+                let ep = model_a.eval(&p).unwrap().energy_ev;
+                p[atom][axis] -= 2.0 * h;
+                let em = model_a.eval(&p).unwrap().energy_ev;
+                let fd = -(ep - em) / (2.0 * h);
+                assert!(
+                    (fd - out_a.forces[atom][axis]).abs() < 1e-6,
+                    "atom {atom} axis {axis}: {fd} vs {}",
+                    out_a.forces[atom][axis]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn angle_flux_stretch_bend_v6_and_b3_improper_match_fd_and_permute() {
+        // 1) Trigonal planar BF3 gets an improper out-of-plane restoring force:
+        let bf3_z = vec![5, 9, 9, 9];
+        let bf3_ref = vec![
+            [0.0, 0.0, 0.0],
+            [1.316, 0.0, 0.0],
+            [-0.658, 1.1397, 0.0],
+            [-0.658, -1.1397, 0.0],
+        ];
+        let mut t_bf3 = TypedTable::provisional();
+        t_bf3.improper_types.insert(
+            "B3".to_string(),
+            ImproperTypeParams {
+                k_scale: 1.4,
+                wag_k: 0.02,
+            },
+        );
+        let m_bf3 = ShellffModel::build_with_typed_table(
+            &bf3_z,
+            &bf3_ref,
+            &[0; 4],
+            &[0.0; 4],
+            None,
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &t_bf3,
+        )
+        .unwrap();
+        assert_eq!(m_bf3.intra.as_ref().unwrap().impropers.len(), 1);
+        let mut bf3_oop = bf3_ref.clone();
+        bf3_oop[0][2] += 0.08;
+        let r_bf3 = m_bf3.eval(&bf3_oop).unwrap();
+        assert!(r_bf3.terms.intra.improper > 1e-3);
+        assert!(r_bf3.forces[0][2] < -0.1);
+
+        // 2) Water dimer + formamide with angle.flux, angle.sb_k, and tors.v6:
+        let z = vec![6, 8, 7, 1, 1, 1, 8, 1, 1];
+        let ref_pos = vec![
+            [0.0000, 0.0000, 0.0000],
+            [1.2150, 0.0000, 0.0000],
+            [-0.7500, 1.1300, 0.0000],
+            [-0.5800, -0.9400, 0.0000],
+            [-1.7600, 1.0700, 0.0000],
+            [-0.2900, 2.0300, 0.0000],
+            [40.000, 0.0000, 0.0000],
+            [40.957, 0.0000, 0.0000],
+            [39.760, 0.9270, 0.0000],
+        ];
+        let frag = vec![0, 0, 0, 0, 0, 0, 1, 1, 1];
+        let mut table = TypedTable::provisional();
+        table.angle_types.insert(
+            typing::angle_key("Hw", "Ow", "Hw"),
+            AngleTypeParams {
+                k_scale: 1.3,
+                ub_k: 0.0,
+                sb_k: -0.025,
+                flux: 0.14,
+                bb_flux: -0.18,
+            },
+        );
+        table.angle_types.insert(
+            typing::angle_key("Nam", "Cco", "Oco"),
+            AngleTypeParams {
+                k_scale: 1.2,
+                ub_k: 0.03,
+                sb_k: 0.035,
+                flux: -0.11,
+                bb_flux: -0.16,
+            },
+        );
+        table.torsion_types.insert(
+            typing::torsion_key("Cco", "Nam"),
+            TorsionTypeParams {
+                scale: 1.1,
+                v: [0.004, -0.006, 0.003],
+                v6: 0.008,
+            },
+        );
+        let model_a = ShellffModel::build_with_typed_table(
+            &z,
+            &ref_pos,
+            &frag,
+            &[0.0; 9],
+            None,
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        // Stationarity at reference geometry on an isolated water monomer with angle.flux + angle.sb_k:
+        let mono_w = ShellffModel::build_with_typed_table(
+            &[8, 1, 1],
+            &ref_pos[6..],
+            &[0, 0, 0],
+            &[0.0; 3],
+            None,
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        let at_ref = mono_w.eval(&ref_pos[6..]).unwrap();
+        assert!(at_ref.energy_ev.abs() < 1e-11);
+        assert!(at_ref.forces.iter().flatten().all(|f| f.abs() < 1e-10));
+
+        let mut moved = ref_pos.clone();
+        moved[6] = [2.95, 0.25, 0.10];
+        moved[7] = [2.05, 0.12, 0.04];
+        moved[8] = [3.35, 1.08, -0.20];
+        moved[1][0] += 0.04;
+        moved[2][1] -= 0.03;
+        moved[4][2] += 0.19;
+        let out_a = model_a.eval(&moved).unwrap();
+
+        let perm = [8usize, 6, 7, 5, 2, 4, 1, 0, 3];
+        let z_b: Vec<i32> = perm.iter().map(|&k| z[k]).collect();
+        let frag_b: Vec<u32> = perm.iter().map(|&k| frag[k]).collect();
+        let ref_b: Vec<[f64; 3]> = perm.iter().map(|&k| ref_pos[k]).collect();
+        let mov_b: Vec<[f64; 3]> = perm.iter().map(|&k| moved[k]).collect();
+        let model_b = ShellffModel::build_with_typed_table(
+            &z_b,
+            &ref_b,
+            &frag_b,
+            &[0.0; 9],
+            None,
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        let out_b = model_b.eval(&mov_b).unwrap();
+        assert!((out_a.energy_ev - out_b.energy_ev).abs() < 1e-11);
+        for (slot, &orig) in perm.iter().enumerate() {
+            assert!((out_a.charges[orig] - out_b.charges[slot]).abs() < 1e-12);
+            for axis in 0..3 {
+                assert!((out_a.forces[orig][axis] - out_b.forces[slot][axis]).abs() < 1e-10);
+            }
+        }
+        let h = 1e-5;
+        for atom in 0..9 {
+            for axis in 0..3 {
+                let mut p = moved.clone();
+                p[atom][axis] += h;
+                let ep = model_a.eval(&p).unwrap().energy_ev;
+                p[atom][axis] -= 2.0 * h;
+                let em = model_a.eval(&p).unwrap().energy_ev;
+                let fd = -(ep - em) / (2.0 * h);
+                assert!(
+                    (fd - out_a.forces[atom][axis]).abs() < 1e-6,
+                    "atom {atom} axis {axis}: {fd} vs {}",
+                    out_a.forces[atom][axis]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linear_angle_bb_flux_is_nonsingular_permutation_invariant_and_matches_fd() {
+        let z = vec![6, 8, 8];
+        let ref_pos = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.162], [0.0, 0.0, -1.162]];
+        let mut table = TypedTable::provisional();
+        table.bond_types.insert(
+            typing::bond_key("C1", "Oco2-"),
+            BondTypeParams {
+                k_scale: 1.5,
+                sigma_scale: 1.05,
+                de_scale: 1.1,
+                flux: -0.45,
+            },
+        );
+        table.angle_types.insert(
+            typing::angle_key("Oco2-", "C1", "Oco2-"),
+            AngleTypeParams {
+                k_scale: 1.15,
+                ub_k: 0.04,
+                sb_k: 0.03,
+                flux: -0.20,
+                bb_flux: -0.45,
+            },
+        );
+        let model_a = ShellffModel::build_with_typed_table(
+            &z,
+            &ref_pos,
+            &[0, 0, 0],
+            &[0.0; 3],
+            None,
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        assert_eq!(model_a.system.angle_fluxes.len(), 1);
+        assert_eq!(model_a.system.angle_fluxes[0].flux, 0.0);
+        assert!((model_a.system.angle_fluxes[0].bb_flux - (-0.45)).abs() < 1e-15);
+
+        let at_ref = model_a.eval(&ref_pos).unwrap();
+        assert!(at_ref.energy_ev.abs() < 1e-11);
+        assert!(at_ref.forces.iter().flatten().all(|f| f.abs() < 1e-10));
+
+        let moved = vec![[0.01, -0.02, 0.005], [0.0, 0.01, 1.215], [-0.01, 0.01, -1.125]];
+        let out_a = model_a.eval(&moved).unwrap();
+        let perm = [2usize, 0, 1];
+        let z_b: Vec<i32> = perm.iter().map(|&k| z[k]).collect();
+        let ref_b: Vec<[f64; 3]> = perm.iter().map(|&k| ref_pos[k]).collect();
+        let mov_b: Vec<[f64; 3]> = perm.iter().map(|&k| moved[k]).collect();
+        let model_b = ShellffModel::build_with_typed_table(
+            &z_b,
+            &ref_b,
+            &[0, 0, 0],
+            &[0.0; 3],
+            None,
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        let out_b = model_b.eval(&mov_b).unwrap();
+        assert!((out_a.energy_ev - out_b.energy_ev).abs() < 1e-11);
+        for (slot, &orig) in perm.iter().enumerate() {
+            assert!((out_a.charges[orig] - out_b.charges[slot]).abs() < 1e-12);
+            for axis in 0..3 {
+                assert!((out_a.forces[orig][axis] - out_b.forces[slot][axis]).abs() < 1e-10);
+            }
+        }
+        let h = 1e-5;
+        for atom in 0..3 {
+            for axis in 0..3 {
+                let mut p = moved.clone();
+                p[atom][axis] += h;
+                let ep = model_a.eval(&p).unwrap().energy_ev;
+                p[atom][axis] -= 2.0 * h;
+                let em = model_a.eval(&p).unwrap().energy_ev;
+                let fd = -(ep - em) / (2.0 * h);
+                assert!(
+                    (fd - out_a.forces[atom][axis]).abs() < 1e-6,
+                    "atom {atom} axis {axis}: {fd} vs {}",
+                    out_a.forces[atom][axis]
+                );
+            }
+        }
     }
 }

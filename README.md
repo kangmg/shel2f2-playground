@@ -3,7 +3,7 @@
 A local web playground: one command starts a small Python server on `127.0.0.1`, the browser
 page talks to it, and every calculation runs on your own machine.
 
-- **Microsolvation** with the shellff force field (released table `2026.12.1`) and the Rust
+- **Microsolvation** with the shellff force field (released table `2026.12.3`) and the Rust
   placement / iterative growth from multi-step-reactions-harness (`msp_core`, no PyTorch).
 - **Geometry optimisation** with shellff (Rust L-BFGS, charges re-solved every step).
 - **IR spectra** by finite differences with one of four engines: `shellff`, Mena-LAM

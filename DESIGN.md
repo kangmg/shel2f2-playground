@@ -7,7 +7,7 @@ A local web playground: the user runs one command, a small Python server starts 
 
 1. **Microsolvation** (Rust only): build solvated clusters around a solute with the
    harness's Rust placement (`qdock_lite_place_auto`) and iterative growth, relaxed with our
-   force field **shellff** (released table `2026.12.1`). No PyTorch in this path.
+   force field **shellff** (released table `2026.12.3`). No PyTorch in this path.
 2. **Geometry optimisation** with shellff (Rust L-BFGS), charges re-solved every step.
 3. **IR spectrum** of a structure or cluster with one of four engines:
    - `shellff` (Rust): dipole = sum q_i r_i + sum mu_i (charges and induced dipoles re-solved);

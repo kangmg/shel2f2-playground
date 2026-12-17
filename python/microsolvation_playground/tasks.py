@@ -195,10 +195,19 @@ def microsolvate(spec, emit):
                            "label": f"{stage}: {info.get('k', '')}/{info.get('n_solvent', '')} solvent"})
         return True
 
+    from . import refgeom
+    from .engines.shellff import prepare_topology
+
+    if s["ref_pos"] is None:
+        sol_frag, sol_fc = prepare_topology(s["z"], s["pos"], int(s["charge"]), s["fragment_ids"], s["formal_charges"])
+        solute_ref_pos = refgeom.resolve_reference_positions(s["z"], s["pos"], sol_frag, sol_fc)
+    else:
+        solute_ref_pos = s["ref_pos"]
+    solvent_ref_pos = refgeom.resolve_single_fragment(sz, spos, 0)
     clusters = msp_core.microsolvate(
         s["z"], s["pos"], int(s["charge"]), sz, spos, n_solv, table,
         seed=int(params.get("seed", 0)), beam=int(params.get("beam", 4)), n_out=int(params.get("n_out", 8)),
-        callback=cb)
+        callback=cb, solute_ref_pos=solute_ref_pos, solvent_ref_pos=solvent_ref_pos)
     out = []
     for rank, c in enumerate(clusters):
         z = np.asarray(c["z"], dtype=np.int64)
@@ -250,7 +259,7 @@ def ir_task(spec, emit):
     opt_info = None
     if params.get("optimize", True):
         p = dict(params)
-        p.setdefault("fmax", 0.01)
+        p.setdefault("fmax", 1e-3 if eng.name == "shellff" else 0.01)
         o, pos, _ = _run_opt(eng, s, p, emit, label="pre-optimisation", progress_span=0.3)
         opt_info = {"steps": int(o["steps"]), "converged": bool(o["converged"]), "fmax": float(o["fmax"])}
     base = 0.3 if opt_info else 0.0
@@ -262,7 +271,8 @@ def ir_task(spec, emit):
 
     active = None
     if scope == "partial":
-        active = chem.shell_atoms(s["z"], pos, s["fragment_ids"], cutoff)
+        frag_for_shell = eng.fragment_ids if getattr(eng, "fragment_ids", None) is not None else s["fragment_ids"]
+        active = chem.shell_atoms(s["z"], pos, frag_for_shell, cutoff)
         emit("log", {"message": f"partial Hessian: {len(active)} of {n} atoms displaced (solute + molecules "
                                 f"within {cutoff} A), {6 * len(active)} force calls"})
     else:

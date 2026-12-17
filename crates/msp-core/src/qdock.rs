@@ -124,35 +124,6 @@ pub(crate) fn pair_class_params_topo(
     (r_min, (0.86 * rv_sum).max(r_min + 0.05), 0.0132)
 }
 
-#[cfg(test)]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pair_class_params(
-    za: i32,
-    qa: f64,
-    zb: i32,
-    qb: f64,
-    rca: f64,
-    rcb: f64,
-    rva: f64,
-    rvb: f64,
-) -> (f64, f64, f64) {
-    pair_class_params_topo(
-        za,
-        qa,
-        za == 6 && qa <= 0.14,
-        za != 1 && qa >= 0.45,
-        zb,
-        qb,
-        zb == 6 && qb <= 0.14,
-        zb != 1 && qb >= 0.45,
-        rca,
-        rcb,
-        rva,
-        rvb,
-    )
-}
-
 #[inline]
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]

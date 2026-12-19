@@ -1,4 +1,4 @@
-"""shellff force field through the Rust extension ``msp_core`` (released table 2026.12.4)."""
+"""shellff force field through the Rust extension ``msp_core`` (released table 2026.12.5)."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -9,7 +9,7 @@ import numpy as np
 from .. import chem
 from .base import Engine
 
-TABLE_VERSION = "2026.12.4"
+TABLE_VERSION = "2026.12.5"
 TABLE_PATH = Path(__file__).resolve().parents[1] / "data" / f"shellff_table_{TABLE_VERSION}.json"
 SUPPORTED_Z = {1, 3, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 19, 20, 30, 34, 35, 37, 53, 55}
 
@@ -84,7 +84,19 @@ class ShellffEngine(Engine):
         spn = int(parsed.get("spin", 1)) if spin is None else int(spin)
         return cls().setup(parsed["z"], parsed["pos"], charge=q, spin=spn)
 
-    def setup(self, z, pos, charge=0, spin=1, fragment_ids=None, formal_charges=None, ref_pos=None, **_ignored):
+    def setup(
+        self,
+        z,
+        pos,
+        charge=0,
+        spin=1,
+        fragment_ids=None,
+        formal_charges=None,
+        ref_pos=None,
+        graph_bonds=None,
+        graph_angles=None,
+        **_ignored,
+    ):
         """``ref_pos``: the intramolecular reference geometry (resolved per covalent fragment when
         omitted). For clusters from ``microsolvate`` it must be the cluster's ``ref_pos`` to
         reproduce its energy."""
@@ -98,7 +110,9 @@ class ShellffEngine(Engine):
             raise ValueError("pos must have one row per atom")
         if ref_pos is None:
             frag, fc = prepare_topology(z, pos_a, charge, fragment_ids, formal_charges)
-            ref = refgeom.resolve_reference_positions(z, pos_a, frag, fc)
+            ref, gb, ga = refgeom.resolve_model_reference(z, pos_a, frag, fc)
+            if graph_bonds is None and graph_angles is None and (gb or ga):
+                graph_bonds, graph_angles = gb, ga
         else:
             ref = np.asarray(ref_pos, dtype=np.float64).reshape(-1, 3)
             if len(ref) != len(z):
@@ -107,7 +121,17 @@ class ShellffEngine(Engine):
         super().setup(z, pos_a, charge, spin, frag, fc)
         self.pos = pos_a.copy()
         self.ref_pos = ref
-        self.model = msp_core.ShellffModel(self.table, self.z, ref, frag, fc)
+        self.graph_bonds = graph_bonds
+        self.graph_angles = graph_angles
+        self.model = msp_core.ShellffModel(
+            self.table,
+            self.z,
+            ref,
+            frag,
+            fc,
+            graph_bonds=graph_bonds,
+            graph_angles=graph_angles,
+        )
         return self
 
     def compute(self, pos) -> dict:

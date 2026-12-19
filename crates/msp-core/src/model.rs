@@ -3,7 +3,7 @@
 
 use crate::optimize::Eval;
 use crate::shellff::units::ANGSTROM_TO_BOHR;
-use crate::shellff::{reference, IntraOptions, ShellffModel, ShellffResult};
+use crate::shellff::{reference, GraphReference, IntraOptions, ShellffModel, ShellffResult};
 use crate::table_json::LoadedTable;
 
 /// Model with the released table and the harness defaults of `microsolv_core.ShellffModel`
@@ -17,6 +17,19 @@ pub fn build_model(
     fragment_ids: &[u32],
     formal_charges: &[f64],
 ) -> Result<ShellffModel, String> {
+    build_model_with_graph(table, z, ref_pos, fragment_ids, formal_charges, None)
+}
+
+/// [`build_model`] with an optional [`GraphReference`] supplying conformer-invariant equilibrium
+/// bond lengths and angles for unseen fragments.
+pub fn build_model_with_graph(
+    table: &LoadedTable,
+    z: &[i32],
+    ref_pos: &[[f64; 3]],
+    fragment_ids: &[u32],
+    formal_charges: &[f64],
+    graph: Option<&GraphReference>,
+) -> Result<ShellffModel, String> {
     let n = z.len();
     if ref_pos.len() != n || fragment_ids.len() != n || formal_charges.len() != n {
         return Err(format!(
@@ -26,7 +39,7 @@ pub fn build_model(
     if ref_pos.iter().flatten().any(|x| !x.is_finite()) {
         return Err("positions must be finite".into());
     }
-    ShellffModel::build_with_typed_table(
+    ShellffModel::build_with_typed_table_graph(
         z,
         ref_pos,
         fragment_ids,
@@ -36,6 +49,7 @@ pub fn build_model(
         table.options(),
         Some(IntraOptions::default()),
         &table.table,
+        graph,
     )
     .map_err(|e| e.to_string())
 }

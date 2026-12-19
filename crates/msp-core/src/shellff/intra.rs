@@ -13,6 +13,7 @@
 //! (`set_bond`, `set_angle`, `set_torsion`). Keep the rules identical to
 //! `services/microsolv/microsolv/shellff.py`.
 
+use super::graphref::RefGeom;
 use super::kernels::{erf_coulomb, slater_slater};
 use super::pairwise::pair_energy;
 use super::params::{
@@ -367,13 +368,6 @@ fn axpy(grad: &mut [V3], i: usize, scale: f64, v: V3) {
     }
 }
 
-fn angle_between(pos: &[V3], i: usize, j: usize, k: usize) -> f64 {
-    let (u, v) = (sub(pos[i], pos[j]), sub(pos[k], pos[j]));
-    (dot(u, v) / (dot(u, u) * dot(v, v)).sqrt())
-        .clamp(-1.0, 1.0)
-        .acos()
-}
-
 /// Dihedral angle `phi` of `i - j - k - l` in (-pi, pi] and `d phi / d r` of the four atoms;
 /// `None` if three consecutive atoms are collinear (the angle is undefined there).
 pub fn dihedral(pos: &[V3], i: usize, j: usize, k: usize, l: usize) -> Option<(f64, [V3; 4])> {
@@ -594,6 +588,37 @@ impl IntraParams {
         out
     }
 
+    /// Exclusion part of the intramolecular electrostatics (the `electrostatic` term of
+    /// [`IntraParams::evaluate`]) at the reference `geom`: virtual distances, `r0` and `theta0`
+    /// for fragments with a graph reference, the reference positions otherwise.
+    pub fn reference_exclusion_energy(
+        &self,
+        sys: &ShellSystem,
+        opts: &ShellOptions,
+        geom: &RefGeom,
+    ) -> f64 {
+        let mut e = 0.0;
+        for p in &self.es_exclusions {
+            let r = geom.pair_distance(p.i, p.j);
+            let coul = match opts.kernel {
+                CoulombKernel::Slater => slater_slater(sys.slater_a[p.i], sys.slater_a[p.j], r).0,
+                CoulombKernel::Erf => erf_coulomb(sys.slater_a[p.i], sys.slater_a[p.j], r).0,
+            };
+            e -= p.weight * self.q_ref[p.i] * self.q_ref[p.j] * coul;
+        }
+        for c in &self.cf_exclusions {
+            let t = ((geom.bond_length(c.i, c.j) - c.r0) / CHARGE_FLUX_WIDTH).tanh();
+            e -= c.p0 * c.flux * CHARGE_FLUX_WIDTH * t;
+        }
+        for af in &self.af_exclusions {
+            let c = geom.angle(af.i, af.j, af.k).cos();
+            let (s0, c0) = af.theta0.sin_cos();
+            let t = (-(c - c0) / (ANGLE_FLUX_WIDTH * s0)).tanh();
+            e -= af.p0_sum * af.flux * ANGLE_FLUX_WIDTH * t;
+        }
+        e
+    }
+
     fn missing(kind: &str, atoms: &[usize]) -> ShellffError {
         ShellffError::InvalidInput(format!(
             "no {kind} term on atoms {atoms:?} in this topology"
@@ -700,12 +725,12 @@ impl IntraParams {
     }
 }
 
-/// Build the PROVISIONAL intramolecular model from elements, the reference geometry (bohr),
+/// Build the PROVISIONAL intramolecular model from elements, the reference geometry,
 /// the bond list and the reference charges. `es_offset` is left at zero; `ShellffModel`
 /// fills it in.
 pub fn provisional_intra(
     z: &[i32],
-    ref_pos: &[V3],
+    geom: &RefGeom,
     bonds: &[(usize, usize)],
     q_ref: &[f64],
     iopts: &IntraOptions,
@@ -718,10 +743,7 @@ pub fn provisional_intra(
     }
     let neighbours = neighbour_lists(n, bonds);
     let hyb = hybridisation(z, &neighbours);
-    let dist = |i: usize, j: usize| {
-        let d = sub(ref_pos[i], ref_pos[j]);
-        dot(d, d).sqrt()
-    };
+    let dist = |i: usize, j: usize| geom.bond_length(i, j);
     let mut out = IntraParams {
         q_ref: q_ref.to_vec(),
         ..IntraParams::default()
@@ -755,7 +777,7 @@ pub fn provisional_intra(
     for (j, nb) in neighbours.iter().enumerate() {
         for (x, &i) in nb.iter().enumerate() {
             for &k in &nb[x + 1..] {
-                let theta0 = angle_between(ref_pos, i, j, k);
+                let theta0 = geom.angle(i, j, k);
                 out.angles.push(AngleTerm {
                     i,
                     j,
@@ -784,8 +806,7 @@ pub fn provisional_intra(
                         .map(move |&l| (i, l))
                 })
                 .filter(|&(i, l)| {
-                    angle_between(ref_pos, i, j, k) <= LINEAR_ANGLE
-                        && angle_between(ref_pos, j, k, l) <= LINEAR_ANGLE
+                    geom.angle(i, j, k) <= LINEAR_ANGLE && geom.angle(j, k, l) <= LINEAR_ANGLE
                 })
                 .collect();
             if quads.is_empty() {

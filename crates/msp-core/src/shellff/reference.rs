@@ -6,6 +6,7 @@ use super::linalg::lu_solve;
 use super::params::{
     coincident_atoms, CoulombKernel, ShellOptions, ShellSystem, ShellffError, Solver,
 };
+use super::graphref::{virtual_isolated, RefGeom};
 use super::ssqe;
 use super::topology::check_fragments_connected;
 
@@ -25,8 +26,19 @@ pub fn invert_chi(
     q0: &[f64],
     opts: &ShellOptions,
 ) -> Result<(), ShellffError> {
+    invert_chi_geom(sys, &RefGeom::from_positions(pos), q0, opts)
+}
+
+/// [`invert_chi`] on a [`RefGeom`]: fragments with a graph reference use its virtual
+/// distances instead of the reference positions.
+pub fn invert_chi_geom(
+    sys: &mut ShellSystem,
+    geom: &RefGeom,
+    q0: &[f64],
+    opts: &ShellOptions,
+) -> Result<(), ShellffError> {
     let n_all = sys.n_atoms();
-    if q0.len() != n_all || pos.len() != n_all {
+    if q0.len() != n_all || geom.positions().len() != n_all {
         return Err(ShellffError::InvalidInput(format!(
             "reference charges/positions must have length {n_all}"
         )));
@@ -142,12 +154,7 @@ pub fn invert_chi(
             let mut potential = sub.eta[x] * q_ref[x];
             for y in (0..n).filter(|&y| y != x) {
                 let (a, b) = (atoms[x], atoms[y]);
-                let d = [
-                    pos[a][0] - pos[b][0],
-                    pos[a][1] - pos[b][1],
-                    pos[a][2] - pos[b][2],
-                ];
-                let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let r = geom.pair_distance(a, b);
                 if r == 0.0 {
                     return Err(coincident_atoms(a.min(b), a.max(b)));
                 }
@@ -210,4 +217,34 @@ pub fn isolated_reference(
         }
     }
     Ok(out)
+}
+
+/// Isolated-fragment energy and charges at a [`RefGeom`]: fragments with a graph reference are
+/// solved on their virtual distance matrix, the others at the reference positions as in
+/// [`isolated_reference`].
+pub fn isolated_reference_geom(
+    sys: &ShellSystem,
+    geom: &RefGeom,
+    opts: &ShellOptions,
+) -> Result<(f64, Vec<f64>), ShellffError> {
+    if !geom.has_canonical() {
+        let iso = isolated_reference(sys, geom.positions(), opts)?;
+        return Ok((iso.energy, iso.charges));
+    }
+    let mut energy = 0.0;
+    let mut charges = vec![0.0; sys.n_atoms()];
+    for (atoms, sub) in sys.fragment_subsystems() {
+        let (q, e) = if geom.is_canonical(atoms[0]) {
+            virtual_isolated(&sub, |x, y| geom.pair_distance(atoms[x], atoms[y]), opts)?
+        } else {
+            let sub_pos: Vec<[f64; 3]> = atoms.iter().map(|&a| geom.positions()[a]).collect();
+            let iso = isolated_reference(&sub, &sub_pos, opts)?;
+            (iso.charges, iso.energy)
+        };
+        energy += e;
+        for (x, &a) in atoms.iter().enumerate() {
+            charges[a] = q[x];
+        }
+    }
+    Ok((energy, charges))
 }

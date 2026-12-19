@@ -98,6 +98,14 @@ pub struct SolveStats {
 
 type AngleFluxGrad = ([f64; 3], [f64; 3]);
 
+/// Compact PCG warm-start state (`O(N + E)` memory, excluding the `O(N^2)` pair table).
+#[derive(Clone, Debug)]
+pub struct WarmGuess {
+    pub n_atoms: usize,
+    pub edge_p: Vec<(usize, usize, f64)>,
+    pub mu: Vec<[f64; 3]>,
+}
+
 /// Stationary point of the charge functional at one geometry.
 #[derive(Clone, Debug)]
 pub struct SsqeSolution {
@@ -114,6 +122,22 @@ pub struct SsqeSolution {
     pub stats: SolveStats,
     table: PairTable,
     angle_grads: Vec<AngleFluxGrad>,
+}
+
+impl SsqeSolution {
+    /// Extract a lightweight `O(N + E)` warm-start guess for a subsequent nearby geometry.
+    pub fn warm_guess(&self) -> WarmGuess {
+        WarmGuess {
+            n_atoms: self.q.len(),
+            edge_p: self
+                .edges
+                .iter()
+                .zip(&self.p)
+                .map(|(e, &p)| (e.i, e.j, p))
+                .collect(),
+            mu: self.mu.clone(),
+        }
+    }
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -137,13 +161,16 @@ fn shielded_coulomb(
     }
 }
 
+/// Pairs, packed matrix pairs, core-penetration potential and core-core energy of one row range.
+type PairRows = (Vec<Pair>, Vec<MatPair>, Vec<f64>, f64);
+
 fn build_pairs_range(
     sys: &ShellSystem,
     pos: &[[f64; 3]],
     opts: &ShellOptions,
     r0: usize,
     r1: usize,
-) -> Result<(Vec<Pair>, Vec<MatPair>, Vec<f64>, f64), ShellffError> {
+) -> Result<PairRows, ShellffError> {
     let n = sys.n_atoms();
     let with_core = opts.core_penetration && opts.kernel == CoulombKernel::Slater;
     let cap: usize = (r0..r1).map(|i| n - 1 - i).sum();
@@ -159,11 +186,19 @@ fn build_pairs_range(
                 return Err(coincident_atoms(i, j));
             }
             let inter = sys.frag[i] != sys.frag[j];
-            let slater =
-                (inter && with_core).then(|| slater_pair(sys.slater_a[i], sys.slater_a[j], r));
-            let (coul, dcoul) = match slater {
-                Some(k) => (k[0], k[1]),
-                None => shielded_coulomb(sys, opts, i, j, r),
+            let inv_r = 1.0 / r;
+            let inv_r2 = inv_r * inv_r;
+            let a_min = sys.slater_a[i].min(sys.slater_a[j]);
+            let slater_far = opts.kernel == CoulombKernel::Slater && a_min * r > 42.0;
+            let slater = (!slater_far && inter && with_core)
+                .then(|| slater_pair(sys.slater_a[i], sys.slater_a[j], r));
+            let (coul, dcoul) = if slater_far {
+                (inv_r, -inv_r2)
+            } else {
+                match slater {
+                    Some(k) => (k[0], k[1]),
+                    None => shielded_coulomb(sys, opts, i, j, r),
+                }
             };
             let mut pair = Pair {
                 i,
@@ -188,19 +223,25 @@ fn build_pairs_range(
                 pair.dpen_i = d1i - dcoul;
                 pair.pen_j = f1j - coul;
                 pair.dpen_j = d1j - dcoul;
-                pair.core = 1.0 / r - f1i - f1j + coul;
-                pair.dcore = -1.0 / (r * r) - d1i - d1j + dcoul;
+                pair.core = inv_r - f1i - f1j + coul;
+                pair.dcore = -inv_r2 - d1i - d1j + dcoul;
                 phi_core[i] += sys.z_val[j] * pair.pen_i;
                 phi_core[j] += sys.z_val[i] * pair.pen_j;
                 e_core += sys.z_val[i] * sys.z_val[j] * pair.core;
             }
             if opts.dipoles {
-                let [l3, l5, l7] = thole(r, sys.alpha[i], sys.alpha[j], opts.a_thole);
                 let r2 = r * r;
                 let r3 = r2 * r;
-                pair.t3 = l3 / r3;
-                pair.t5 = 3.0 * l5 / (r3 * r2);
-                pair.t7 = 15.0 * l7 / (r3 * r2 * r2);
+                let x_thole = opts.a_thole * r3 / (sys.alpha[i] * sys.alpha[j]).sqrt();
+                let [l3, l5, l7] = if x_thole > 42.0 {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    thole(r, sys.alpha[i], sys.alpha[j], opts.a_thole)
+                };
+                let inv_r3 = inv_r2 * inv_r;
+                pair.t3 = l3 * inv_r3;
+                pair.t5 = 3.0 * l5 * inv_r3 * inv_r2;
+                pair.t7 = 15.0 * l7 * inv_r3 * inv_r2 * inv_r2;
             }
             mat.push(MatPair {
                 i: i as u32,
@@ -240,7 +281,7 @@ fn build_pairs(
                 acc = 0;
             }
         }
-        let chunks: Vec<Result<(Vec<Pair>, Vec<MatPair>, Vec<f64>, f64), ShellffError>> =
+        let chunks: Vec<Result<PairRows, ShellffError>> =
             crate::run_in_rayon_pool(|| {
                 ranges
                     .into_par_iter()
@@ -645,7 +686,7 @@ fn solve_pcg(
     edges: &[Edge],
     chi_eff: &[f64],
     opts: &ShellOptions,
-    guess: Option<&SsqeSolution>,
+    guess: Option<&WarmGuess>,
 ) -> Option<(Vec<f64>, Vec<f64>, usize)> {
     let n = sys.n_atoms();
     let ne = edges.len();
@@ -682,17 +723,31 @@ fn solve_pcg(
     }
 
     let mut x = vec![0.0; ne + nd];
-    if let Some(prev) = guess.filter(|g| g.q.len() == n) {
-        let old: HashMap<(usize, usize), f64> = prev
-            .edges
-            .iter()
-            .zip(&prev.p)
-            .map(|(e, &p)| ((e.i, e.j), p))
-            .collect();
-        for (b, e) in edges.iter().enumerate() {
-            if let Some(&p) = old.get(&(e.i, e.j)) {
+    if let Some(prev) = guess.filter(|g| g.n_atoms == n) {
+        let n_cov = sys.bonds.len().min(ne).min(prev.edge_p.len());
+        let mut prefix_ok = true;
+        for b in 0..n_cov {
+            let (pi, pj, p) = prev.edge_p[b];
+            if pi == edges[b].i && pj == edges[b].j {
                 if root[b] > 0.0 {
                     x[b] = p / root[b];
+                }
+            } else {
+                prefix_ok = false;
+                break;
+            }
+        }
+        if !prefix_ok || ne > n_cov {
+            let start = if prefix_ok { n_cov } else { 0 };
+            let old: HashMap<(usize, usize), f64> = prev.edge_p[start..]
+                .iter()
+                .map(|&(i, j, p)| ((i, j), p))
+                .collect();
+            for (b, e) in edges.iter().enumerate().skip(start) {
+                if let Some(&p) = old.get(&(e.i, e.j)) {
+                    if root[b] > 0.0 {
+                        x[b] = p / root[b];
+                    }
                 }
             }
         }
@@ -744,6 +799,17 @@ pub fn solve(
     pos: &[[f64; 3]],
     opts: &ShellOptions,
     guess: Option<&SsqeSolution>,
+) -> Result<SsqeSolution, ShellffError> {
+    let warm = guess.map(SsqeSolution::warm_guess);
+    solve_with_warm(sys, pos, opts, warm.as_ref())
+}
+
+/// [`solve`] taking a compact [`WarmGuess`] instead of a full [`SsqeSolution`].
+pub fn solve_with_warm(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+    guess: Option<&WarmGuess>,
 ) -> Result<SsqeSolution, ShellffError> {
     let n = sys.n_atoms();
     check_positions(pos, n)?;
@@ -861,7 +927,71 @@ pub fn solve(
 /// `-1/2 g_b^2 dsigma_b/dR` of the intermolecular edges.
 pub fn gradient(sys: &ShellSystem, sol: &SsqeSolution) -> Vec<[f64; 3]> {
     let (q, mu) = (&sol.q, &sol.mu);
-    let mut grad = vec![[0.0; 3]; sys.n_atoms()];
+    let n = sys.n_atoms();
+    let mut grad = vec![[0.0; 3]; n];
+    #[cfg(feature = "rayon")]
+    if sol.table.pairs.len() >= 32768 {
+        use rayon::prelude::*;
+        let chunk_sz = (sol.table.pairs.len() / 16).max(4096);
+        let parts: Vec<Vec<[f64; 3]>> = crate::run_in_rayon_pool(|| {
+            sol.table
+                .pairs
+                .par_chunks(chunk_sz)
+                .map(|slice| {
+                    let mut lg = vec![[0.0; 3]; n];
+                    for p in slice {
+                        let (i, j) = (p.i, p.j);
+                        let radial = q[i] * q[j] * p.dcoul
+                            + q[i] * sys.z_val[j] * p.dpen_i
+                            + q[j] * sys.z_val[i] * p.dpen_j
+                            + sys.z_val[i] * sys.z_val[j] * p.dcore;
+                        let (mi, mj) = (mu[i], mu[j]);
+                        let (mir, mjr) = (dot3(mi, p.d), dot3(mj, p.d));
+                        let cd = if p.inter { 1.0 } else { 0.0 };
+                        let along = radial / p.r
+                            + cd * p.t5 * (q[j] * mir - q[i] * mjr)
+                            + p.t7 * mir * mjr
+                            - p.t5 * dot3(mi, mj);
+                        for k in 0..3 {
+                            let gk = along * p.d[k]
+                                + cd * p.t3 * (q[i] * mj[k] - q[j] * mi[k])
+                                - p.t5 * (mi[k] * mjr + mj[k] * mir);
+                            lg[i][k] += gk;
+                            lg[j][k] -= gk;
+                        }
+                    }
+                    lg
+                })
+                .collect()
+        });
+        for lg in parts {
+            for (g, src) in grad.iter_mut().zip(&lg) {
+                g[0] += src[0];
+                g[1] += src[1];
+                g[2] += src[2];
+            }
+        }
+    } else {
+        for p in &sol.table.pairs {
+            let (i, j) = (p.i, p.j);
+            let radial = q[i] * q[j] * p.dcoul
+                + q[i] * sys.z_val[j] * p.dpen_i
+                + q[j] * sys.z_val[i] * p.dpen_j
+                + sys.z_val[i] * sys.z_val[j] * p.dcore;
+            let (mi, mj) = (mu[i], mu[j]);
+            let (mir, mjr) = (dot3(mi, p.d), dot3(mj, p.d));
+            let cd = if p.inter { 1.0 } else { 0.0 };
+            let along = radial / p.r + cd * p.t5 * (q[j] * mir - q[i] * mjr) + p.t7 * mir * mjr
+                - p.t5 * dot3(mi, mj);
+            for k in 0..3 {
+                let gk = along * p.d[k] + cd * p.t3 * (q[i] * mj[k] - q[j] * mi[k])
+                    - p.t5 * (mi[k] * mjr + mj[k] * mir);
+                grad[i][k] += gk;
+                grad[j][k] -= gk;
+            }
+        }
+    }
+    #[cfg(not(feature = "rayon"))]
     for p in &sol.table.pairs {
         let (i, j) = (p.i, p.j);
         let radial = q[i] * q[j] * p.dcoul
@@ -881,7 +1011,6 @@ pub fn gradient(sys: &ShellSystem, sol: &SsqeSolution) -> Vec<[f64; 3]> {
             grad[j][k] -= gk;
         }
     }
-    let n = sys.n_atoms();
     for ((e, &gb), &pb) in sol.edges.iter().zip(&sol.g).zip(&sol.p) {
         if e.dsigma == 0.0 && e.dbias == 0.0 {
             continue;

@@ -69,10 +69,11 @@ fn intrinsic_polyatomic_formal(
             "B4" | "Ns-" => q[i] -= 1.0,
             // 6-coordinate PF6- carries -1, whereas 5-coordinate neutral phosphoranes (PF5, PCl5) carry 0
             "P6" if neigh[i].len() >= 6 => q[i] -= 1.0,
-            "Ox-" => {
-                if !(neigh[i].len() == 1 && (is_hyper_hal(neigh[i][0]) || is_ozone_centre(neigh[i][0]))) {
-                    q[i] -= 1.0;
-                }
+            "Ox-"
+                if !(neigh[i].len() == 1
+                    && (is_hyper_hal(neigh[i][0]) || is_ozone_centre(neigh[i][0]))) =>
+            {
+                q[i] -= 1.0
             }
             _ => {}
         }

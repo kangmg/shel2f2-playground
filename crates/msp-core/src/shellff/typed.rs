@@ -21,7 +21,8 @@ use super::provisional::{
     self, detect_bonds, normalise_bonds, self_repulsion, ParameterTable, ProvisionalSystem,
     TypeParams,
 };
-use super::reference::{invert_chi, isolated_reference};
+use super::graphref::{GraphReference, RefGeom};
+use super::reference::{invert_chi_geom, isolated_reference_geom};
 use super::typing::{self, ATOM_TYPES};
 use super::units::ANGSTROM_TO_BOHR;
 
@@ -304,11 +305,9 @@ impl TypedTable {
             ));
         }
         for (key, t) in &self.torsion_types {
-            if !(t.scale >= 0.0 && t.scale.is_finite())
-                || t.v.iter().any(|x| !x.is_finite())
-                || !t.v4.is_finite()
-                || !t.v6.is_finite()
-            {
+            let finite_terms =
+                t.v.iter().all(|x| x.is_finite()) && t.v4.is_finite() && t.v6.is_finite();
+            if !(t.scale >= 0.0 && t.scale.is_finite() && finite_terms) {
                 return bad(format!(
                     "torsion type {key}: scale >= 0 and finite terms needed"
                 ));
@@ -323,6 +322,8 @@ impl TypedTable {
 pub struct TypedSystem {
     pub built: ProvisionalSystem,
     pub atom_types: Vec<&'static str>,
+    /// Reference geometry the intramolecular terms are built from.
+    pub geom: RefGeom,
 }
 
 /// Build a [`ShellSystem`] from a [`TypedTable`]. Without `ref_charges` the reference charges
@@ -339,6 +340,7 @@ pub fn system_with_typed_table(
     bonds: Option<&[(usize, usize)]>,
     opts: &ShellOptions,
     table: &TypedTable,
+    graph: Option<&GraphReference>,
 ) -> Result<TypedSystem, ShellffError> {
     table.validate()?;
     let n = z.len();
@@ -373,6 +375,7 @@ pub fn system_with_typed_table(
         .iter()
         .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
         .collect();
+    let geom = RefGeom::new(&ref_pos, fragment_ids, &bonds, graph)?;
     let mut sys = ShellSystem {
         frag: fragment_ids.to_vec(),
         q_formal: formal_charges.to_vec(),
@@ -390,12 +393,7 @@ pub fn system_with_typed_table(
                     .get(&typing::bond_key(ti, tj))
                     .copied()
                     .unwrap_or_default();
-                let d = [
-                    ref_pos[i][0] - ref_pos[j][0],
-                    ref_pos[i][1] - ref_pos[j][1],
-                    ref_pos[i][2] - ref_pos[j][2],
-                ];
-                let r0 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let r0 = geom.bond_length(i, j);
                 let flux = if ti == tj {
                     0.0
                 } else if ti < tj {
@@ -449,21 +447,7 @@ pub fn system_with_typed_table(
     for (j, nb) in neigh.iter().enumerate() {
         for (x, &i) in nb.iter().enumerate() {
             for &k in &nb[x + 1..] {
-                let u = [
-                    ref_pos[i][0] - ref_pos[j][0],
-                    ref_pos[i][1] - ref_pos[j][1],
-                    ref_pos[i][2] - ref_pos[j][2],
-                ];
-                let v = [
-                    ref_pos[k][0] - ref_pos[j][0],
-                    ref_pos[k][1] - ref_pos[j][1],
-                    ref_pos[k][2] - ref_pos[j][2],
-                ];
-                let ru = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
-                let rv = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                let theta0 = ((u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (ru * rv))
-                    .clamp(-1.0, 1.0)
-                    .acos();
+                let theta0 = geom.angle(i, j, k);
                 if let Some(entry) = table
                     .angle_types
                     .get(&typing::angle_key(atom_types[i], atom_types[j], atom_types[k]))
@@ -496,10 +480,10 @@ pub fn system_with_typed_table(
         Some(q) => q.to_vec(),
         None => {
             sys.validate(opts)?;
-            isolated_reference(&sys, &ref_pos, opts)?.charges
+            isolated_reference_geom(&sys, &geom, opts)?.1
         }
     };
-    invert_chi(&mut sys, &ref_pos, &q0, opts)?;
+    invert_chi_geom(&mut sys, &geom, &q0, opts)?;
     for atoms in sys.fragment_atoms() {
         let excess: f64 = atoms.iter().map(|&a| sys.q_formal[a] - q0[a]).sum();
         for &a in &atoms {
@@ -514,13 +498,14 @@ pub fn system_with_typed_table(
             ref_charges: q0,
         },
         atom_types,
+        geom,
     })
 }
 
 /// Apply the type-tuple entries of `table` to the generic intramolecular terms.
 pub fn apply_intra_table(
     params: &mut IntraParams,
-    ref_pos: &[[f64; 3]],
+    geom: &RefGeom,
     types: &[&str],
     table: &TypedTable,
 ) {
@@ -540,38 +525,20 @@ pub fn apply_intra_table(
         {
             a.k_theta *= entry.k_scale;
             if entry.ub_k != 0.0 {
-                let d = [
-                    ref_pos[a.i][0] - ref_pos[a.k][0],
-                    ref_pos[a.i][1] - ref_pos[a.k][1],
-                    ref_pos[a.i][2] - ref_pos[a.k][2],
-                ];
-                let r0 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                 params.urey_bradley.push(UreyBradleyTerm {
                     i: a.i,
                     k: a.k,
-                    r0,
+                    r0: geom.distance13(a.i, a.j, a.k),
                     k_ub: entry.ub_k,
                 });
             }
             if !a.linear && entry.sb_k != 0.0 {
-                let u = [
-                    ref_pos[a.i][0] - ref_pos[a.j][0],
-                    ref_pos[a.i][1] - ref_pos[a.j][1],
-                    ref_pos[a.i][2] - ref_pos[a.j][2],
-                ];
-                let v = [
-                    ref_pos[a.k][0] - ref_pos[a.j][0],
-                    ref_pos[a.k][1] - ref_pos[a.j][1],
-                    ref_pos[a.k][2] - ref_pos[a.j][2],
-                ];
-                let r_ij0 = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
-                let r_kj0 = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
                 params.stretch_bend.push(StretchBendTerm {
                     i: a.i,
                     j: a.j,
                     k: a.k,
-                    r_ij0,
-                    r_kj0,
+                    r_ij0: geom.bond_length(a.i, a.j),
+                    r_kj0: geom.bond_length(a.k, a.j),
                     theta0: a.theta0,
                     k_sb: entry.sb_k,
                 });

@@ -527,8 +527,13 @@ def _batch_best_permutation(t_coords: np.ndarray, pos_sub: np.ndarray, perms: np
     return out, best_rmsd
 
 
-def _match_catalog(z_sub: np.ndarray, pos_sub: np.ndarray, bonds_sub: list[tuple[int, int]], frag_q: int) -> np.ndarray | None:
-    """Return OrbMol-v2 reference coordinates mapped & aligned onto ``pos_sub``, or ``None``."""
+def _match_catalog_raw(
+    z_sub: np.ndarray,
+    pos_sub: np.ndarray,
+    bonds_sub: list[tuple[int, int]],
+    frag_q: int,
+) -> tuple[np.ndarray, _Template, np.ndarray, tuple[tuple[int, ...], ...]] | None:
+    """Return ``(aligned_template_coords, template, pi_arr, adj_sub)`` on exact graph match, or ``None``."""
     db = _load_db()
     n = len(z_sub)
     adj_sub = _adj_list(n, bonds_sub)
@@ -547,8 +552,9 @@ def _match_catalog(z_sub: np.ndarray, pos_sub: np.ndarray, bonds_sub: list[tuple
         for tmpl in wl_matches:
             perms = [p for p in itertools.permutations(range(n)) if all(int(tmpl.z[k]) == int(z_sub[p[k]]) for k in range(n))]
             if perms:
-                out, _ = _batch_best_permutation(tmpl.coords, pos_sub, np.asarray(perms, dtype=np.int64))
-                return out
+                perms_np = np.asarray(perms, dtype=np.int64)
+                out, _ = _batch_best_permutation(tmpl.coords, pos_sub, perms_np)
+                return out, tmpl, perms_np[0], adj_sub
         return None
 
     best_out: np.ndarray | None = None
@@ -643,9 +649,116 @@ def _match_catalog(z_sub: np.ndarray, pos_sub: np.ndarray, bonds_sub: list[tuple
                     best_pi_arr = pi_arr
 
     if best_out is not None and best_tmpl is not None and best_pi_arr is not None:
-        if _has_distinct_conformer(z_sub, pos_sub, best_out, bonds_sub, adj_sub):
-            return _transfer_template_internals_to_conformer(best_tmpl, best_pi_arr, z_sub, pos_sub, bonds_sub, adj_sub)
+        return best_out, best_tmpl, best_pi_arr, adj_sub
+    return None
+
+
+def _match_catalog(z_sub: np.ndarray, pos_sub: np.ndarray, bonds_sub: list[tuple[int, int]], frag_q: int) -> np.ndarray | None:
+    """Return OrbMol-v2 reference coordinates mapped & aligned onto ``pos_sub``, or ``None``."""
+    hit = _match_catalog_raw(z_sub, pos_sub, bonds_sub, frag_q)
+    if hit is None:
+        return None
+    best_out, best_tmpl, best_pi_arr, adj_sub = hit
+    if _has_distinct_conformer(z_sub, pos_sub, best_out, bonds_sub, adj_sub):
+        return _transfer_template_internals_to_conformer(best_tmpl, best_pi_arr, z_sub, pos_sub, bonds_sub, adj_sub)
     return best_out
+
+
+def _shortest_cycle_through_edge(adj_sub: tuple[tuple[int, ...], ...], j: int, k: int, max_len: int = 8) -> int | None:
+    """Length of shortest cycle containing edge ``(j, k)`` (up to ``max_len``), or ``None`` if acyclic."""
+    from collections import deque
+
+    dist = {j: 0}
+    q = deque([j])
+    while q:
+        u = q.popleft()
+        du = dist[u]
+        if du + 1 >= max_len:
+            continue
+        for nb in adj_sub[u]:
+            if (u == j and nb == k) or (u == k and nb == j):
+                continue
+            if nb == k:
+                return du + 2
+            if nb not in dist:
+                dist[nb] = du + 1
+                q.append(nb)
+    return None
+
+
+def _has_rotatable_heavy_torsion(
+    z_sub: np.ndarray,
+    bonds_sub: list[tuple[int, int]],
+    adj_sub: tuple[tuple[int, ...], ...],
+) -> bool:
+    """Purely topological test: True when the fragment has a genuinely flexible heavy-atom
+    dihedral capable of forming distinct conformers (acyclic non-terminal heavy-atom bonds,
+    or puckerable >=5-membered rings containing an sp3 centre). Planar/aromatic rings such as
+    benzene, toluene, pyridine, or uracil return False."""
+    for j, k in bonds_sub:
+        if len(adj_sub[j]) < 2 or len(adj_sub[k]) < 2:
+            continue
+        if _is_symmetric_terminal_top(z_sub, adj_sub, j, k) or _is_symmetric_terminal_top(z_sub, adj_sub, k, j):
+            continue
+        heavy_i = [a for a in adj_sub[j] if a != k and int(z_sub[a]) > 1]
+        heavy_l = [d for d in adj_sub[k] if d != j and int(z_sub[d]) > 1]
+        if not (heavy_i and any(d != heavy_i[0] for d in heavy_l)):
+            continue
+        cyc = _shortest_cycle_through_edge(adj_sub, j, k)
+        if cyc is None:
+            return True
+        if cyc >= 5:
+            def _is_sp3(u: int) -> bool:
+                zu, du = int(z_sub[u]), len(adj_sub[u])
+                if zu in (6, 14, 15) and du >= 4:
+                    return True
+                if zu in (7, 8, 16) and any(int(z_sub[w]) in (6, 14) and len(adj_sub[w]) >= 4 for w in adj_sub[u]):
+                    return True
+                return False
+            if _is_sp3(j) or _is_sp3(k):
+                return True
+    return False
+
+
+def _catalog_orbit_graph_targets(
+    tmpl: _Template,
+    pi_arr: np.ndarray,
+) -> tuple[list[tuple[int, int, float]], list[tuple[int, int, int, float]]]:
+    """WL-orbit-averaged OrbMol bond lengths (Angstrom) and angles (rad) from ``tmpl`` mapped
+    onto the fragment atom ordering via ``pi_arr`` (conformer-invariant & automorphism-symmetric)."""
+    n = len(tmpl.z)
+    wl = tmpl.wl_colors
+    bond_orbits: dict[tuple[int, int], list[float]] = {}
+    for ua, ub in tmpl.bonds:
+        ok = (min(wl[ua], wl[ub]), max(wl[ua], wl[ub]))
+        bond_orbits.setdefault(ok, []).append(float(np.linalg.norm(tmpl.coords[ua] - tmpl.coords[ub])))
+    bond_r0_by_orbit = {ok: float(np.mean(vals)) for ok, vals in bond_orbits.items()}
+
+    angle_orbits: dict[tuple[int, int, int], list[float]] = {}
+    for ub in range(n):
+        nbs = tmpl.adj[ub]
+        deg = len(nbs)
+        for idx1 in range(deg):
+            for idx2 in range(idx1 + 1, deg):
+                ua, uc = nbs[idx1], nbs[idx2]
+                ak = (min(wl[ua], wl[uc]), wl[ub], max(wl[ua], wl[uc]))
+                angle_orbits.setdefault(ak, []).append(_angle_rad(tmpl.coords, ua, ub, uc))
+    angle_th0_by_orbit = {ak: float(np.mean(vals)) for ak, vals in angle_orbits.items()}
+
+    bond_targets = [
+        (int(pi_arr[ua]), int(pi_arr[ub]), bond_r0_by_orbit[(min(wl[ua], wl[ub]), max(wl[ua], wl[ub]))])
+        for ua, ub in tmpl.bonds
+    ]
+    angle_targets = []
+    for ub in range(n):
+        nbs = tmpl.adj[ub]
+        deg = len(nbs)
+        for idx1 in range(deg):
+            for idx2 in range(idx1 + 1, deg):
+                ua, uc = nbs[idx1], nbs[idx2]
+                ak = (min(wl[ua], wl[uc]), wl[ub], max(wl[ua], wl[uc]))
+                angle_targets.append((int(pi_arr[ua]), int(pi_arr[ub]), int(pi_arr[uc]), angle_th0_by_orbit[ak]))
+    return bond_targets, angle_targets
 
 
 def _angle_rad(coords: np.ndarray, a: int, b: int, c: int) -> float:
@@ -868,17 +981,19 @@ def _atom_types_for_unseen(z_sub: np.ndarray, pos_sub: np.ndarray, fc_sub: np.nd
         return None
 
 
-def _idealise_unseen(
+def _canonical_unseen_targets(
     z_sub: np.ndarray,
     pos_sub: np.ndarray,
     bonds_sub: list[tuple[int, int]],
     fc_sub: np.ndarray,
-) -> np.ndarray:
-    """Tier-2 internal-coordinate idealisation for molecules outside the catalog."""
+) -> tuple[
+    list[tuple[int, int, float]],
+    list[tuple[int, int, int, float, float, bool]],
+    list[tuple[int, int, int, int]],
+    tuple[tuple[int, ...], ...],
+]:
+    """Graph-only canonical bond lengths (Angstrom) and angles (rad) for an unseen fragment."""
     n = len(z_sub)
-    if n <= 1 or not bonds_sub:
-        return pos_sub.copy()
-
     db = _load_db()
     adj = _adj_list(n, bonds_sub)
     types = _atom_types_for_unseen(z_sub, pos_sub, fc_sub)
@@ -977,6 +1092,24 @@ def _idealise_unseen(
 
         for i, jc, k, th0_f, k_ang, is_lin, _rsz in local_angles:
             angle_targets.append((i, jc, k, th0_f, k_ang, is_lin))
+
+    return bond_targets, angle_targets, improper_centres, adj
+
+
+def _idealise_unseen(
+    z_sub: np.ndarray,
+    pos_sub: np.ndarray,
+    bonds_sub: list[tuple[int, int]],
+    fc_sub: np.ndarray,
+) -> np.ndarray:
+    """Tier-2 internal-coordinate idealisation for molecules outside the catalog."""
+    n = len(z_sub)
+    if n <= 1 or not bonds_sub:
+        return pos_sub.copy()
+
+    bond_targets, angle_targets, improper_centres, adj = _canonical_unseen_targets(
+        z_sub, pos_sub, bonds_sub, fc_sub
+    )
 
     # Dihedral tethering (up to 2 heavy-atom quadruples per internal bond) to keep conformer without twisting clashes
     dih_targets: list[tuple[int, int, int, int, float]] = []
@@ -1270,6 +1403,75 @@ def resolve_reference_positions(
             resolved = (resolved - resolved.mean(axis=0)) + np.array([spacing * rank, 0.0, 0.0])
         out[idx] = resolved
     return out
+
+
+def resolve_model_reference(
+    z,
+    pos,
+    fragment_ids,
+    formal_charges,
+    spacing: float = 60.0,
+) -> tuple[np.ndarray, list[tuple[int, int, float]], list[tuple[int, int, int, float]]]:
+    """Resolve conformer-invariant model reference ``(ref_pos, graph_bonds, graph_angles)``.
+
+    * Rigid Tier-1 catalog fragments use their exact OrbMol-v2 3D template (no graph override).
+    * Flexible Tier-1 catalog fragments (having rotatable heavy-atom dihedrals) use WL-orbit-averaged
+      OrbMol-v2 bond lengths and angles via ``GraphReference`` so every conformer shares a single
+      exact PES and preserves molecular symmetry (e.g. ``C2h`` anti-1,2-dichloroethane).
+    * Tier-2 unseen fragments use canonical typed + ring-size ``GraphReference`` targets directly,
+      giving exact single-PES conformer consistency without L-BFGS setup overhead.
+    """
+    z_a = np.asarray(z, dtype=np.int64)
+    pos_a = np.asarray(pos, dtype=np.float64).reshape(-1, 3)
+    frag_a = np.asarray(fragment_ids, dtype=np.int64)
+    fc_a = np.asarray(formal_charges, dtype=np.float64)
+
+    unique_frags = sorted(int(f) for f in np.unique(frag_a))
+    n_frag = len(unique_frags)
+    out = np.empty_like(pos_a)
+    graph_bonds: list[tuple[int, int, float]] = []
+    graph_angles: list[tuple[int, int, int, float]] = []
+
+    cursor_x = 0.0
+    for rank, fid in enumerate(unique_frags):
+        idx = np.flatnonzero(frag_a == fid)
+        z_sub, pos_sub, fc_sub = z_a[idx], pos_a[idx], fc_a[idx]
+        if len(z_sub) <= 1:
+            resolved = pos_sub.copy()
+        else:
+            bonds_sub = shellff_bonds(z_sub, pos_sub)
+            if not bonds_sub:
+                resolved = pos_sub.copy()
+            else:
+                frag_q = int(round(float(fc_sub.sum())))
+                hit = _match_catalog_raw(z_sub, pos_sub, bonds_sub, frag_q)
+                if hit is not None:
+                    best_out, best_tmpl, best_pi_arr, adj_sub = hit
+                    if _has_rotatable_heavy_torsion(z_sub, bonds_sub, adj_sub):
+                        b_t, a_t = _catalog_orbit_graph_targets(best_tmpl, best_pi_arr)
+                        for i, j, r0 in b_t:
+                            graph_bonds.append((int(idx[i]), int(idx[j]), float(r0)))
+                        for i, j, k, th0 in a_t:
+                            graph_angles.append((int(idx[i]), int(idx[j]), int(idx[k]), float(th0)))
+                        resolved = pos_sub.copy()
+                    else:
+                        resolved = best_out
+                else:
+                    b_t, a_t, _, _ = _canonical_unseen_targets(z_sub, pos_sub, bonds_sub, fc_sub)
+                    for i, j, r0 in b_t:
+                        graph_bonds.append((int(idx[i]), int(idx[j]), float(r0)))
+                    for i, j, k, th0, _, _ in a_t:
+                        graph_angles.append((int(idx[i]), int(idx[j]), int(idx[k]), float(th0)))
+                    resolved = pos_sub.copy()
+        if n_frag > 1:
+            centered = resolved - resolved.mean(axis=0)
+            min_x = float(centered[:, 0].min())
+            max_x = float(centered[:, 0].max())
+            shift_x = 0.0 if rank == 0 else max(spacing * rank, cursor_x - min_x + 30.0)
+            resolved = centered + np.array([shift_x, 0.0, 0.0])
+            cursor_x = shift_x + max_x
+        out[idx] = resolved
+    return out, graph_bonds, graph_angles
 
 
 def resolve_single_fragment(z, pos, charge: int = 0, fragment_ids=None, formal_charges=None) -> np.ndarray:

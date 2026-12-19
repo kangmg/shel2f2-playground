@@ -9,6 +9,7 @@
 //! The kernels work in atomic units; [`ShellffModel`] is the crate-facing entry point in
 //! Angstrom / eV. The module does not depend on the rest of the crate.
 
+pub mod graphref;
 pub mod intra;
 pub mod kernels;
 pub mod linalg;
@@ -28,11 +29,12 @@ mod tests;
 #[cfg(test)]
 mod tests_intra;
 
+pub use graphref::{GraphReference, RefGeom};
 pub use intra::{IntraEnergies, IntraOptions, IntraParams};
 pub use params::{Bond, CoulombKernel, ShellOptions, ShellSystem, ShellffError, Solver};
 pub use provisional::{ParameterTable, TypeParams};
 pub use reference::IsolatedReference;
-pub use ssqe::{SolveStats, SsqeSolution};
+pub use ssqe::{SolveStats, SsqeSolution, WarmGuess};
 pub use typed::{
     AngleTypeParams, BondTypeParams, ImproperTypeParams, TorsionTypeParams, TypedTable,
 };
@@ -89,6 +91,16 @@ fn interaction_unchecked(
     opts: &ShellOptions,
     guess: Option<&SsqeSolution>,
 ) -> Result<Interaction, ShellffError> {
+    let warm = guess.map(SsqeSolution::warm_guess);
+    interaction_unchecked_warm(sys, pos, opts, warm.as_ref())
+}
+
+fn interaction_unchecked_warm(
+    sys: &ShellSystem,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+    guess: Option<&WarmGuess>,
+) -> Result<Interaction, ShellffError> {
     let single_frag = sys.frag.first().is_none_or(|&f0| sys.frag.iter().all(|&f| f == f0));
     if single_frag {
         // Without other fragments, inter-fragment charge fields and CT edges vanish identically
@@ -102,7 +114,7 @@ fn interaction_unchecked(
         } else {
             *opts
         };
-        let solution = ssqe::solve(sys, pos, &eff_opts, guess)?;
+        let solution = ssqe::solve_with_warm(sys, pos, &eff_opts, guess)?;
         let iso_grad = ssqe::gradient(sys, &solution);
         let isolated = IsolatedReference {
             energy: solution.energy,
@@ -119,7 +131,7 @@ fn interaction_unchecked(
             isolated,
         });
     }
-    let solution = ssqe::solve(sys, pos, opts, guess)?;
+    let solution = ssqe::solve_with_warm(sys, pos, opts, guess)?;
     let mut gradient = ssqe::gradient(sys, &solution);
     let isolated = reference::isolated_reference(sys, pos, opts)?;
     for (g, g_iso) in gradient.iter_mut().zip(&isolated.gradient) {
@@ -251,7 +263,6 @@ pub struct AtomicEvaluation {
 /// the crate and by the Python binding. Topology, atom typing, electronegativities and the
 /// intramolecular parameters are fixed when the model is built; evaluating a frame never
 /// re-derives them, so the forces are the exact derivative of the energy for any distortion.
-#[derive(Clone, Debug)]
 pub struct ShellffModel {
     pub system: ShellSystem,
     pub options: ShellOptions,
@@ -264,6 +275,35 @@ pub struct ShellffModel {
     pub ref_charges: Vec<f64>,
     /// Atom type names when the model was built from a universal [`TypedTable`].
     pub atom_types: Option<Vec<&'static str>>,
+    /// Compact PCG warm-start cache (`O(N + E)`); speeds up sequential MD / optimisation steps
+    /// without blocking concurrent batch evaluations (`try_lock`).
+    warm: std::sync::Mutex<Option<WarmGuess>>,
+}
+
+impl Clone for ShellffModel {
+    fn clone(&self) -> Self {
+        Self {
+            system: self.system.clone(),
+            options: self.options,
+            intra: self.intra.clone(),
+            bonds: self.bonds.clone(),
+            ref_charges: self.ref_charges.clone(),
+            atom_types: self.atom_types.clone(),
+            warm: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl std::fmt::Debug for ShellffModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellffModel")
+            .field("n_atoms", &self.system.n_atoms())
+            .field("options", &self.options)
+            .field("has_intra", &self.intra.is_some())
+            .field("n_bonds", &self.bonds.len())
+            .field("typed", &self.atom_types.is_some())
+            .finish()
+    }
 }
 
 impl ShellffModel {
@@ -340,7 +380,20 @@ impl ShellffModel {
             &options,
             table,
         )?;
-        Self::assemble(z, ref_pos_ang, built, None, options, intra, None)
+        Self::assemble(
+            z,
+            &RefGeom::from_positions(
+                &ref_pos_ang
+                    .iter()
+                    .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
+                    .collect::<Vec<_>>(),
+            ),
+            built,
+            None,
+            options,
+            intra,
+            None,
+        )
     }
 
     /// Build a model from a universal [`TypedTable`]: atom types from the molecular graph,
@@ -358,6 +411,35 @@ impl ShellffModel {
         intra: Option<IntraOptions>,
         table: &TypedTable,
     ) -> Result<Self, ShellffError> {
+        Self::build_with_typed_table_graph(
+            z,
+            ref_pos_ang,
+            fragment_ids,
+            formal_charges,
+            ref_charges,
+            bonds,
+            options,
+            intra,
+            table,
+            None,
+        )
+    }
+
+    /// [`ShellffModel::build_with_typed_table`] with an optional [`GraphReference`] supplying
+    /// conformer-invariant equilibrium bond lengths and angles for unseen fragments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_typed_table_graph(
+        z: &[i32],
+        ref_pos_ang: &[[f64; 3]],
+        fragment_ids: &[u32],
+        formal_charges: &[f64],
+        ref_charges: Option<&[f64]>,
+        bonds: Option<&[(usize, usize)]>,
+        options: ShellOptions,
+        intra: Option<IntraOptions>,
+        table: &TypedTable,
+        graph: Option<&GraphReference>,
+    ) -> Result<Self, ShellffError> {
         let typed = typed::system_with_typed_table(
             z,
             ref_pos_ang,
@@ -367,10 +449,11 @@ impl ShellffModel {
             bonds,
             &options,
             table,
+            graph,
         )?;
         Self::assemble(
             z,
-            ref_pos_ang,
+            &typed.geom,
             typed.built,
             Some(typed.atom_types),
             options,
@@ -381,7 +464,7 @@ impl ShellffModel {
 
     fn assemble(
         z: &[i32],
-        ref_pos_ang: &[[f64; 3]],
+        geom: &RefGeom,
         built: provisional::ProvisionalSystem,
         atom_types: Option<Vec<&'static str>>,
         options: ShellOptions,
@@ -395,16 +478,13 @@ impl ShellffModel {
             bonds: built.bonds,
             ref_charges: built.ref_charges,
             atom_types,
+            warm: std::sync::Mutex::new(None),
         };
         if let Some(iopts) = intra {
-            let ref_pos: Vec<[f64; 3]> = ref_pos_ang
-                .iter()
-                .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
-                .collect();
             let mut params =
-                intra::provisional_intra(z, &ref_pos, &model.bonds, &model.ref_charges, &iopts)?;
+                intra::provisional_intra(z, geom, &model.bonds, &model.ref_charges, &iopts)?;
             if let (Some(table), Some(types)) = (typed_table, model.atom_types.as_ref()) {
-                typed::apply_intra_table(&mut params, &ref_pos, types, table);
+                typed::apply_intra_table(&mut params, geom, types, table);
             }
             let p0_by_bond: Vec<f64> = model
                 .system
@@ -455,11 +535,11 @@ impl ShellffModel {
                     });
                 }
             }
-            // Make the intramolecular electrostatic term vanish at the reference geometry.
-            let iso = reference::isolated_reference(&model.system, &ref_pos, &options)?;
-            let mut scratch = vec![[0.0; 3]; z.len()];
-            let at_ref = params.evaluate(&model.system, &ref_pos, &options, &mut scratch);
-            params.es_offset = iso.energy + at_ref.electrostatic;
+            // Make the intramolecular electrostatic term vanish at the reference geometry
+            // (virtual distance matrix for graph-canonical fragments, geometric ref_pos otherwise).
+            let (iso_energy, _) = reference::isolated_reference_geom(&model.system, geom, &options)?;
+            let excl_at_ref = params.reference_exclusion_energy(&model.system, &options, geom);
+            params.es_offset = iso_energy + excl_at_ref;
             model.intra = Some(params);
         }
         Ok(model)
@@ -475,7 +555,16 @@ impl ShellffModel {
         pos: &[[f64; 3]],
         guess: Option<&SsqeSolution>,
     ) -> Result<AtomicEvaluation, ShellffError> {
-        let out = interaction_unchecked(&self.system, pos, &self.options, guess)?;
+        let warm = guess.map(SsqeSolution::warm_guess);
+        self.eval_atomic_warm(pos, warm.as_ref())
+    }
+
+    fn eval_atomic_warm(
+        &self,
+        pos: &[[f64; 3]],
+        guess: Option<&WarmGuess>,
+    ) -> Result<AtomicEvaluation, ShellffError> {
+        let out = interaction_unchecked_warm(&self.system, pos, &self.options, guess)?;
         let mut gradient = out.gradient.clone();
         let mut terms = EnergyTerms {
             charge_functional: out.charge_functional,
@@ -509,9 +598,27 @@ impl ShellffModel {
             .iter()
             .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
             .collect();
-        let out = self.eval_atomic(&pos, None)?;
+        let unknowns = if self.options.dipoles {
+            4 * self.system.n_atoms()
+        } else {
+            self.system.n_atoms()
+        };
+        let uses_pcg = matches!(self.options.solver, Solver::Pcg)
+            || (matches!(self.options.solver, Solver::Auto)
+                && unknowns > self.options.dense_max_unknowns);
+        let guess = if uses_pcg {
+            self.warm.try_lock().ok().and_then(|g| g.clone())
+        } else {
+            None
+        };
+        let out = self.eval_atomic_warm(&pos, guess.as_ref())?;
         let force_scale = -HARTREE_TO_EV * ANGSTROM_TO_BOHR;
         let solution = out.interaction.solution;
+        if uses_pcg && !solution.stats.dense {
+            if let Ok(mut slot) = self.warm.try_lock() {
+                *slot = Some(solution.warm_guess());
+            }
+        }
         Ok(ShellffResult {
             energy_ev: out.energy * HARTREE_TO_EV,
             forces: out

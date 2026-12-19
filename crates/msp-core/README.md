@@ -34,7 +34,7 @@ checkout of multi-step-reactions-harness with its extension built, CPU only).
 
 ```python
 import msp_core
-table = msp_core.ShellffTable.from_json(text)      # or ShellffTable.default() (2026.12.1, built in)
+table = msp_core.ShellffTable.from_json(text)      # or ShellffTable.default() (2026.12.5, built in)
 model = msp_core.ShellffModel(table, z, pos, fragment_ids=None, formal_charges=None)
 r = model.eval(pos)          # energy, forces, charges, dipoles (induced), dipole (total), terms
 msp_core.optimize(model, pos, fmax=0.05, max_steps=500, report_every=1, callback=None)
@@ -46,7 +46,7 @@ msp_core.detect_fragments(z, pos); msp_core.formal_charges(z, pos, total_charge)
 - `pos` is the **reference geometry** of the model: topology, atom types, electronegativities
   and the intramolecular minimum are fixed there. `fragment_ids=None` detects fragments from
   covalent connectivity; `formal_charges` is a per-atom array, a total charge (number) or None.
-- shellff supports 21 elements (`H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs`) under `shellff-typing-2` (68 atom types, released table `2026.12.4` loaded by `engines/shellff.py`, while retaining backward compatibility with `shellff-typing-1` tables such as the built-in `2026.12.1` harness parity reference); other elements raise `ValueError`.
+- shellff supports 21 elements (`H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs`) under `shellff-typing-2` (68 atom types, built-in default table `2026.12.5`, while retaining backward compatibility with `shellff-typing-1` tables such as `2026.12.1` for the historical harness parity reference); other elements raise `ValueError`.
 - Charges are re-solved at every evaluation. Charge transfer between fragments is on, so a
   fragment's charge can differ slightly from its formal charge; the total is exact.
 - Each microsolvate result carries `ref_pos`: `ShellffModel(table, z, ref_pos, fragment_ids,
@@ -62,4 +62,4 @@ Extracted from multi-step-reactions-harness (branch `feat/shellff-ssqe`, MIT):
 one constant of `nep4.rs` that qdock needs; `src/table_json.rs` mirrors
 `shellff_params.param_table` + the PyO3 `shellff_typed_table`; `src/refdata.rs` ports
 `reference_data.py` / `solvents.py` numbers; `src/microsolv.rs` is a simplified
-`pipeline._run_iterative_growth`. `data/shellff_tables/2026.12.1.json` is the released table.
+`pipeline._run_iterative_growth`. `data/shellff_tables/2026.12.5.json` is the built-in default table (`2026.12.1.json` is kept for historical harness parity tests).

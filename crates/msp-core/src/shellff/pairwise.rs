@@ -25,23 +25,31 @@ pub fn pair_energy(
     j: usize,
     r: f64,
 ) -> (f64, f64, f64) {
-    let r2 = r * r;
+    let inv_r = 1.0 / r;
+    let inv_r2 = inv_r * inv_r;
+    let inv_r6 = inv_r2 * inv_r2 * inv_r2;
+    let inv_r8 = inv_r6 * inv_r2;
     let width = (sys.slater_a[i] * sys.slater_a[j]).sqrt();
     let x = width * r;
+
+    let c6_pair = (sys.c6[i] * sys.c6[j]).sqrt();
+    let c6 = opts.s6 * c6_pair;
+    let c8 = opts.s8 * 3.0 * c6_pair * sys.sqrt_q[i] * sys.sqrt_q[j];
+
+    if x > 42.0 {
+        let radial = 6.0 * c6 * inv_r6 * inv_r + 8.0 * c8 * inv_r8 * inv_r;
+        return (0.0, -(c6 * inv_r6 + c8 * inv_r8), radial);
+    }
 
     let amplitude = sys.rep_k[i] * sys.rep_k[j];
     let (s, ds_dx) = overlap(x);
     let mut radial = amplitude * ds_dx * width;
 
-    let c6_pair = (sys.c6[i] * sys.c6[j]).sqrt();
-    let c6 = opts.s6 * c6_pair;
-    let c8 = opts.s8 * 3.0 * c6_pair * sys.sqrt_q[i] * sys.sqrt_q[j];
-    let r6 = r2 * r2 * r2;
-    let r8 = r6 * r2;
     let (f6, df6) = tang_toennies(6, x);
     let (f8, df8) = tang_toennies(8, x);
-    radial -= (df6 * width - 6.0 * f6 / r) * c6 / r6 + (df8 * width - 8.0 * f8 / r) * c8 / r8;
-    (amplitude * s, -(f6 * c6 / r6 + f8 * c8 / r8), radial)
+    radial -= (df6 * width - 6.0 * f6 * inv_r) * c6 * inv_r6
+        + (df8 * width - 8.0 * f8 * inv_r) * c8 * inv_r8;
+    (amplitude * s, -(f6 * c6 * inv_r6 + f8 * c8 * inv_r8), radial)
 }
 
 /// Sum [`pair_energy`] over all pairs of different fragments, adding `dE/dR` to `grad`.
@@ -55,14 +63,19 @@ pub fn pair_terms(
     #[cfg(feature = "rayon")]
     if n >= 256 {
         use rayon::prelude::*;
-        let n_chunks = 16usize;
-        let step = n.div_ceil(n_chunks);
-        let ranges: Vec<(usize, usize)> = (0..n_chunks)
-            .filter_map(|c| {
-                let s = c * step;
-                (s < n).then_some((s, ((c + 1) * step).min(n)))
-            })
-            .collect();
+        let n_pairs = n * n.saturating_sub(1) / 2;
+        let target = n_pairs.div_ceil(16).max(1);
+        let mut ranges = Vec::with_capacity(16);
+        let mut r0 = 0usize;
+        let mut acc = 0usize;
+        for i in 0..n {
+            acc += n - 1 - i;
+            if acc >= target || i + 1 == n {
+                ranges.push((r0, i + 1));
+                r0 = i + 1;
+                acc = 0;
+            }
+        }
         let parts: Vec<(PairEnergies, Vec<[f64; 3]>)> = crate::run_in_rayon_pool(|| {
             ranges
                 .into_par_iter()

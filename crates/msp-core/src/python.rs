@@ -8,9 +8,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::microsolv::{self, MicrosolvOptions, Progress};
-use crate::model::{build_model, energy_forces, isolated_charges, total_dipole};
+use crate::model::{build_model_with_graph, energy_forces, isolated_charges, total_dipole};
 use crate::optimize::{Lbfgs, LbfgsOptions};
-use crate::shellff::ShellffModel;
+use crate::shellff::units::ANGSTROM_TO_BOHR;
+use crate::shellff::{GraphReference, ShellffModel};
 use crate::table_json::{typed_table_from_json, LoadedTable, DEFAULT_TABLE_JSON};
 use crate::topo::{assign_formal_charges, detect_fragments};
 
@@ -61,7 +62,7 @@ impl PyShellffTable {
         })
     }
 
-    /// The table shipped inside the extension (2026.12.1).
+    /// The table shipped inside the extension (2026.12.5).
     #[staticmethod]
     fn default() -> PyResult<Self> {
         Self::from_json(DEFAULT_TABLE_JSON)
@@ -182,22 +183,65 @@ impl PyShellffModel {
     }
 }
 
+fn parse_graph_reference(
+    graph_bonds: Option<&Bound<'_, PyAny>>,
+    graph_angles: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<GraphReference>> {
+    let has_bonds = graph_bonds.is_some_and(|x| !x.is_none());
+    let has_angles = graph_angles.is_some_and(|x| !x.is_none());
+    if !has_bonds && !has_angles {
+        return Ok(None);
+    }
+    let mut g = GraphReference::new();
+    if let Some(gb) = graph_bonds.filter(|x| !x.is_none()) {
+        let entries: Vec<(i64, i64, f64)> = gb
+            .extract()
+            .map_err(|_| verr("graph_bonds must be a sequence of (i, j, r0_angstrom) tuples"))?;
+        for (i, j, r0_ang) in entries {
+            let (Ok(iu), Ok(ju)) = (usize::try_from(i), usize::try_from(j)) else {
+                return Err(verr("graph_bonds indices must be >= 0"));
+            };
+            g.set_bond(iu, ju, r0_ang * ANGSTROM_TO_BOHR)
+                .map_err(verr)?;
+        }
+    }
+    if let Some(ga) = graph_angles.filter(|x| !x.is_none()) {
+        let entries: Vec<(i64, i64, i64, f64)> = ga
+            .extract()
+            .map_err(|_| verr("graph_angles must be a sequence of (i, j, k, theta0_rad) tuples"))?;
+        for (i, j, k, theta0_rad) in entries {
+            let (Ok(iu), Ok(ju), Ok(ku)) =
+                (usize::try_from(i), usize::try_from(j), usize::try_from(k))
+            else {
+                return Err(verr("graph_angles indices must be >= 0"));
+            };
+            g.set_angle(iu, ju, ku, theta0_rad).map_err(verr)?;
+        }
+    }
+    Ok((!g.is_empty()).then_some(g))
+}
+
 #[pymethods]
 impl PyShellffModel {
     #[new]
-    #[pyo3(signature = (table, z, pos, fragment_ids=None, formal_charges=None))]
+    #[pyo3(signature = (table, z, pos, fragment_ids=None, formal_charges=None, *, graph_bonds=None, graph_angles=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         table: &PyShellffTable,
         z: &Bound<'_, PyAny>,
         pos: PyArrayLike2<'_, f64, AllowTypeChange>,
         fragment_ids: Option<&Bound<'_, PyAny>>,
         formal_charges: Option<&Bound<'_, PyAny>>,
+        graph_bonds: Option<&Bound<'_, PyAny>>,
+        graph_angles: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let z = parse_z(z)?;
         let pos = points(&pos, Some(z.len()), "pos")?;
         let frag = parse_fragments(fragment_ids, &z, &pos)?;
         let qf = parse_formal(formal_charges, &z, &pos, &frag)?;
-        let inner = build_model(&table.inner, &z, &pos, &frag, &qf).map_err(verr)?;
+        let graph = parse_graph_reference(graph_bonds, graph_angles)?;
+        let inner =
+            build_model_with_graph(&table.inner, &z, &pos, &frag, &qf, graph.as_ref()).map_err(verr)?;
         Ok(Self {
             inner: Arc::new(inner),
             z,

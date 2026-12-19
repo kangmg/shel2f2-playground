@@ -407,7 +407,7 @@ pub fn max_covalent_valence(z: i32, hypervalent_halogen: bool) -> usize {
             }
         }
         8 => 3,
-        5 | 6 | 7 => 4,
+        5..=7 => 4,
         14 => 5,
         15 | 16 | 34 => 6,
         _ => 6,

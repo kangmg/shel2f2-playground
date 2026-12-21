@@ -231,11 +231,11 @@ class ShellffEngine(Engine):
         )
         return self
 
-    def compute(self, pos, cell=None) -> dict:
+    def compute(self, pos, cell=None, **eval_kwargs) -> dict:
         eff_cell = self.cell if cell is None else np.asarray(cell, dtype=np.float64).reshape(3, 3)
         pos_a = np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3)
         if eff_cell is not None:
-            r = self.model.eval(pos_a, cell=np.ascontiguousarray(eff_cell, dtype=np.float64))
+            r = self.model.eval(pos_a, cell=np.ascontiguousarray(eff_cell, dtype=np.float64), **eval_kwargs)
             return {
                 "energy": float(r["energy"]),
                 "forces": np.asarray(r["forces"], dtype=np.float64),
@@ -243,14 +243,16 @@ class ShellffEngine(Engine):
                 "stress": np.asarray(r["stress"], dtype=np.float64),
                 "charges": np.asarray(r["charges"], dtype=np.float64),
                 "induced_dipoles": np.asarray(r["dipoles"], dtype=np.float64) if r.get("dipoles") is not None else None,
+                "pcg_iters": int(r.get("pcg_iters", 0)),
             }
-        r = self.model.eval(pos_a)
+        r = self.model.eval(pos_a, **eval_kwargs)
         return {
             "energy": float(r["energy"]),
             "forces": np.asarray(r["forces"], dtype=np.float64),
             "charges": np.asarray(r["charges"], dtype=np.float64),
             "dipole": np.asarray(r["dipole"], dtype=np.float64),
             "induced_dipoles": np.asarray(r["dipoles"], dtype=np.float64) if r.get("dipoles") is not None else None,
+            "pcg_iters": int(r.get("pcg_iters", 0)),
         }
 
     def optimize(self, pos, fmax=0.05, max_steps=500, callback=None, cell=None):

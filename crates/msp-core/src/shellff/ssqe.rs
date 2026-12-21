@@ -12,8 +12,8 @@ use super::fast_large::{build_large_fast, LargeFastTable};
 use super::kernels::{erf_coulomb, overlap, slater_pair, slater_slater, switch};
 use super::linalg::{is_positive_definite, lu_solve, pcg};
 use super::params::{
-    check_positions, coincident_atoms, CoulombKernel, ShellOptions, ShellSystem, ShellffError,
-    Solver, ANGLE_FLUX_WIDTH, CHARGE_FLUX_WIDTH,
+    check_positions, coincident_atoms, CoulombKernel, FarFieldMode, ShellOptions, ShellSystem,
+    ShellffError, Solver, ANGLE_FLUX_WIDTH, CHARGE_FLUX_WIDTH,
 };
 
 /// Smoothing regularizer for local-frame symmetry axis `u_i = s_i / sqrt(|s_i|^2 + eps^2)`.
@@ -180,6 +180,125 @@ pub struct WarmGuess {
     pub n_atoms: usize,
     pub edge_p: Vec<(usize, usize, f64)>,
     pub mu: Vec<[f64; 3]>,
+}
+
+/// Ring buffer of recent [`WarmGuess`] solutions for multi-step MD warm-start extrapolation
+/// (Lagrange / Kolafa ASPC predictor for induced dipoles and covalent split charges).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AspcHistory {
+    /// Newest first (`frames[0]` is `t`, `frames[1]` is `t - dt`, ...), capped at 6 entries.
+    frames: std::collections::VecDeque<WarmGuess>,
+}
+
+impl AspcHistory {
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+    }
+
+    pub(crate) fn push(&mut self, guess: WarmGuess) {
+        if self.frames.front().is_some_and(|f| f.n_atoms != guess.n_atoms) {
+            self.frames.clear();
+        }
+        self.frames.push_front(guess);
+        while self.frames.len() > 6 {
+            self.frames.pop_back();
+        }
+    }
+
+    /// Predict the next `(edge_p, mu)` guess using `order` (`1` = previous step, `2..=6` = multi-step
+    /// extrapolation). When `damped == true` (for loose / truncated CG), uses Kolafa's Always-Stable
+    /// Predictor-Corrector (ASPC) coefficients; otherwise exact polynomial extrapolation.
+    pub(crate) fn predict(&self, order: usize, n_cov: usize, damped: bool) -> Option<WarmGuess> {
+        let latest = self.frames.front()?;
+        let k = order.clamp(1, 6).min(self.frames.len());
+        if k <= 1 {
+            return Some(latest.clone());
+        }
+        let coeffs: &[f64] = if damped {
+            match k {
+                2 => &[2.0, -1.0],
+                3 => &[2.5, -2.0, 0.5],
+                4 => &[2.8, -2.8, 1.2, -0.2],
+                5 => &[3.0, -3.428_571_428_571_428_4, 1.928_571_428_571_428_6, -0.571_428_571_428_571_4, 0.071_428_571_428_571_42],
+                _ => &[
+                    22.0 / 7.0,
+                    -55.0 / 14.0,
+                    55.0 / 21.0,
+                    -22.0 / 21.0,
+                    5.0 / 21.0,
+                    -1.0 / 42.0,
+                ],
+            }
+        } else {
+            match k {
+                2 => &[2.0, -1.0],
+                3 => &[3.0, -3.0, 1.0],
+                4 => &[4.0, -6.0, 4.0, -1.0],
+                5 => &[5.0, -10.0, 10.0, -5.0, 1.0],
+                _ => &[6.0, -15.0, 20.0, -15.0, 6.0, -1.0],
+            }
+        };
+        let n = latest.n_atoms;
+        let mut mu = vec![[0.0; 3]; n];
+        for (idx, &c) in coeffs.iter().enumerate() {
+            let fm = &self.frames[idx].mu;
+            if fm.len() != n {
+                return Some(latest.clone());
+            }
+            for i in 0..n {
+                mu[i][0] += c * fm[i][0];
+                mu[i][1] += c * fm[i][1];
+                mu[i][2] += c * fm[i][2];
+            }
+        }
+        let mut edge_p = latest.edge_p.clone();
+        let nc = n_cov.min(edge_p.len());
+        let cov_ok = (0..k).all(|idx| {
+            let fe = &self.frames[idx].edge_p;
+            fe.len() >= nc
+                && (0..nc).all(|b| fe[b].0 == edge_p[b].0 && fe[b].1 == edge_p[b].1)
+        });
+        if cov_ok {
+            for (b, slot) in edge_p.iter_mut().enumerate().take(nc) {
+                let mut acc = 0.0;
+                for (idx, &c) in coeffs.iter().enumerate() {
+                    acc += c * self.frames[idx].edge_p[b].2;
+                }
+                slot.2 = acc;
+            }
+        }
+        // Also extrapolate persistent intermolecular CT edges `(i, j)` present across all `k` frames
+        if edge_p.len() > nc {
+            let maps: Vec<HashMap<(usize, usize), f64>> = (1..k)
+                .map(|idx| {
+                    let fe = &self.frames[idx].edge_p;
+                    let start = nc.min(fe.len());
+                    fe[start..].iter().map(|&(i, j, p)| ((i, j), p)).collect()
+                })
+                .collect();
+            for slot in &mut edge_p[nc..] {
+                let key = (slot.0, slot.1);
+                let mut acc = coeffs[0] * slot.2;
+                let mut all_present = true;
+                for (m_idx, map) in maps.iter().enumerate() {
+                    if let Some(&p_old) = map.get(&key) {
+                        acc += coeffs[m_idx + 1] * p_old;
+                    } else {
+                        all_present = false;
+                        break;
+                    }
+                }
+                if all_present {
+                    slot.2 = acc;
+                }
+            }
+        }
+        Some(WarmGuess {
+            n_atoms: n,
+            edge_p,
+            mu,
+        })
+    }
 }
 
 /// Stationary point of the charge functional at one geometry.
@@ -1346,6 +1465,11 @@ fn solve_pcg(
     let mut mx = if table.large.is_some() && nd > 0 { vec![0.0; n] } else { Vec::new() };
     let mut my = if table.large.is_some() && nd > 0 { vec![0.0; n] } else { Vec::new() };
     let mut mz = if table.large.is_some() && nd > 0 { vec![0.0; n] } else { Vec::new() };
+    let max_it = if opts.tcg_steps > 0 {
+        opts.tcg_steps
+    } else {
+        opts.pcg_max_iter
+    };
     let outcome = pcg(
         |z, out| {
             let (u, mu) = z.split_at(ne);
@@ -1364,9 +1488,9 @@ fn solve_pcg(
         &rhs,
         &mut x,
         opts.pcg_tol,
-        opts.pcg_max_iter,
+        max_it,
     );
-    if !outcome.converged {
+    if !outcome.converged && opts.tcg_steps == 0 {
         return None;
     }
     let mut dq = vec![0.0; n];
@@ -1405,9 +1529,11 @@ pub fn solve_with_warm(
     let try_pcg = match opts.solver {
         Solver::Dense => false,
         Solver::Pcg => true,
-        Solver::Auto => unknowns > opts.dense_max_unknowns,
+        Solver::Auto => unknowns > opts.dense_max_unknowns || opts.far_field != FarFieldMode::Exact,
     };
-    let use_large = n >= 512 && try_pcg && opts.kernel == CoulombKernel::Slater;
+    let use_large = (n >= 512 || opts.far_field != FarFieldMode::Exact)
+        && try_pcg
+        && opts.kernel == CoulombKernel::Slater;
     let mut table = if use_large {
         build_pairs_large(sys, pos, opts)?
     } else {

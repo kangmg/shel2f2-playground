@@ -295,3 +295,95 @@ def test_pbc_edge_cases_skewed_valence_optimize_and_ase_isomer_reuse():
     assert abs(e_reused - a_dme_fresh.get_potential_energy()) < 1e-12
 
 
+def test_linear_scaling_spme_fmm_cutoff_and_aspc_md():
+    """Verify opt-in SPME (PBC), FMM/Cutoff (non-periodic), and ASPC MD warm-start acceleration
+    while confirming default exact modes remain unchanged."""
+    from microsolvation_playground.engines.shellff import ShellffEngine
+
+    # Build a 27-water droplet/box (81 atoms) with realistic O-H geometry
+    oh1 = np.array([0.957, 0.0, 0.0])
+    oh2 = np.array([-0.240, 0.927, 0.0])
+    z_list, p_list = [], []
+    rng = np.random.default_rng(42)
+    spacing = 3.1
+    for ix in range(3):
+        for iy in range(3):
+            for iz in range(3):
+                c = np.array([ix * spacing + 0.5, iy * spacing + 0.5, iz * spacing + 0.5])
+                c += rng.uniform(-0.15, 0.15, 3)
+                # Random small rotation
+                ang = rng.uniform(0.0, 2.0 * np.pi)
+                ca, sa = np.cos(ang), np.sin(ang)
+                rot = np.array([[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]])
+                z_list.extend([8, 1, 1])
+                p_list.extend([c, c + rot @ oh1, c + rot @ oh2])
+    z = np.array(z_list, dtype=np.int64)
+    pos = np.array(p_list, dtype=np.float64)
+    cell = np.array([[9.3, 0.4, 0.0], [0.0, 9.3, 0.3], [0.2, 0.0, 9.3]], dtype=np.float64)
+
+    # 1. Non-periodic FMM & Wolf Cutoff vs Exact
+    eng = ShellffEngine().setup(z, pos, charge=0)
+    r_ex = eng.compute(pos)
+    r_fmm = eng.compute(pos, far_field="fmm", fmm_theta=0.30, fmm_leaf_size=16)
+    assert abs(r_ex["energy"] - r_fmm["energy"]) < 1e-3, f"FMM dE={abs(r_ex['energy'] - r_fmm['energy'])}"
+    f_err_fmm = float(np.max(np.abs(r_ex["forces"] - r_fmm["forces"])))
+    assert f_err_fmm < 1e-3, f"FMM max dF={f_err_fmm}"
+
+    r_cut = eng.compute(pos, far_field="cutoff", cutoff_rcut=12.0, cutoff_alpha=0.18)
+    assert np.isfinite(r_cut["energy"]) and np.all(np.isfinite(r_cut["forces"]))
+    assert abs(r_ex["energy"] - r_cut["energy"]) < 0.5
+
+    # 2. PBC SPME vs Direct Ewald on triclinic 81-atom water box (energy, forces, virial)
+    eng_pbc = ShellffEngine().setup(z, pos, charge=0, cell=cell)
+    r_dir = eng_pbc.compute(pos, r_cut_ewald=6.5, r_cut_disp=8.0, ewald_tol=1e-8)
+    r_spme = eng_pbc.compute(
+        pos,
+        pbc_method="spme",
+        r_cut_ewald=6.5,
+        r_cut_disp=8.0,
+        ewald_tol=1e-8,
+        spme_grid_spacing=0.45,
+        spme_order=6,
+    )
+    assert abs(r_dir["energy"] - r_spme["energy"]) < 5e-4, f"SPME dE={abs(r_dir['energy'] - r_spme['energy'])}"
+    assert float(np.max(np.abs(r_dir["forces"] - r_spme["forces"]))) < 2e-3
+    assert float(np.max(np.abs(r_dir["virial"] - r_spme["virial"]))) < 5e-3
+
+    # 3. ASPC warm-start (order=4) cuts PCG iterations cleanly in NVE MD while conserving energy
+    masses = np.where(z == 8, 15.999, 1.008)
+    # 1 eV / (amu * A^2) -> A / fs^2 conversion factor
+    e_conv = 9.648533212e-3
+    dt = 0.5  # fs
+
+    def run_nve(warm_order: int):
+        eng.model.reset_warm_start()
+        p = pos.copy()
+        v = np.zeros_like(p)
+        r0 = eng.compute(p, warm_start_order=warm_order, pcg_tol=1e-11)
+        f = r0["forces"]
+        etots = []
+        iters = []
+        for _ in range(12):
+            v += 0.5 * dt * (f / masses[:, None]) * e_conv
+            p += dt * v
+            r = eng.compute(p, warm_start_order=warm_order, pcg_tol=1e-11)
+            f = r["forces"]
+            v += 0.5 * dt * (f / masses[:, None]) * e_conv
+            ke = 0.5 * float(np.sum(masses[:, None] * v * v)) / e_conv
+            etots.append(r["energy"] + ke)
+            iters.append(r["pcg_iters"])
+        return np.array(etots), iters
+
+    et1, it1 = run_nve(1)
+    et4, it4 = run_nve(4)
+    # ASPC order=4 must strictly reduce average steady-state PCG iterations (steps 5..12)
+    avg1 = float(np.mean(it1[4:]))
+    avg4 = float(np.mean(it4[4:]))
+    assert avg4 < avg1, f"expected ASPC(4) iters ({avg4:.1f}) < order-1 ({avg1:.1f})"
+    # Exact NVE conservation (< 0.1 meV/atom) and identical trajectory energy to order-1
+    std4_mev = float(np.std(et4)) * 1000.0 / len(z)
+    assert std4_mev < 0.1, f"ASPC NVE Etot std too high: {std4_mev:.4f} meV/atom"
+    assert float(np.max(np.abs(et1 - et4))) < 1e-6
+
+
+

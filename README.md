@@ -109,6 +109,8 @@ so energies match the microsolvation run.
 
 ## ShellFF `2026.12.6` ("NA-ShellFF") Benchmarks, Single-PES Consistency & Scaling
 
+> **Full User Guide & API Reference**: See [docs/shellff_guide.md](docs/shellff_guide.md) for zero-topology quick-start examples, ASE `Calculator` usage, 3D PBC (`Direct` / `SPME`), large-system `FMM` & `Wolf Cutoff` selection, MD `ASPC`/`TCG` presets, complete keyword option tables, and scope/limitations.
+
 ### Training Provenance & Honest Audit
 
 - **Clean Immutable Release (`2026.12.6`, `NA-ShellFF`)**: Fitted from `2026.12.5` on the `520`-species `train` split of `2026.12.20-orbmol-v8` (`102,066` `OrbMol v2` frames — including `openconf` neutral organic conformer ensembles & 30° torsion scans across 245 benchmark-disjoint organics, neutral/ionic clusters & $\sigma$-hole scans + `293` monomer Hessians — plus **ORCA 6.1.1 $\omega\text{B97M-V/def2-TZVPD}$** static dipoles and analytical CPHF $3\times 3$ polarizability tensors on all `469` neutral training monomers; exact `34` species / `11,264` frames held out in `holdout` with `0` dipole/polarizability labels) in two differentiable JAX L-BFGS-B stages (Stage 1: `2,984` `shellff-typing-3` physics parameters, `65` iters; Stage 2: joint table + `22,704`-weight 3-layer $d=32$ 2D-Graph MPNN, `345` iters with `gnn_l2 = 22.0`, static dipoles supervised strictly on exact ORCA DFT monomers (`1,407` components), `d_log_a`/`d_log_rep_k`/`w_bflux` pinned to `0`, unlocked `d_log_alpha` supervised by 4,221 DFT polarizability tensor components, invariant-graph GNN masking on water `Ow`/`Hw` and monatomic ions `deg == 0`, and hydrocarbon `C3-C3` torsion residuals masked) with **zero post-optimiser manual overrides** (`post_optimiser_overrides = []`, real release gate PASSED on all 11 checks against `2026.12.5`: holdout inter-E `1.066 → 0.917 kcal/mol`, intra-E `2.232 → 1.478 kcal/mol`, intra-F `0.1431 → 0.1142 eV/Å`, charge `0.0327 → 0.0244 e`, train DFT dipole `0.0516 → 0.0301 e·Å`).
@@ -160,6 +162,27 @@ so energies match the microsolvation run.
 | UMA-S-1.2.1 omol (RTX 3080) | `103.3 ms` | `101.1 ms` | `160.5 ms` | `441.0 ms` | N/A (OOM 12 GB) | N/A (OOM 12 GB) |
 
 ![ShellFF 2026.12.6 Fair 10-Potential Benchmark Overview](docs/assets/shellff_2026_12_6_fair_benchmark.png)
+
+### 4. Opt-In Linear / Quasi-Linear Scaling (PBC SPME, Non-Periodic FMM & Wolf Cutoff) & MD ASPC Acceleration
+
+*(Default modes — Exact all-pairs non-periodic & Direct Ewald PBC, `warm_start_order=1`, `pcg_tol=1e-12`, `tcg_steps=0` — remain **100% unchanged**. All accelerated modes are pure Rust with zero new Cargo dependencies and opt-in per `compute()` / `eval()` call; benchmarked with `runs/benchmarks/fair_benchmark/linear_scaling_bench.py` on **4 CPU Rayon threads**.)*
+
+- **3D PBC `pbc_method="spme"` ($O(N \log N)$)**: Pure-Rust mixed-radix 3D FFT + order-4/6 cardinal B-spline SPME (charges, dipoles, permanent quadrupoles, exact analytical forces & triclinic virial) + $O(N)$ triclinic periodic 3D cell-list. Beats Direct Ewald above ~500 atoms: **`361.8 ms` vs `1,549.2 ms` (`4.28×` faster) at `3,000` atoms** and **`785.1 ms` at `6,084` atoms** (`O(N^0.84)` vs `O(N^1.60)`), with **`0.0029 meV/atom` energy** and **`0.00008 eV/Å` max force** parity vs Direct Ewald.
+- **Non-Periodic `far_field="fmm"` ($O(N)$) & `far_field="cutoff"` ($O(N)$)**: Algebraically symmetric Dual-Tree Cartesian FMM (`P=6`, exact P2P near-field) scales as `O(N^0.74)` (`1,507 ms` at `6,000` atoms, **`2,349 ms` vs `4,038 ms` (`1.72×` faster) at `10,002` atoms**, `dE = 0.30 meV/atom`, `max dF = 0.0030 eV/Å`); opt-in Wolf/DSF spherical cutoff (`r_cut=12 Å`) scales as `O(N^1.19)` (**`1,117 ms` at `10,002` atoms, `3.62×` faster**).
+- **MD Acceleration (`warm_start_order=4`, `pcg_tol=1e-9`, `tcg_steps=3`)**: Multi-step Lagrange / Kolafa ASPC extrapolation across dipoles + covalent & intermolecular CT edges cuts steady-state PCG iterations by **2.1–2.4×** at `pcg_tol=1e-9` (exact NVE conservation) and **6.7–8.0× (`3.0` iters)** with `tcg_steps=3` (**`1.49–1.99×` wall-clock MD speedup**, `NVE σ(Etot) = 0.08–0.18 meV/atom`, PBC bulk water drift `-0.360` vs `-0.361 meV/at/ps` converged).
+
+```python
+eng = ShellffEngine().setup(z, pos, charge=0, cell=cell)
+# 1) O(N log N) 3D PBC SPME
+res = eng.compute(pos, pbc_method="spme", spme_grid_spacing=0.65, spme_order=6)
+# 2) O(N) non-periodic FMM or Wolf cutoff (when cell=None)
+res = eng.compute(pos, far_field="fmm", fmm_theta=0.45, fmm_leaf_size=24)
+res = eng.compute(pos, far_field="cutoff", cutoff_rcut=12.0, cutoff_alpha=0.18)
+# 3) MD ASPC + optional TCG (call eng.model.reset_warm_start() between trajectories)
+res = eng.compute(pos, warm_start_order=4, pcg_tol=1e-9)   # or tcg_steps=3
+```
+
+![ShellFF 2026.12.6 Linear Scaling (FMM, Wolf Cutoff, PBC SPME) & MD ASPC Acceleration](docs/assets/shellff_2026_12_6_linear_scaling.png)
 
 ![ShellFF Rust Core Speedup & 3,002-Atom Scaling](docs/assets/shellff_2026_12_5_scaling.png)
 

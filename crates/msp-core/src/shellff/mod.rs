@@ -10,6 +10,7 @@
 //! Angstrom / eV. The module does not depend on the rest of the crate.
 
 mod fast_large;
+mod fmm;
 pub mod gnn;
 pub mod graphref;
 pub mod intra;
@@ -20,6 +21,7 @@ pub mod params;
 pub mod pbc;
 pub mod provisional;
 pub mod reference;
+mod spme;
 pub mod ssqe;
 pub mod topo;
 pub mod topology;
@@ -35,9 +37,10 @@ mod tests_intra;
 pub use gnn::{GraphResiduals, MpnnLayer, NeuralParamModel};
 pub use graphref::{GraphReference, RefGeom};
 pub use intra::{IntraEnergies, IntraOptions, IntraParams};
-pub use params::{Bond, CoulombKernel, ShellOptions, ShellSystem, ShellffError, Solver};
+pub use params::{Bond, CoulombKernel, FarFieldMode, ShellOptions, ShellSystem, ShellffError, Solver};
 pub use pbc::{
-    detect_fragments_pbc, eval_model_pbc, unwrap_positions_pbc, Cell, PbcOptions, ShellffPbcResult,
+    detect_fragments_pbc, eval_model_pbc, unwrap_positions_pbc, Cell, PbcOptions, PbcRecipMethod,
+    ShellffPbcResult,
 };
 pub use provisional::{ParameterTable, TypeParams};
 pub use reference::IsolatedReference;
@@ -306,9 +309,9 @@ pub struct ShellffModel {
     pub ref_charges: Vec<f64>,
     /// Atom type names when the model was built from a universal [`TypedTable`].
     pub atom_types: Option<Vec<&'static str>>,
-    /// Compact PCG warm-start cache (`O(N + E)`); speeds up sequential MD / optimisation steps
-    /// without blocking concurrent batch evaluations (`try_lock`).
-    warm: std::sync::Mutex<Option<WarmGuess>>,
+    /// Compact PCG / ASPC warm-start history (`O(k * (N + E))`); speeds up sequential MD /
+    /// optimisation steps without blocking concurrent batch evaluations (`try_lock`).
+    warm: std::sync::Mutex<ssqe::AspcHistory>,
     /// Pre-built per-fragment subsystems cached once at setup for fast `isolated_reference`.
     cached_frags: Vec<reference::CachedFragment>,
     /// Per-fragment PCG warm-start cache for multi-fragment systems with large `1-5+` fragments.
@@ -324,7 +327,7 @@ impl Clone for ShellffModel {
             bonds: self.bonds.clone(),
             ref_charges: self.ref_charges.clone(),
             atom_types: self.atom_types.clone(),
-            warm: std::sync::Mutex::new(None),
+            warm: std::sync::Mutex::new(ssqe::AspcHistory::default()),
             cached_frags: self.cached_frags.clone(),
             frag_warms: std::sync::Mutex::new(vec![None; self.cached_frags.len()]),
         }
@@ -521,7 +524,7 @@ impl ShellffModel {
             bonds: built.bonds,
             ref_charges: built.ref_charges,
             atom_types,
-            warm: std::sync::Mutex::new(None),
+            warm: std::sync::Mutex::new(ssqe::AspcHistory::default()),
             cached_frags,
             frag_warms: std::sync::Mutex::new(vec![None; n_frags]),
         };
@@ -611,6 +614,17 @@ impl ShellffModel {
         use_frag_warms: bool,
         need_iso_grad: bool,
     ) -> Result<AtomicEvaluation, ShellffError> {
+        self.eval_atomic_warm_with_opts(pos, &self.options, guess, use_frag_warms, need_iso_grad)
+    }
+
+    fn eval_atomic_warm_with_opts(
+        &self,
+        pos: &[[f64; 3]],
+        opts: &ShellOptions,
+        guess: Option<&WarmGuess>,
+        use_frag_warms: bool,
+        need_iso_grad: bool,
+    ) -> Result<AtomicEvaluation, ShellffError> {
         let mut local_warms = if use_frag_warms && self.cached_frags.len() > 1 {
             self.frag_warms.try_lock().ok().map(|g| g.clone())
         } else {
@@ -621,7 +635,7 @@ impl ShellffModel {
             &self.system,
             Some(&self.cached_frags),
             pos,
-            &self.options,
+            opts,
             guess,
             local_warms.as_deref_mut(),
             eff_iso_grad,
@@ -639,7 +653,7 @@ impl ShellffModel {
             intra: IntraEnergies::default(),
         };
         if let Some(params) = &self.intra {
-            let mut e = params.evaluate(&self.system, pos, &self.options, &mut gradient);
+            let mut e = params.evaluate(&self.system, pos, opts, &mut gradient);
             // Intramolecular electrostatics: the isolated-fragment functional (already
             // solved for the interaction energy) minus the excluded reference-charge pairs.
             e.electrostatic += out.isolated.energy - params.es_offset;
@@ -660,31 +674,55 @@ impl ShellffModel {
         })
     }
 
+    /// Clear any cached PCG / ASPC warm-start history (useful when jumping to an unrelated geometry).
+    pub fn reset_warm_start(&self) {
+        if let Ok(mut guard) = self.warm.try_lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.frag_warms.try_lock() {
+            for slot in guard.iter_mut() {
+                *slot = None;
+            }
+        }
+    }
+
     /// Energy, forces, charges, induced dipoles and energy terms at `pos_ang` (Angstrom).
     pub fn eval(&self, pos_ang: &[[f64; 3]]) -> Result<ShellffResult, ShellffError> {
+        self.eval_with_options(pos_ang, self.options)
+    }
+
+    /// Non-periodic evaluation with explicit [`ShellOptions`] override (e.g. `FarFieldMode::Fmm`,
+    /// `FarFieldMode::Cutoff`, `warm_start_order`, `pcg_tol`, `tcg_steps`) without rebuilding the model.
+    pub fn eval_with_options(
+        &self,
+        pos_ang: &[[f64; 3]],
+        opts: ShellOptions,
+    ) -> Result<ShellffResult, ShellffError> {
         let pos: Vec<[f64; 3]> = pos_ang
             .iter()
             .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
             .collect();
-        let unknowns = if self.options.dipoles {
+        let unknowns = if opts.dipoles {
             4 * self.system.n_atoms()
         } else {
             self.system.n_atoms()
         };
-        let uses_pcg = matches!(self.options.solver, Solver::Pcg)
-            || (matches!(self.options.solver, Solver::Auto)
-                && unknowns > self.options.dense_max_unknowns);
+        let uses_pcg = matches!(opts.solver, Solver::Pcg)
+            || (matches!(opts.solver, Solver::Auto)
+                && (unknowns > opts.dense_max_unknowns || opts.far_field != FarFieldMode::Exact));
         let guess = if uses_pcg {
-            self.warm.try_lock().ok().and_then(|g| g.clone())
+            self.warm.try_lock().ok().and_then(|g| {
+                g.predict(opts.warm_start_order, self.system.bonds.len(), opts.tcg_steps > 0)
+            })
         } else {
             None
         };
-        let out = self.eval_atomic_warm(&pos, guess.as_ref(), true, false)?;
+        let out = self.eval_atomic_warm_with_opts(&pos, &opts, guess.as_ref(), true, false)?;
         let force_scale = -HARTREE_TO_EV * ANGSTROM_TO_BOHR;
         let solution = out.interaction.solution;
         if uses_pcg && !solution.stats.dense {
             if let Ok(mut slot) = self.warm.try_lock() {
-                *slot = Some(solution.warm_guess());
+                slot.push(solution.warm_guess());
             }
         }
         Ok(ShellffResult {
@@ -703,6 +741,17 @@ impl ShellffModel {
             terms: out.terms.scaled(HARTREE_TO_EV),
             stats: solution.stats,
         })
+    }
+
+    /// Periodic evaluation with explicit [`PbcOptions`] and [`ShellOptions`] override (e.g. SPME + ASPC).
+    pub fn eval_pbc_with_shell_options(
+        &self,
+        pos_ang: &[[f64; 3]],
+        cell_ang: &[[f64; 3]; 3],
+        pbc_opts: PbcOptions,
+        shell_opts: ShellOptions,
+    ) -> Result<ShellffPbcResult, ShellffError> {
+        pbc::eval_model_pbc_with_shell_options(self, pos_ang, cell_ang, pbc_opts, shell_opts)
     }
 
     /// Energy, forces, virial, stress, charges, and total dipoles under 3D Periodic Boundary

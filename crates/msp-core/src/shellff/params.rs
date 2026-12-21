@@ -50,6 +50,18 @@ pub enum CoulombKernel {
     Erf,
 }
 
+/// Non-periodic far-field electrostatics evaluation algorithm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FarFieldMode {
+    /// Exact all-pairs bare Coulomb / dipole / quadrupole far-field (default).
+    Exact,
+    /// Algebraically symmetric `O(N)` Cartesian Fast Multipole Method (`P = 6` octree).
+    /// `theta` controls multipole acceptance (recommended `0.45..0.60`), `leaf_size` max atoms per leaf (`32`).
+    Fmm { theta: f64, leaf_size: usize },
+    /// `O(N)` Wolf/damped spherical cutoff (`r_cut` in bohr, `alpha` damping in bohr^-1, e.g. `22.0, 0.14`).
+    Cutoff { r_cut: f64, alpha: f64 },
+}
+
 /// Linear solver for the stationarity equations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Solver {
@@ -184,6 +196,13 @@ pub struct ShellOptions {
     /// Relative residual tolerance and iteration cap of the PCG solver.
     pub pcg_tol: f64,
     pub pcg_max_iter: usize,
+    /// Non-periodic far-field electrostatics algorithm (`Exact` default, or opt-in `Fmm` / `Cutoff`).
+    pub far_field: FarFieldMode,
+    /// History order for MD warm-start extrapolation (`1` = standard previous-step warm-start,
+    /// `2..=6` = Kolafa Always-Stable Predictor-Corrector ASPC reducing PCG iterations ~3-5x).
+    pub warm_start_order: usize,
+    /// Optional fixed-step Truncated Conjugate Gradient cap (`0` = full PCG convergence to `pcg_tol`).
+    pub tcg_steps: usize,
     /// Global dispersion scales.
     pub s6: f64,
     pub s8: f64,
@@ -208,6 +227,9 @@ impl Default for ShellOptions {
             check_definite: true,
             pcg_tol: 1.0e-12,
             pcg_max_iter: 4000,
+            far_field: FarFieldMode::Exact,
+            warm_start_order: 1,
+            tcg_steps: 0,
             s6: 1.0,
             s8: 1.0,
             min_ct_gap: 12.0 * EV_TO_HARTREE,

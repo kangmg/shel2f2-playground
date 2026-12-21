@@ -5,9 +5,11 @@
 //! while maintaining exact `< 1e-11 Eh` numerical parity with the dense pair-table path.
 
 use std::collections::HashMap;
+use std::f64::consts::{FRAC_2_SQRT_PI, PI};
 
-use super::kernels::{slater_pair, slater_slater, thole};
-use super::params::{coincident_atoms, ShellOptions, ShellSystem, ShellffError};
+use super::fmm::FmmTree;
+use super::kernels::{erfc, slater_pair, slater_slater, thole};
+use super::params::{coincident_atoms, FarFieldMode, ShellOptions, ShellSystem, ShellffError};
 
 /// One short-range or non-unit-`pol_w` pair storing ONLY deltas relative to the bare far-field
 /// kernel (`1/r`, `1/r^3`, `3/r^5`, `15/r^7`, `pol_w = 1.0`).
@@ -38,7 +40,7 @@ pub(crate) struct SrPair {
     pub t7: f64,
 }
 
-/// Compact `O(N)` SoA coordinates + `O(N)` short-range delta list.
+/// Compact `O(N)` SoA coordinates + `O(N)` short-range delta list + optional `O(N)` FMM/Cutoff backend.
 #[derive(Clone, Debug)]
 pub(crate) struct LargeFastTable {
     pub n: usize,
@@ -49,6 +51,31 @@ pub(crate) struct LargeFastTable {
     pub sr: Vec<SrPair>,
     /// Quick lookup `(min(i,j), max(i,j)) -> index in sr` for covalent bonds & short-range edges.
     pub sr_map: HashMap<(usize, usize), usize>,
+    /// Optional `O(N)` symmetric Cartesian FMM octree (`FarFieldMode::Fmm`).
+    pub fmm: Option<FmmTree>,
+    /// Optional Wolf/DSF spherical cutoff self-terms `(self_q, self_mu)` (`FarFieldMode::Cutoff`).
+    /// When `Some`, `self.sr` contains all pairs within `r_cut` and no far-field bare loop is run.
+    pub wolf_self: Option<(f64, f64)>,
+}
+
+#[inline]
+fn wolf_b0123(r: f64, alpha: f64) -> [f64; 4] {
+    let inv_r = 1.0 / r;
+    let inv_r2 = inv_r * inv_r;
+    if alpha <= 0.0 {
+        let t3 = inv_r2 * inv_r;
+        let t5 = 3.0 * t3 * inv_r2;
+        let t7 = 5.0 * t5 * inv_r2;
+        return [inv_r, t3, t5, t7];
+    }
+    let ar = alpha * r;
+    let a2 = alpha * alpha;
+    let g = FRAC_2_SQRT_PI * alpha * (-ar * ar).exp();
+    let b0 = erfc(ar) * inv_r;
+    let b1 = (b0 + g) * inv_r2;
+    let b2 = (3.0 * b1 + 2.0 * a2 * g) * inv_r2;
+    let b3 = (5.0 * b2 + 4.0 * a2 * a2 * g) * inv_r2;
+    [b0, b1, b2, b3]
 }
 
 #[inline]
@@ -76,7 +103,28 @@ pub(crate) fn build_large_fast(
     } else {
         0.0
     };
-    let r_sr = r_slater.max(r_thole).max(opts.r_off);
+    let cutoff_cfg = match opts.far_field {
+        FarFieldMode::Cutoff { r_cut, alpha } => {
+            if !(r_cut.is_finite() && r_cut > 0.0) {
+                return Err(ShellffError::InvalidInput("cutoff r_cut must be finite and > 0".into()));
+            }
+            if !(alpha.is_finite() && alpha >= 0.0) {
+                return Err(ShellffError::InvalidInput("cutoff alpha must be finite and >= 0".into()));
+            }
+            Some((r_cut, alpha))
+        }
+        FarFieldMode::Fmm { theta, .. } => {
+            if !(theta.is_finite() && theta > 0.0 && theta < 1.0) {
+                return Err(ShellffError::InvalidInput("fmm theta must be finite and in (0, 1)".into()));
+            }
+            None
+        }
+        FarFieldMode::Exact => None,
+    };
+    let r_sr = match cutoff_cfg {
+        Some((r_cut, _)) => r_slater.max(r_thole).max(opts.r_off).max(r_cut),
+        None => r_slater.max(r_thole).max(opts.r_off),
+    };
     let r_sr2 = r_sr * r_sr;
     let inv_cell = 1.0 / r_sr.max(1.0);
     let inv_alpha: Vec<f64> = sys.alpha.iter().map(|&a| 1.0 / a).collect();
@@ -217,8 +265,8 @@ pub(crate) fn build_large_fast(
         };
         let thole_far = !need_thole || x_thole > 38.0;
         // Skip storing pairs whose short-range Slater/Thole deltas are identically zero to f64 precision
-        // and that are outside CT cutoff with unit pol_w.
-        if slater_far && thole_far && pol_w == 1.0 && inter && r >= opts.r_off {
+        // and that are outside CT cutoff with unit pol_w (unless Wolf cutoff mode stores all pairs < r_cut).
+        if cutoff_cfg.is_none() && slater_far && thole_far && pol_w == 1.0 && inter && r >= opts.r_off {
             return Ok(None);
         }
         let inv_r = 1.0 / r;
@@ -260,6 +308,42 @@ pub(crate) fn build_large_fast(
         } else {
             (0.0, 0.0, 0.0)
         };
+        let (dcoul_out, d_dcoul_out, dt3_out, dt3c_out, dt5_out, dt5c_out, dt7_out, t3_s, t5_s, t7_s) =
+            if let Some((_, alpha)) = cutoff_cfg {
+                let [b0, b1, b2, b3] = wolf_b0123(r, alpha);
+                let c_w = b0 + (coul - inv_r);
+                let dc_w = -r * b1 + (dcoul_dr + inv_r2);
+                let (tw3, tw5, tw7) = if need_thole {
+                    (b1 + (t3 - bare_t3), b2 + (t5 - bare_t5), b3 + (t7 - bare_t7))
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                (
+                    c_w,
+                    dc_w,
+                    tw3,
+                    pol_w * tw3,
+                    tw5,
+                    pol_w * tw5,
+                    tw7,
+                    tw3,
+                    tw5,
+                    tw7,
+                )
+            } else {
+                (
+                    coul - inv_r,
+                    dcoul_dr + inv_r2,
+                    t3 - bare_t3,
+                    pol_w * t3 - bare_t3,
+                    t5 - bare_t5,
+                    pol_w * t5 - bare_t5,
+                    t7 - bare_t7,
+                    t3,
+                    t5,
+                    t7,
+                )
+            };
         Ok(Some((
             SrPair {
                 i: i as u32,
@@ -269,19 +353,19 @@ pub(crate) fn build_large_fast(
                 d,
                 r,
                 coul,
-                dcoul: coul - inv_r,
-                d_dcoul_dr: dcoul_dr + inv_r2,
+                dcoul: dcoul_out,
+                d_dcoul_dr: d_dcoul_out,
                 dpen_i,
                 dpen_j,
                 dcore,
-                dt3: t3 - bare_t3,
-                dt3c: pol_w * t3 - bare_t3,
-                dt5: t5 - bare_t5,
-                dt5c: pol_w * t5 - bare_t5,
-                dt7: t7 - bare_t7,
-                t3,
-                t5,
-                t7,
+                dt3: dt3_out,
+                dt3c: dt3c_out,
+                dt5: dt5_out,
+                dt5c: dt5c_out,
+                dt7: dt7_out,
+                t3: t3_s,
+                t5: t5_s,
+                t7: t7_s,
             },
             pi_c,
             pj_c,
@@ -358,6 +442,15 @@ pub(crate) fn build_large_fast(
             sr_map.insert((i, j), idx);
         }
     }
+    let fmm = match opts.far_field {
+        FarFieldMode::Fmm { theta, leaf_size } => Some(FmmTree::build(&px, &py, &pz, theta, leaf_size)),
+        _ => None,
+    };
+    let wolf_self = cutoff_cfg.map(|(_, alpha)| {
+        let sq = FRAC_2_SQRT_PI * alpha;
+        let sm = (4.0 / 3.0) * alpha * alpha * alpha / PI.sqrt();
+        (sq, sm)
+    });
     Ok((
         LargeFastTable {
             n,
@@ -367,6 +460,8 @@ pub(crate) fn build_large_fast(
             inv_alpha,
             sr,
             sr_map,
+            fmm,
+            wolf_self,
         },
         phi_core,
         e_core,
@@ -374,48 +469,59 @@ pub(crate) fn build_large_fast(
 }
 
 impl LargeFastTable {
-    /// `out = A q` using L2-cache-resident SoA bare `1/r` + `O(N)` `sr` delta correction.
+    /// `out = A q` using L2-cache-resident SoA bare `1/r` (or FMM/Cutoff) + `O(N)` `sr` delta correction.
     pub(crate) fn hardness(&self, sys: &ShellSystem, q: &[f64], out: &mut [f64]) {
         let n = self.n;
         let (px, py, pz) = (&self.px, &self.py, &self.pz);
-        #[cfg(feature = "rayon")]
-        {
-            use rayon::prelude::*;
-            crate::run_in_rayon_pool(|| {
-                out.par_iter_mut().enumerate().for_each(|(i, oi)| {
+        if let Some(ref tree) = self.fmm {
+            tree.eval_coupled_bare(q, None, out, None);
+            for i in 0..n {
+                out[i] += sys.eta[i] * q[i];
+            }
+        } else if let Some((self_q, _)) = self.wolf_self {
+            for i in 0..n {
+                out[i] = (sys.eta[i] - self_q) * q[i];
+            }
+        } else {
+            #[cfg(feature = "rayon")]
+            {
+                use rayon::prelude::*;
+                crate::run_in_rayon_pool(|| {
+                    out.par_iter_mut().enumerate().for_each(|(i, oi)| {
+                        let (xi, yi, zi) = (px[i], py[i], pz[i]);
+                        let mut acc = sys.eta[i] * q[i];
+                        for j in 0..i {
+                            let dx = xi - px[j];
+                            let dy = yi - py[j];
+                            let dz = zi - pz[j];
+                            acc += q[j] / (dx * dx + dy * dy + dz * dz).sqrt();
+                        }
+                        for j in (i + 1)..n {
+                            let dx = xi - px[j];
+                            let dy = yi - py[j];
+                            let dz = zi - pz[j];
+                            acc += q[j] / (dx * dx + dy * dy + dz * dz).sqrt();
+                        }
+                        *oi = acc;
+                    });
+                });
+            }
+            #[cfg(not(feature = "rayon"))]
+            {
+                for i in 0..n {
                     let (xi, yi, zi) = (px[i], py[i], pz[i]);
                     let mut acc = sys.eta[i] * q[i];
-                    for j in 0..i {
+                    for j in 0..n {
+                        if i == j {
+                            continue;
+                        }
                         let dx = xi - px[j];
                         let dy = yi - py[j];
                         let dz = zi - pz[j];
                         acc += q[j] / (dx * dx + dy * dy + dz * dz).sqrt();
                     }
-                    for j in (i + 1)..n {
-                        let dx = xi - px[j];
-                        let dy = yi - py[j];
-                        let dz = zi - pz[j];
-                        acc += q[j] / (dx * dx + dy * dy + dz * dz).sqrt();
-                    }
-                    *oi = acc;
-                });
-            });
-        }
-        #[cfg(not(feature = "rayon"))]
-        {
-            for i in 0..n {
-                let (xi, yi, zi) = (px[i], py[i], pz[i]);
-                let mut acc = sys.eta[i] * q[i];
-                for j in 0..n {
-                    if i == j {
-                        continue;
-                    }
-                    let dx = xi - px[j];
-                    let dy = yi - py[j];
-                    let dz = zi - pz[j];
-                    acc += q[j] / (dx * dx + dy * dy + dz * dz).sqrt();
+                    out[i] = acc;
                 }
-                out[i] = acc;
             }
         }
         for p in &self.sr {
@@ -429,6 +535,15 @@ impl LargeFastTable {
     pub(crate) fn charge_field(&self, q: &[f64], out: &mut [f64]) {
         let n = self.n;
         let (px, py, pz) = (&self.px, &self.py, &self.pz);
+        if let Some(ref tree) = self.fmm {
+            let mut tmp_phi = vec![0.0; n];
+            tree.eval_coupled_bare(q, None, &mut tmp_phi, Some(out));
+            for v in out.iter_mut() {
+                *v = -*v;
+            }
+        } else if self.wolf_self.is_some() {
+            out.fill(0.0);
+        } else {
         #[cfg(feature = "rayon")]
         {
             use rayon::prelude::*;
@@ -482,6 +597,7 @@ impl LargeFastTable {
                 }
             }
         }
+        }
         for p in &self.sr {
             let (i, j) = (p.i as usize, p.j as usize);
             for k in 0..3 {
@@ -515,6 +631,24 @@ impl LargeFastTable {
             mz[i] = mu[3 * i + 2];
         }
         let (mx_s, my_s, mz_s) = (&mx[..n], &my[..n], &mz[..n]);
+        if let Some(ref tree) = self.fmm {
+            tree.eval_coupled_bare(q, Some(mu), w, Some(out_mu));
+            for i in 0..n {
+                w[i] += sys.eta[i] * q[i];
+                let inv_a = inv_alpha[i];
+                out_mu[3 * i] += inv_a * mx_s[i];
+                out_mu[3 * i + 1] += inv_a * my_s[i];
+                out_mu[3 * i + 2] += inv_a * mz_s[i];
+            }
+        } else if let Some((self_q, self_mu)) = self.wolf_self {
+            for i in 0..n {
+                w[i] = (sys.eta[i] - self_q) * q[i];
+                let inv_a = inv_alpha[i] - self_mu;
+                out_mu[3 * i] = inv_a * mx_s[i];
+                out_mu[3 * i + 1] = inv_a * my_s[i];
+                out_mu[3 * i + 2] = inv_a * mz_s[i];
+            }
+        } else {
         #[cfg(feature = "rayon")]
         {
             use rayon::prelude::*;
@@ -609,6 +743,7 @@ impl LargeFastTable {
                 out_mu[3 * i + 2] = omz;
             }
         }
+        }
         // Apply O(N) short-range / intra-exclusion deltas (parallelized when large)
         #[cfg(feature = "rayon")]
         if self.sr.len() >= 24576 {
@@ -692,6 +827,15 @@ impl LargeFastTable {
             my.push(mu[3 * i + 1]);
             mz.push(mu[3 * i + 2]);
         }
+        if let Some(ref tree) = self.fmm {
+            let zeros = vec![0.0; n];
+            tree.eval_coupled_bare(&zeros, Some(mu), out, None);
+            for v in out.iter_mut() {
+                *v = -*v;
+            }
+        } else if self.wolf_self.is_some() {
+            out.fill(0.0);
+        } else {
         #[cfg(feature = "rayon")]
         {
             use rayon::prelude::*;
@@ -734,6 +878,7 @@ impl LargeFastTable {
                 }
             }
         }
+        }
         for p in &self.sr {
             let (i, j) = (p.i as usize, p.j as usize);
             let mi = [mx[i], my[i], mz[i]];
@@ -755,6 +900,24 @@ impl LargeFastTable {
             my.push(mu[3 * i + 1]);
             mz.push(mu[3 * i + 2]);
         }
+        if let Some(ref tree) = self.fmm {
+            let zeros = vec![0.0; n];
+            let mut tmp_phi = vec![0.0; n];
+            tree.eval_coupled_bare(&zeros, Some(mu), &mut tmp_phi, Some(out));
+            for i in 0..n {
+                let inv_a = 1.0 / sys.alpha[i];
+                out[3 * i] += inv_a * mx[i];
+                out[3 * i + 1] += inv_a * my[i];
+                out[3 * i + 2] += inv_a * mz[i];
+            }
+        } else if let Some((_, self_mu)) = self.wolf_self {
+            for i in 0..n {
+                let inv_a = 1.0 / sys.alpha[i] - self_mu;
+                out[3 * i] = inv_a * mx[i];
+                out[3 * i + 1] = inv_a * my[i];
+                out[3 * i + 2] = inv_a * mz[i];
+            }
+        } else {
         #[cfg(feature = "rayon")]
         {
             use rayon::prelude::*;
@@ -823,6 +986,7 @@ impl LargeFastTable {
                 }
             }
         }
+        }
         for p in &self.sr {
             let (i, j) = (p.i as usize, p.j as usize);
             let mi = [mx[i], my[i], mz[i]];
@@ -846,6 +1010,9 @@ impl LargeFastTable {
     ) {
         let n = self.n;
         let (px, py, pz) = (&self.px, &self.py, &self.pz);
+        if let Some(ref tree) = self.fmm {
+            tree.add_gradient_bare(q, mu, None, grad, None, None);
+        } else if self.wolf_self.is_none() {
         #[cfg(feature = "rayon")]
         {
             use rayon::prelude::*;
@@ -927,6 +1094,7 @@ impl LargeFastTable {
                 }
             }
         }
+        }
         // Apply O(N) short-range deltas (Slater + penetration + Thole + intra pol_w == 0)
         for p in &self.sr {
             let (i, j) = (p.i as usize, p.j as usize);
@@ -987,73 +1155,85 @@ impl LargeFastTable {
             q12.push(qt[1][2]);
             q22.push(qt[2][2]);
         }
-        let mut phi_q = vec![0.0; n];
-        let mut phi_mu = vec![0.0; n];
-        let mut field_mu = vec![0.0; 3 * n];
         if !any_q && !any_mu {
-            return (phi_q, field_mu, phi_mu, 0.0);
+            return (vec![0.0; n], vec![0.0; 3 * n], vec![0.0; n], 0.0);
         }
-
-        let eval_row = |i: usize| -> (f64, f64, [f64; 3]) {
-            let (xi, yi, zi) = (px[i], py[i], pz[i]);
-            let (mut pq, mut pm) = (0.0, 0.0);
-            let (mut fx, mut fy, mut fz) = (0.0, 0.0, 0.0);
-            let mut body = |j: usize| {
-                let dx = xi - px[j];
-                let dy = yi - py[j];
-                let dz = zi - pz[j];
-                let inv_r = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt();
-                let inv_r2 = inv_r * inv_r;
-                let t3 = inv_r2 * inv_r;
-                let t5 = 3.0 * t3 * inv_r2;
-                if any_q {
-                    let qjd0 = q00[j] * dx + q01[j] * dy + q02[j] * dz;
-                    let qjd1 = q01[j] * dx + q11[j] * dy + q12[j] * dz;
-                    let qjd2 = q02[j] * dx + q12[j] * dy + q22[j] * dz;
-                    pq += (t5 * (1.0 / 3.0)) * (dx * qjd0 + dy * qjd1 + dz * qjd2);
-                }
-                if any_mu {
-                    let dj = mx[j] * dx + my[j] * dy + mz[j] * dz;
-                    pm += t3 * dj;
-                    fx += t5 * dx * dj - t3 * mx[j];
-                    fy += t5 * dy * dj - t3 * my[j];
-                    fz += t5 * dz * dj - t3 * mz[j];
-                }
-            };
-            for j in 0..i {
-                body(j);
-            }
-            for j in (i + 1)..n {
-                body(j);
-            }
-            (pq, pm, [fx, fy, fz])
-        };
-
-        #[cfg(feature = "rayon")]
-        {
-            use rayon::prelude::*;
-            let rows: Vec<(f64, f64, [f64; 3])> = crate::run_in_rayon_pool(|| {
-                (0..n).into_par_iter().map(eval_row).collect()
-            });
-            for (i, (pq, pm, f)) in rows.into_iter().enumerate() {
-                phi_q[i] = pq;
-                phi_mu[i] = pm;
-                field_mu[3 * i] = f[0];
-                field_mu[3 * i + 1] = f[1];
-                field_mu[3 * i + 2] = f[2];
-            }
-        }
-        #[cfg(not(feature = "rayon"))]
-        {
+        let (mut phi_q, mut field_mu, mut phi_mu) = if let Some(ref tree) = self.fmm {
+            tree.eval_perm_multipoles_bare(mu_perm, q_tens)
+        } else if let Some((_, self_mu)) = self.wolf_self {
+            let mut fm = vec![0.0; 3 * n];
             for i in 0..n {
-                let (pq, pm, f) = eval_row(i);
-                phi_q[i] = pq;
-                phi_mu[i] = pm;
-                field_mu[3 * i] = f[0];
-                field_mu[3 * i + 1] = f[1];
-                field_mu[3 * i + 2] = f[2];
+                fm[3 * i] = self_mu * mu_perm[i][0];
+                fm[3 * i + 1] = self_mu * mu_perm[i][1];
+                fm[3 * i + 2] = self_mu * mu_perm[i][2];
             }
-        }
+            (vec![0.0; n], fm, vec![0.0; n])
+        } else {
+            let mut phi_q = vec![0.0; n];
+            let mut phi_mu = vec![0.0; n];
+            let mut field_mu = vec![0.0; 3 * n];
+            let eval_row = |i: usize| -> (f64, f64, [f64; 3]) {
+                let (xi, yi, zi) = (px[i], py[i], pz[i]);
+                let (mut pq, mut pm) = (0.0, 0.0);
+                let (mut fx, mut fy, mut fz) = (0.0, 0.0, 0.0);
+                let mut body = |j: usize| {
+                    let dx = xi - px[j];
+                    let dy = yi - py[j];
+                    let dz = zi - pz[j];
+                    let inv_r = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt();
+                    let inv_r2 = inv_r * inv_r;
+                    let t3 = inv_r2 * inv_r;
+                    let t5 = 3.0 * t3 * inv_r2;
+                    if any_q {
+                        let qjd0 = q00[j] * dx + q01[j] * dy + q02[j] * dz;
+                        let qjd1 = q01[j] * dx + q11[j] * dy + q12[j] * dz;
+                        let qjd2 = q02[j] * dx + q12[j] * dy + q22[j] * dz;
+                        pq += (t5 * (1.0 / 3.0)) * (dx * qjd0 + dy * qjd1 + dz * qjd2);
+                    }
+                    if any_mu {
+                        let dj = mx[j] * dx + my[j] * dy + mz[j] * dz;
+                        pm += t3 * dj;
+                        fx += t5 * dx * dj - t3 * mx[j];
+                        fy += t5 * dy * dj - t3 * my[j];
+                        fz += t5 * dz * dj - t3 * mz[j];
+                    }
+                };
+                for j in 0..i {
+                    body(j);
+                }
+                for j in (i + 1)..n {
+                    body(j);
+                }
+                (pq, pm, [fx, fy, fz])
+            };
+
+            #[cfg(feature = "rayon")]
+            {
+                use rayon::prelude::*;
+                let rows: Vec<(f64, f64, [f64; 3])> = crate::run_in_rayon_pool(|| {
+                    (0..n).into_par_iter().map(eval_row).collect()
+                });
+                for (i, (pq, pm, f)) in rows.into_iter().enumerate() {
+                    phi_q[i] = pq;
+                    phi_mu[i] = pm;
+                    field_mu[3 * i] = f[0];
+                    field_mu[3 * i + 1] = f[1];
+                    field_mu[3 * i + 2] = f[2];
+                }
+            }
+            #[cfg(not(feature = "rayon"))]
+            {
+                for i in 0..n {
+                    let (pq, pm, f) = eval_row(i);
+                    phi_q[i] = pq;
+                    phi_mu[i] = pm;
+                    field_mu[3 * i] = f[0];
+                    field_mu[3 * i + 1] = f[1];
+                    field_mu[3 * i + 2] = f[2];
+                }
+            }
+            (phi_q, field_mu, phi_mu)
+        };
         // Apply O(N) short-range / intra-exclusion deltas (`dt5c`, `dt3c`)
         for p in &self.sr {
             let (i, j) = (p.i as usize, p.j as usize);
@@ -1124,6 +1304,24 @@ impl LargeFastTable {
             .collect();
         let any_q = has_q_i.iter().any(|&b| b);
 
+        if let Some(ref tree) = self.fmm {
+            tree.add_gradient_bare(
+                q,
+                mu_tot,
+                any_q.then_some(q_tens),
+                grad,
+                Some(g_mu_perm),
+                Some(g_q_tens),
+            );
+        } else if let Some((_, self_mu)) = self.wolf_self {
+            for i in 0..n {
+                if has_mu_i[i] {
+                    g_mu_perm[i][0] -= self_mu * mu_tot[i][0];
+                    g_mu_perm[i][1] -= self_mu * mu_tot[i][1];
+                    g_mu_perm[i][2] -= self_mu * mu_tot[i][2];
+                }
+            }
+        } else {
         let eval_row = |i: usize| -> ([f64; 3], [f64; 3], [[f64; 3]; 3]) {
             let (xi, yi, zi) = (px[i], py[i], pz[i]);
             let qi = q[i];
@@ -1234,9 +1432,11 @@ impl LargeFastTable {
                 }
             }
         }
+        }
 
-        // Exact O(N) delta over sr pairs: subtract bare contribution (pol_w=1, bare 1/r, t3, t5, t7)
-        // and add exact short-range contribution (exact pol_w, dcoul, pen, t3, t5, t7)!
+        // Exact O(N) delta over sr pairs: subtract bare contribution (unless Wolf cutoff mode,
+        // where no bare loop ran) and add exact short-range contribution!
+        let subtract_bare = self.wolf_self.is_none();
         for p in &self.sr {
             let (i, j) = (p.i as usize, p.j as usize);
             let inv_r = 1.0 / p.r;
@@ -1258,7 +1458,7 @@ impl LargeFastTable {
             let d_qj_d = dot3(p.d, qj_d);
 
             // 1. Subtract bare contribution (with mu_tot and pol_w = 1)
-            {
+            if subtract_bare {
                 let (mi, mj) = (mu_tot[i], mu_tot[j]);
                 let (mir, mjr) = (dot3(mi, p.d), dot3(mj, p.d));
                 let along_b = bt5 * (q[j] * mir - q[i] * mjr)

@@ -13,7 +13,8 @@ use crate::model::{build_model_with_graph, energy_forces, isolated_charges, tota
 use crate::optimize::{Eval, Lbfgs, LbfgsOptions};
 use crate::shellff::units::ANGSTROM_TO_BOHR;
 use crate::shellff::{
-    detect_fragments_pbc, unwrap_positions_pbc, GraphReference, PbcOptions, ShellffModel,
+    detect_fragments_pbc, unwrap_positions_pbc, FarFieldMode, GraphReference, PbcOptions,
+    PbcRecipMethod, ShellOptions, ShellffModel,
 };
 use crate::table_json::{typed_table_from_json, LoadedTable, DEFAULT_TABLE_JSON};
 use crate::topo::{assign_formal_charges, detect_fragments};
@@ -176,6 +177,110 @@ fn mat3<'py>(py: Python<'py>, m: &[[f64; 3]; 3]) -> PyResult<Bound<'py, PyArray2
     rows(py, m)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn parse_pbc_options(
+    r_cut_ewald: Option<f64>,
+    r_cut_disp: Option<f64>,
+    ewald_tol: Option<f64>,
+    pbc_method: Option<&str>,
+    spme_grid_spacing: Option<f64>,
+    spme_order: Option<usize>,
+) -> PyResult<PbcOptions> {
+    let mut opts = match pbc_method.map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("direct") | Some("exact") => PbcOptions::default(),
+        Some("spme") | Some("pme") => PbcOptions::spme(),
+        Some(other) => {
+            return Err(verr(format!(
+                "unknown pbc_method {other:?}; expected 'direct' or 'spme'"
+            )));
+        }
+    };
+    if let Some(v) = r_cut_ewald {
+        opts.r_cut_ewald = v * ANGSTROM_TO_BOHR;
+    }
+    if let Some(v) = r_cut_disp {
+        opts.r_cut_disp = v * ANGSTROM_TO_BOHR;
+    }
+    if let Some(v) = ewald_tol {
+        opts.ewald_tol = v;
+    }
+    if let PbcRecipMethod::Spme {
+        ref mut grid_spacing,
+        ref mut spline_order,
+    } = opts.recip_method
+    {
+        if let Some(gs) = spme_grid_spacing {
+            *grid_spacing = gs * ANGSTROM_TO_BOHR;
+        }
+        if let Some(ord) = spme_order {
+            *spline_order = ord;
+        }
+    }
+    opts.validate().map_err(verr)?;
+    Ok(opts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_shell_options_override(
+    base: ShellOptions,
+    far_field: Option<&str>,
+    fmm_theta: Option<f64>,
+    fmm_leaf_size: Option<usize>,
+    cutoff_rcut: Option<f64>,
+    cutoff_alpha: Option<f64>,
+    warm_start_order: Option<usize>,
+    pcg_tol: Option<f64>,
+    tcg_steps: Option<usize>,
+) -> PyResult<ShellOptions> {
+    let mut opts = base;
+    match far_field.map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("exact") => {}
+        Some("fmm") | Some("tree") => {
+            let theta = fmm_theta.unwrap_or(0.45);
+            let leaf_size = fmm_leaf_size.unwrap_or(32);
+            if !(theta.is_finite() && theta > 0.0 && theta < 1.0) {
+                return Err(verr("fmm_theta must be finite and in (0, 1)"));
+            }
+            if leaf_size == 0 {
+                return Err(verr("fmm_leaf_size must be >= 1"));
+            }
+            opts.far_field = FarFieldMode::Fmm { theta, leaf_size };
+        }
+        Some("cutoff") | Some("wolf") => {
+            let r_cut = cutoff_rcut.unwrap_or(12.0) * ANGSTROM_TO_BOHR;
+            let alpha = cutoff_alpha.unwrap_or(0.25) / ANGSTROM_TO_BOHR;
+            if !(r_cut.is_finite() && r_cut > 0.0) {
+                return Err(verr("cutoff_rcut must be finite and > 0"));
+            }
+            if !(alpha.is_finite() && alpha >= 0.0) {
+                return Err(verr("cutoff_alpha must be finite and >= 0"));
+            }
+            opts.far_field = FarFieldMode::Cutoff { r_cut, alpha };
+        }
+        Some(other) => {
+            return Err(verr(format!(
+                "unknown far_field {other:?}; expected 'exact', 'fmm', or 'cutoff'"
+            )));
+        }
+    }
+    if let Some(ord) = warm_start_order {
+        if ord == 0 || ord > 6 {
+            return Err(verr("warm_start_order must be in 1..=6"));
+        }
+        opts.warm_start_order = ord;
+    }
+    if let Some(tol) = pcg_tol {
+        if !(tol.is_finite() && tol > 0.0) {
+            return Err(verr("pcg_tol must be finite and > 0"));
+        }
+        opts.pcg_tol = tol;
+    }
+    if let Some(steps) = tcg_steps {
+        opts.tcg_steps = steps;
+    }
+    Ok(opts)
+}
+
 impl PyShellffModel {
     fn eval_pbc_dict<'py>(
         &self,
@@ -183,10 +288,11 @@ impl PyShellffModel {
         pos: &[[f64; 3]],
         cell: &[[f64; 3]; 3],
         pbc_opts: PbcOptions,
+        shell_opts: ShellOptions,
     ) -> PyResult<Bound<'py, PyDict>> {
         let model = &self.inner;
         let r = py
-            .allow_threads(|| model.eval_pbc_with_options(pos, cell, pbc_opts))
+            .allow_threads(|| model.eval_pbc_with_shell_options(pos, cell, pbc_opts, shell_opts))
             .map_err(verr)?;
         let d = PyDict::new_bound(py);
         d.set_item("energy", r.energy_ev)?;
@@ -195,6 +301,7 @@ impl PyShellffModel {
         d.set_item("stress", mat3(py, &r.stress_ev_a3)?)?;
         d.set_item("charges", vec1(py, &r.charges))?;
         d.set_item("dipoles", rows(py, &r.dipoles)?)?;
+        d.set_item("pcg_iters", r.stats.pcg_iterations)?;
         let t = &r.terms;
         let terms = PyDict::new_bound(py);
         for (k, v) in [
@@ -210,15 +317,23 @@ impl PyShellffModel {
         Ok(d)
     }
 
-    fn eval_dict<'py>(&self, py: Python<'py>, pos: &[[f64; 3]]) -> PyResult<Bound<'py, PyDict>> {
+    fn eval_dict<'py>(
+        &self,
+        py: Python<'py>,
+        pos: &[[f64; 3]],
+        shell_opts: ShellOptions,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let model = &self.inner;
-        let r = py.allow_threads(|| model.eval(pos)).map_err(verr)?;
+        let r = py
+            .allow_threads(|| model.eval_with_options(pos, shell_opts))
+            .map_err(verr)?;
         let d = PyDict::new_bound(py);
         d.set_item("energy", r.energy_ev)?;
         d.set_item("forces", rows(py, &r.forces)?)?;
         d.set_item("charges", vec1(py, &r.charges))?;
         d.set_item("dipoles", rows(py, &r.dipoles)?)?;
         d.set_item("dipole", vec1(py, &total_dipole(&r, pos)))?;
+        d.set_item("pcg_iters", r.stats.pcg_iterations)?;
         let t = &r.terms;
         let terms = PyDict::new_bound(py);
         for (k, v) in [
@@ -328,11 +443,33 @@ impl PyShellffModel {
     }
 
     /// Energy (eV), forces (eV/A), charges (e), induced dipoles (e A), total dipole
-    /// `sum q r + sum mu` (e A) and energy terms (eV) at `pos` (A).
+    /// `sum q r + sum mu` (e A), `pcg_iters`, and energy terms (eV) at `pos` (A).
     /// When `cell` (3x3 lattice vectors in A, rows = a, b, c) is given, evaluates under 3D
-    /// Periodic Boundary Conditions (Ewald + multi-image short-range) and also returns
-    /// `virial` (3x3, eV) and `stress` (3x3, eV/A^3).
-    #[pyo3(signature = (pos, cell=None, *, r_cut_ewald=None, r_cut_disp=None, ewald_tol=None))]
+    /// Periodic Boundary Conditions (`pbc_method="direct"` default, or `"spme"` for `O(N log N)` FFT)
+    /// and also returns `virial` (3x3, eV) and `stress` (3x3, eV/A^3).
+    /// Opt-in non-periodic linear-scaling modes: `far_field="fmm"` (`O(N)` symmetric Cartesian FMM)
+    /// or `far_field="cutoff"` (`O(N)` Wolf/DSF cutoff). Opt-in MD acceleration: `warm_start_order=4`
+    /// (ASPC extrapolation), `pcg_tol`, and `tcg_steps`.
+    #[pyo3(signature = (
+        pos,
+        cell=None,
+        *,
+        r_cut_ewald=None,
+        r_cut_disp=None,
+        ewald_tol=None,
+        pbc_method=None,
+        spme_grid_spacing=None,
+        spme_order=None,
+        far_field=None,
+        fmm_theta=None,
+        fmm_leaf_size=None,
+        cutoff_rcut=None,
+        cutoff_alpha=None,
+        warm_start_order=None,
+        pcg_tol=None,
+        tcg_steps=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn eval<'py>(
         &self,
         py: Python<'py>,
@@ -341,22 +478,47 @@ impl PyShellffModel {
         r_cut_ewald: Option<f64>,
         r_cut_disp: Option<f64>,
         ewald_tol: Option<f64>,
+        pbc_method: Option<&str>,
+        spme_grid_spacing: Option<f64>,
+        spme_order: Option<usize>,
+        far_field: Option<&str>,
+        fmm_theta: Option<f64>,
+        fmm_leaf_size: Option<usize>,
+        cutoff_rcut: Option<f64>,
+        cutoff_alpha: Option<f64>,
+        warm_start_order: Option<usize>,
+        pcg_tol: Option<f64>,
+        tcg_steps: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let pos = points(&pos, Some(self.z.len()), "pos")?;
+        let shell_opts = parse_shell_options_override(
+            self.inner.options,
+            far_field,
+            fmm_theta,
+            fmm_leaf_size,
+            cutoff_rcut,
+            cutoff_alpha,
+            warm_start_order,
+            pcg_tol,
+            tcg_steps,
+        )?;
         if let Some(cell_mat) = parse_cell(cell)? {
-            let mut opts = PbcOptions::default();
-            if let Some(v) = r_cut_ewald {
-                opts.r_cut_ewald = v * ANGSTROM_TO_BOHR;
-            }
-            if let Some(v) = r_cut_disp {
-                opts.r_cut_disp = v * ANGSTROM_TO_BOHR;
-            }
-            if let Some(v) = ewald_tol {
-                opts.ewald_tol = v;
-            }
-            return self.eval_pbc_dict(py, &pos, &cell_mat, opts);
+            let pbc_opts = parse_pbc_options(
+                r_cut_ewald,
+                r_cut_disp,
+                ewald_tol,
+                pbc_method,
+                spme_grid_spacing,
+                spme_order,
+            )?;
+            return self.eval_pbc_dict(py, &pos, &cell_mat, pbc_opts, shell_opts);
         }
-        self.eval_dict(py, &pos)
+        self.eval_dict(py, &pos, shell_opts)
+    }
+
+    /// Clear cached PCG / ASPC warm-start history.
+    fn reset_warm_start(&self) {
+        self.inner.reset_warm_start();
     }
 
     /// Charges of every fragment equilibrated on its own at `pos`.
@@ -497,9 +659,9 @@ fn optimize<'py>(
     }
     let fm = opt.fmax();
     let d = if let Some(c) = cell_mat {
-        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts)?
+        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts, model.inner.options)?
     } else {
-        model.eval_dict(py, &opt.pos)?
+        model.eval_dict(py, &opt.pos, model.inner.options)?
     };
     d.set_item("pos", rows(py, &opt.pos)?)?;
     d.set_item("steps", opt.steps)?;

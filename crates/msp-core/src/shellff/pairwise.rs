@@ -5,7 +5,7 @@
 
 use super::intra::{INTER_HB_CC_CAP, INTER_HB_R_ION, INTER_HB_SOFT_WS};
 use super::kernels::{overlap, overlap_and_tt68, switch};
-use super::params::{ShellOptions, ShellSystem};
+use super::params::{FarFieldMode, ShellOptions, ShellSystem};
 
 /// Pairwise energies (hartree).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -100,6 +100,95 @@ pub fn pair_terms(
     let pz: Vec<f64> = pos.iter().map(|p| p[2]).collect();
     let s6 = opts.s6;
     let s8_3 = 3.0 * opts.s8;
+
+    // Opt-in O(N) spatial cell-list smooth-cutoff dispersion + exchange-repulsion when FMM/Cutoff is active.
+    if opts.far_field != FarFieldMode::Exact && n >= 128 {
+        let r_cut_disp = match opts.far_field {
+            FarFieldMode::Cutoff { r_cut, .. } => r_cut.max(24.0),
+            _ => 24.0,
+        };
+        let r_on_disp = (r_cut_disp - 3.0).max(0.5 * r_cut_disp);
+        let r_cut2 = r_cut_disp * r_cut_disp;
+        let inv_cell = 1.0 / r_cut_disp;
+        let (mut min_x, mut min_y, mut min_z) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        for i in 0..n {
+            min_x = min_x.min(px[i]);
+            min_y = min_y.min(py[i]);
+            min_z = min_z.min(pz[i]);
+        }
+        let mut cells: std::collections::HashMap<(i64, i64, i64), Vec<usize>> =
+            std::collections::HashMap::new();
+        for i in 0..n {
+            let key = (
+                ((px[i] - min_x) * inv_cell).floor() as i64,
+                ((py[i] - min_y) * inv_cell).floor() as i64,
+                ((pz[i] - min_z) * inv_cell).floor() as i64,
+            );
+            cells.entry(key).or_default().push(i);
+        }
+        let mut cell_keys: Vec<(i64, i64, i64)> = cells.keys().copied().collect();
+        cell_keys.sort_unstable();
+        let mut total = PairEnergies::default();
+        for &(cx, cy, cz) in &cell_keys {
+            let list_a = &cells[&(cx, cy, cz)];
+            for dx_c in 0..=1 {
+                for dy_c in -1..=1 {
+                    for dz_c in -1..=1 {
+                        if dx_c == 0 && (dy_c < 0 || (dy_c == 0 && dz_c < 0)) {
+                            continue;
+                        }
+                        let nb = (cx + dx_c, cy + dy_c, cz + dz_c);
+                        let Some(list_b) = cells.get(&nb) else { continue };
+                        let same_cell = dx_c == 0 && dy_c == 0 && dz_c == 0;
+                        for (ia, &i) in list_a.iter().enumerate() {
+                            let j_slice = if same_cell { &list_a[ia + 1..] } else { list_b.as_slice() };
+                            let fi = sys.frag[i];
+                            let (xi, yi, zi) = (px[i], py[i], pz[i]);
+                            let sai = sa[i];
+                            let rki = sys.rep_k[i];
+                            let c6i = s6 * sc6[i];
+                            let c8i = s8_3 * sc8[i];
+                            for &j in j_slice {
+                                if fi == sys.frag[j] {
+                                    continue;
+                                }
+                                let dx = xi - px[j];
+                                let dy = yi - py[j];
+                                let dz = zi - pz[j];
+                                let r2 = dx * dx + dy * dy + dz * dz;
+                                if r2 >= r_cut2 || r2 <= 1.0e-12 {
+                                    continue;
+                                }
+                                let (e_xr, e_disp, fac_raw) = pair_energy_precomp(
+                                    sai * sa[j],
+                                    rki * sys.rep_k[j],
+                                    c6i * sc6[j],
+                                    c8i * sc8[j],
+                                    r2,
+                                );
+                                let r = r2.sqrt();
+                                let (f_sw, df_sw) = switch(r, r_on_disp, r_cut_disp);
+                                total.exchange_repulsion += e_xr * f_sw;
+                                total.dispersion += e_disp * f_sw;
+                                let fac = fac_raw * f_sw + (e_xr + e_disp) * df_sw / r;
+                                let gx = fac * dx;
+                                let gy = fac * dy;
+                                let gz = fac * dz;
+                                grad[i][0] += gx;
+                                grad[i][1] += gy;
+                                grad[i][2] += gz;
+                                grad[j][0] -= gx;
+                                grad[j][1] -= gy;
+                                grad[j][2] -= gz;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        add_inter_hb_donor_softening(sys, pos, opts, &mut total, grad);
+        return total;
+    }
 
     #[cfg(feature = "rayon")]
     if n >= 384 {
@@ -288,6 +377,24 @@ fn add_inter_hb_donor_softening(
     let ws = INTER_HB_SOFT_WS;
     let k2 = sys.inter_hb_soft_k2;
     let r_off2 = opts.r_off * opts.r_off;
+    let inv_cell = 1.0 / opts.r_off.max(1.0);
+    type AccGrid = std::collections::HashMap<(i64, i64, i64), Vec<(usize, bool)>>;
+    let acc_grid: Option<AccGrid> =
+        if acceptors.len() >= 128 {
+            let mut m: AccGrid = std::collections::HashMap::new();
+            for &(acc, is_mono) in &acceptors {
+                let key = (
+                    (pos[acc][0] * inv_cell).floor() as i64,
+                    (pos[acc][1] * inv_cell).floor() as i64,
+                    (pos[acc][2] * inv_cell).floor() as i64,
+                );
+                m.entry(key).or_default().push((acc, is_mono));
+            }
+            Some(m)
+        } else {
+            None
+        };
+    let mut nearby = Vec::new();
     for &(d_idx, h_idx, r0) in &sys.donor_bonds {
         let u = [
             pos[h_idx][0] - pos[d_idx][0],
@@ -305,7 +412,25 @@ fn add_inter_hb_donor_softening(
         let fh = sys.frag[h_idx];
         let ah = sys.slater_a[h_idx];
         let ch = sys.ct_c[h_idx];
-        for &(acc, is_mono) in &acceptors {
+        let cand_slice: &[(usize, bool)] = if let Some(ref grid) = acc_grid {
+            nearby.clear();
+            let cx = (pos[h_idx][0] * inv_cell).floor() as i64;
+            let cy = (pos[h_idx][1] * inv_cell).floor() as i64;
+            let cz = (pos[h_idx][2] * inv_cell).floor() as i64;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                            nearby.extend_from_slice(bucket);
+                        }
+                    }
+                }
+            }
+            &nearby
+        } else {
+            &acceptors
+        };
+        for &(acc, is_mono) in cand_slice {
             if sys.frag[acc] == fh {
                 continue;
             }

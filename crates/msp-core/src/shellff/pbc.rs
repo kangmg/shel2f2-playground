@@ -32,6 +32,7 @@ use super::provisional::{
     covalent_radius, is_monatomic_cation_element, max_covalent_valence, BOND_TOLERANCE,
 };
 use super::reference::{isolated_reference_cached, CachedFragment};
+use super::spme::SpmeTable;
 use super::ssqe::{apply_frame_torques, build_local_frames, Edge, LocalAtomFrame, SolveStats, WarmGuess};
 use super::units::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM, HARTREE_TO_EV};
 use super::{EnergyTerms, IntraEnergies, ShellffError, ShellffModel};
@@ -198,6 +199,20 @@ impl Cell {
     }
 }
 
+/// Reciprocal-space summation algorithm for 3D periodic boundary conditions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PbcRecipMethod {
+    /// Exact direct Ewald reciprocal-space summation (`O(N * N_k)`, default).
+    Direct,
+    /// `O(N log N)` Smooth Particle Mesh Ewald (pure-Rust mixed-radix 3D FFT + cardinal B-splines).
+    /// `grid_spacing` is the target mesh spacing in bohr (default `1.8` bohr ~ `0.95 A`),
+    /// `spline_order` is `4` or `6` (default `6` for exact permanent quadrupoles and smooth forces).
+    Spme {
+        grid_spacing: f64,
+        spline_order: usize,
+    },
+}
+
 /// Configuration for periodic ShellFF evaluation.
 #[derive(Clone, Copy, Debug)]
 pub struct PbcOptions {
@@ -209,6 +224,8 @@ pub struct PbcOptions {
     pub r_cut_disp: f64,
     /// Target Ewald splitting accuracy (determines `kappa` and `k_cut`). Default: `1e-10`.
     pub ewald_tol: f64,
+    /// Reciprocal-space solver (`Direct` default, or opt-in `O(N log N)` `Spme`).
+    pub recip_method: PbcRecipMethod,
 }
 
 impl Default for PbcOptions {
@@ -217,11 +234,27 @@ impl Default for PbcOptions {
             r_cut_ewald: 18.0,
             r_cut_disp: 24.0,
             ewald_tol: 1.0e-10,
+            recip_method: PbcRecipMethod::Direct,
         }
     }
 }
 
 impl PbcOptions {
+    /// Convenience constructor for `O(N log N)` SPME PBC with sensible defaults
+    /// (`r_cut_ewald = 16.0` bohr ~ `8.5 A`, `r_cut_disp = 22.0` bohr, `ewald_tol = 1e-8`,
+    /// `grid_spacing = 1.6` bohr, `spline_order = 6`).
+    pub fn spme() -> Self {
+        Self {
+            r_cut_ewald: 16.0,
+            r_cut_disp: 22.0,
+            ewald_tol: 1.0e-8,
+            recip_method: PbcRecipMethod::Spme {
+                grid_spacing: 1.6,
+                spline_order: 6,
+            },
+        }
+    }
+
     /// Validate cutoff and tolerance ranges.
     pub fn validate(&self) -> Result<(), ShellffError> {
         if !(self.r_cut_ewald.is_finite() && self.r_cut_ewald > 0.0) {
@@ -238,6 +271,22 @@ impl PbcOptions {
             return Err(ShellffError::InvalidInput(
                 "ewald_tol must be finite and in (0, 1)".into(),
             ));
+        }
+        if let PbcRecipMethod::Spme {
+            grid_spacing,
+            spline_order,
+        } = self.recip_method
+        {
+            if !(grid_spacing.is_finite() && grid_spacing > 0.0) {
+                return Err(ShellffError::InvalidInput(
+                    "spme grid_spacing must be finite and > 0".into(),
+                ));
+            }
+            if spline_order != 4 && spline_order != 6 {
+                return Err(ShellffError::InvalidInput(
+                    "spme spline_order must be 4 or 6".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -807,6 +856,124 @@ impl RecipTable {
     }
 }
 
+/// Reciprocal-space operator dispatch (`Direct` exact Ewald vs `Spme` `O(N log N)` FFT).
+enum RecipBackend {
+    Direct(RecipTable),
+    Spme { kappa: f64, table: SpmeTable },
+}
+
+impl RecipBackend {
+    fn kappa(&self) -> f64 {
+        match self {
+            Self::Direct(r) => r.kappa,
+            Self::Spme { kappa, .. } => *kappa,
+        }
+    }
+
+    fn add_coupled(&self, q: &[f64], mu: &[f64], w: &mut [f64], out_mu: &mut [f64]) {
+        match self {
+            Self::Direct(r) => r.add_coupled(q, mu, w, out_mu),
+            Self::Spme { table, .. } => table.add_coupled(q, mu, w, out_mu),
+        }
+    }
+
+    fn add_perm_multipoles(
+        &self,
+        frames: &[LocalAtomFrame],
+        phi_q: &mut [f64],
+        phi_mu_perm: &mut [f64],
+        field_mu_perm: &mut [f64],
+    ) {
+        match self {
+            Self::Direct(r) => r.add_perm_multipoles(frames, phi_q, phi_mu_perm, field_mu_perm),
+            Self::Spme { table, .. } => {
+                table.add_perm_multipoles(frames, phi_q, phi_mu_perm, field_mu_perm)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_grad_and_virial(
+        &self,
+        q: &[f64],
+        mu_tot: &[[f64; 3]],
+        frames: &[LocalAtomFrame],
+        has_mp: bool,
+        grad: &mut [[f64; 3]],
+        g_mu_perm: &mut [[f64; 3]],
+        g_q_tens: &mut [[[f64; 3]; 3]],
+        virial: &mut [[f64; 3]; 3],
+    ) {
+        match self {
+            Self::Direct(r) => {
+                r.add_grad_and_virial(q, mu_tot, frames, has_mp, grad, g_mu_perm, g_q_tens, virial)
+            }
+            Self::Spme { table, .. } => table.add_grad_and_virial(
+                q, mu_tot, frames, has_mp, grad, g_mu_perm, g_q_tens, virial,
+            ),
+        }
+    }
+}
+
+/// Exact triclinic 3D periodic fractional cell-list (`O(N)` neighbor lookup when `perp_width >= 3 * r_cut`).
+struct PeriodicCellList {
+    nc: [usize; 3],
+    bins: Vec<Vec<usize>>,
+    atom_bin: Vec<[usize; 3]>,
+}
+
+impl PeriodicCellList {
+    fn try_build(cell: &Cell, p_box: &[[f64; 3]], r_cut: f64) -> Option<Self> {
+        let nc = [
+            (cell.perp_widths[0] / r_cut).floor().min(64.0) as usize,
+            (cell.perp_widths[1] / r_cut).floor().min(64.0) as usize,
+            (cell.perp_widths[2] / r_cut).floor().min(64.0) as usize,
+        ];
+        if nc[0] < 3 || nc[1] < 3 || nc[2] < 3 || p_box.len() < 64 {
+            return None;
+        }
+        let n_bins = nc[0] * nc[1] * nc[2];
+        let mut bins = vec![Vec::<usize>::new(); n_bins];
+        let mut atom_bin = Vec::with_capacity(p_box.len());
+        for (i, &r) in p_box.iter().enumerate() {
+            let s = cell.cart_to_frac(r);
+            let b0 = ((s[0].rem_euclid(1.0) * nc[0] as f64).floor() as usize).min(nc[0] - 1);
+            let b1 = ((s[1].rem_euclid(1.0) * nc[1] as f64).floor() as usize).min(nc[1] - 1);
+            let b2 = ((s[2].rem_euclid(1.0) * nc[2] as f64).floor() as usize).min(nc[2] - 1);
+            bins[(b0 * nc[1] + b1) * nc[2] + b2].push(i);
+            atom_bin.push([b0, b1, b2]);
+        }
+        Some(Self { nc, bins, atom_bin })
+    }
+
+    /// Visit every periodic image `(j, nv)` in the 27 neighboring bins of atom `i`.
+    #[inline]
+    fn for_each_neighbor(&self, i: usize, mut f: impl FnMut(usize, [i32; 3])) {
+        let [b0, b1, b2] = self.atom_bin[i];
+        let [n0, n1, n2] = [self.nc[0] as i32, self.nc[1] as i32, self.nc[2] as i32];
+        for d0 in -1..=1 {
+            let t0 = b0 as i32 + d0;
+            let nv0 = t0.div_euclid(n0);
+            let c0 = t0.rem_euclid(n0) as usize;
+            let off0 = c0 * self.nc[1];
+            for d1 in -1..=1 {
+                let t1 = b1 as i32 + d1;
+                let nv1 = t1.div_euclid(n1);
+                let c1 = t1.rem_euclid(n1) as usize;
+                let off01 = (off0 + c1) * self.nc[2];
+                for d2 in -1..=1 {
+                    let t2 = b2 as i32 + d2;
+                    let nv2 = t2.div_euclid(n2);
+                    let c2 = t2.rem_euclid(n2) as usize;
+                    for &j in &self.bins[off01 + c2] {
+                        f(j, [nv0, nv1, nv2]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Evaluate exact Ewald radial functions `[B0, B1, B2, B3]` for distance `r` and splitting `kappa`.
 #[inline]
 fn ewald_b0123(r: f64, kappa: f64) -> [f64; 4] {
@@ -885,6 +1052,8 @@ fn build_ewald_real_pairs(
 
     let empty_near: &[(u32, u8)] = &[];
     let mut pairs = Vec::new();
+    let clist = PeriodicCellList::try_build(cell, p_box, r_cut);
+    let mut cand_pairs: Vec<(usize, [i32; 3], [f64; 3])> = Vec::new();
 
     for i in 0..n {
         let near = if v3 {
@@ -898,94 +1067,284 @@ fn build_ewald_real_pairs(
         let isai = if need_thole { inv_sqrt_alpha[i] } else { 0.0 };
         let fi_frag = sys.frag[i];
 
-        // 1. Self-image pairs (i == j, n > 0)
-        for &(_nv, lv) in &half_shifts {
-            let d = [-lv[0], -lv[1], -lv[2]];
-            let r2 = dot3(d, d);
-            if r2 >= r_cut2 {
-                continue;
-            }
-            let r = r2.sqrt();
-            let inv_r = 1.0 / r;
-            let inv_r2 = inv_r * inv_r;
-            let [b0, b1, b2, b3] = ewald_b0123(r, kappa);
-            let slater_far = opts.kernel == CoulombKernel::Slater && ai * r > 42.0;
-            let slater = (!slater_far && with_core).then(|| slater_pair(ai, ai, r));
-            let (j_val, dj_val) = if slater_far {
-                (inv_r, -inv_r2)
-            } else {
-                match slater {
-                    Some(k) => (k[0], k[1]),
-                    None => shielded_coulomb(sys, opts, i, i, r),
+        // 1. Self-image pairs (i == j, n > 0; empty when cell_list is active since min_perp >= 3*r_cut)
+        if clist.is_none() {
+            for &(_nv, lv) in &half_shifts {
+                let d = [-lv[0], -lv[1], -lv[2]];
+                let r2 = dot3(d, d);
+                if r2 >= r_cut2 {
+                    continue;
                 }
-            };
-            let coul = b0 + (j_val - inv_r);
-            let dcoul = -r * b1 + (dj_val + inv_r2);
-            let (mut dpen_i, mut dpen_j, mut dcore) = (0.0, 0.0, 0.0);
-            if let Some([_, _, f1i, d1i, _, _]) = slater {
-                let pen_i = f1i - j_val;
-                dpen_i = d1i - dj_val;
-                dpen_j = dpen_i;
-                let core = inv_r - 2.0 * f1i + j_val;
-                dcore = -inv_r2 - 2.0 * d1i + dj_val;
-                // Half-space self-image: +n and -n contribute 2x to phi_core[i], 1x to e_core
-                phi_core[i] += 2.0 * zi * pen_i;
-                e_core += zi * zi * core;
-            }
-            let (t3_mm, t5_mm, t7_mm) = if need_thole {
-                let x_thole = opts.a_thole * r2 * r * isai * isai;
-                let inv_r3 = inv_r2 * inv_r;
-                let inv_r5 = inv_r3 * inv_r2;
-                let inv_r7 = inv_r5 * inv_r2;
-                if x_thole > 42.0 {
-                    (b1, b2, b3)
+                let r = r2.sqrt();
+                let inv_r = 1.0 / r;
+                let inv_r2 = inv_r * inv_r;
+                let [b0, b1, b2, b3] = ewald_b0123(r, kappa);
+                let slater_far = opts.kernel == CoulombKernel::Slater && ai * r > 42.0;
+                let slater = (!slater_far && with_core).then(|| slater_pair(ai, ai, r));
+                let (j_val, dj_val) = if slater_far {
+                    (inv_r, -inv_r2)
                 } else {
-                    let e = (-x_thole).exp();
-                    (
-                        b1 - e * inv_r3,
-                        b2 - 3.0 * (1.0 + x_thole) * e * inv_r5,
-                        b3 - 15.0 * (1.0 + x_thole + 0.6 * x_thole * x_thole) * e * inv_r7,
-                    )
+                    match slater {
+                        Some(k) => (k[0], k[1]),
+                        None => shielded_coulomb(sys, opts, i, i, r),
+                    }
+                };
+                let coul = b0 + (j_val - inv_r);
+                let dcoul = -r * b1 + (dj_val + inv_r2);
+                let (mut dpen_i, mut dpen_j, mut dcore) = (0.0, 0.0, 0.0);
+                if let Some([_, _, f1i, d1i, _, _]) = slater {
+                    let pen_i = f1i - j_val;
+                    dpen_i = d1i - dj_val;
+                    dpen_j = dpen_i;
+                    let core = inv_r - 2.0 * f1i + j_val;
+                    dcore = -inv_r2 - 2.0 * d1i + dj_val;
+                    // Half-space self-image: +n and -n contribute 2x to phi_core[i], 1x to e_core
+                    phi_core[i] += 2.0 * zi * pen_i;
+                    e_core += zi * zi * core;
                 }
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            if has_mp {
-                let fi = &frames[i];
-                if fi.has_q {
-                    let qd = mat3_vec(&fi.q_tens, d);
-                    phi_q[i] += 2.0 * (t5_mm * (1.0 / 3.0)) * dot3(d, qd);
+                let (t3_mm, t5_mm, t7_mm) = if need_thole {
+                    let x_thole = opts.a_thole * r2 * r * isai * isai;
+                    let inv_r3 = inv_r2 * inv_r;
+                    let inv_r5 = inv_r3 * inv_r2;
+                    let inv_r7 = inv_r5 * inv_r2;
+                    if x_thole > 42.0 {
+                        (b1, b2, b3)
+                    } else {
+                        let e = (-x_thole).exp();
+                        (
+                            b1 - e * inv_r3,
+                            b2 - 3.0 * (1.0 + x_thole) * e * inv_r5,
+                            b3 - 15.0 * (1.0 + x_thole + 0.6 * x_thole * x_thole) * e * inv_r7,
+                        )
+                    }
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                if has_mp {
+                    let fi = &frames[i];
+                    if fi.has_q {
+                        let qd = mat3_vec(&fi.q_tens, d);
+                        phi_q[i] += 2.0 * (t5_mm * (1.0 / 3.0)) * dot3(d, qd);
+                    }
+                    if fi.has_mu {
+                        let mi = fi.mu_perm;
+                        let di = dot3(mi, d);
+                        // +n and -n cancel phi_mu_perm, double field_mu_perm
+                        for k in 0..3 {
+                            field_mu_perm[3 * i + k] += 2.0 * (t5_mm * d[k] * di - t3_mm * mi[k]);
+                        }
+                    }
                 }
-                if fi.has_mu {
-                    let mi = fi.mu_perm;
-                    let di = dot3(mi, d);
-                    // +n and -n cancel phi_mu_perm, double field_mu_perm
-                    for k in 0..3 {
-                        field_mu_perm[3 * i + k] += 2.0 * (t5_mm * d[k] * di - t3_mm * mi[k]);
+                pairs.push(EwaldPair {
+                    i: i as u32,
+                    j: i as u32,
+                    self_img: true,
+                    d,
+                    r,
+                    coul,
+                    dcoul,
+                    dpen_i,
+                    dpen_j,
+                    dcore,
+                    t3_mm,
+                    t5_mm,
+                    t7_mm,
+                    t3_pol: t3_mm,
+                    t5_pol: t5_mm,
+                    t7_pol: t7_mm,
+                });
+            }
+        }
+
+        // 2. Distinct-atom pairs (i < j): O(N) cell-list path when min_perp >= 3*r_cut, else exact all-shifts
+        if let Some(ref cl) = clist {
+            cand_pairs.clear();
+            cl.for_each_neighbor(i, |j, nv| {
+                if j > i {
+                    cand_pairs.push((j, nv, cell.lattice_vec(nv)));
+                }
+            });
+            // Ensure any same-fragment excluded pairs (pol_w == 0) exceeding r_cut are also visited
+            if need_thole && v3 {
+                for &(ju, _dist) in near {
+                    let j = ju as usize;
+                    let sm = [
+                        shifts[j][0] - shifts[i][0],
+                        shifts[j][1] - shifts[i][1],
+                        shifts[j][2] - shifts[i][2],
+                    ];
+                    if !cand_pairs.iter().any(|&(jj, nn, _)| jj == j && nn == sm) {
+                        cand_pairs.push((j, sm, cell.lattice_vec(sm)));
                     }
                 }
             }
-            pairs.push(EwaldPair {
-                i: i as u32,
-                j: i as u32,
-                self_img: true,
-                d,
-                r,
-                coul,
-                dcoul,
-                dpen_i,
-                dpen_j,
-                dcore,
-                t3_mm,
-                t5_mm,
-                t7_mm,
-                t3_pol: t3_mm,
-                t5_pol: t5_mm,
-                t7_pol: t7_mm,
-            });
+            for &(j, nv, lv) in &cand_pairs {
+                let same_frag = fi_frag == sys.frag[j];
+                let intra_dist = if same_frag && v3 {
+                    near.binary_search_by_key(&(j as u32), |&(ju, _)| ju)
+                        .map_or(255u8, |idx| near[idx].1)
+                } else {
+                    255u8
+                };
+                let same_mol_shift = if same_frag {
+                    [
+                        shifts[j][0] - shifts[i][0],
+                        shifts[j][1] - shifts[i][1],
+                        shifts[j][2] - shifts[i][2],
+                    ]
+                } else {
+                    [i32::MAX, i32::MAX, i32::MAX]
+                };
+                let is_same_mol = same_frag && nv == same_mol_shift;
+                let pj = p_box[j];
+                let d = [
+                    pi[0] - (pj[0] + lv[0]),
+                    pi[1] - (pj[1] + lv[1]),
+                    pi[2] - (pj[2] + lv[2]),
+                ];
+                let r2 = dot3(d, d);
+                if !is_same_mol && r2 >= r_cut2 {
+                    continue;
+                }
+                if r2 == 0.0 {
+                    return Err(ShellffError::InvalidInput(format!(
+                        "atoms {i} and {j} coincide under periodic boundary conditions"
+                    )));
+                }
+                let (pen_w, pol_w) = if !is_same_mol {
+                    (1.0, 1.0)
+                } else if v3 {
+                    if intra_dist == 3 {
+                        (sys.intra_pen_14, 0.0)
+                    } else if intra_dist <= 2 {
+                        (0.0, 0.0)
+                    } else {
+                        (1.0, 1.0)
+                    }
+                } else {
+                    (0.0, 0.0)
+                };
+                if r2 >= r_cut2 && pol_w > 0.0 {
+                    continue;
+                }
+                let r = r2.sqrt();
+                let inv_r = 1.0 / r;
+                let inv_r2 = inv_r * inv_r;
+                let [b0, b1, b2, b3] = ewald_b0123(r, kappa);
+                let in_rcut = r2 < r_cut2;
+                let aj = sys.slater_a[j];
+                let zj = sys.z_val[j];
+                let isaj = if need_thole { inv_sqrt_alpha[j] } else { 0.0 };
+                let (coul, dcoul, dpen_i, dpen_j, dcore) = if in_rcut {
+                    let a_min = ai.min(aj);
+                    let slater_far = opts.kernel == CoulombKernel::Slater && a_min * r > 42.0;
+                    let slater = (!slater_far && pen_w > 0.0 && with_core)
+                        .then(|| slater_pair(ai, aj, r));
+                    let (j_val, dj_val) = if slater_far {
+                        (inv_r, -inv_r2)
+                    } else {
+                        match slater {
+                            Some(k) => (k[0], k[1]),
+                            None => shielded_coulomb(sys, opts, i, j, r),
+                        }
+                    };
+                    let (mut dpi, mut dpj, mut dc) = (0.0, 0.0, 0.0);
+                    if let Some([_, _, f1i, d1i, f1j, d1j]) = slater {
+                        let pen_i = pen_w * (f1i - j_val);
+                        dpi = pen_w * (d1i - dj_val);
+                        let pen_j = pen_w * (f1j - j_val);
+                        dpj = pen_w * (d1j - dj_val);
+                        let core = pen_w * (inv_r - f1i - f1j + j_val);
+                        dc = pen_w * (-inv_r2 - d1i - d1j + dj_val);
+                        phi_core[i] += zj * pen_i;
+                        phi_core[j] += zi * pen_j;
+                        e_core += zi * zj * core;
+                    }
+                    (b0 + (j_val - inv_r), -r * b1 + (dj_val + inv_r2), dpi, dpj, dc)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                };
+                let (t3_mm, t5_mm, t7_mm, t3_pol, t5_pol, t7_pol) = if need_thole {
+                    let inv_r3 = inv_r2 * inv_r;
+                    let inv_r5 = inv_r3 * inv_r2;
+                    let inv_r7 = inv_r5 * inv_r2;
+                    let (mm3, mm5, mm7) = if in_rcut {
+                        let x_thole = opts.a_thole * r2 * r * isai * isaj;
+                        if x_thole > 42.0 {
+                            (b1, b2, b3)
+                        } else {
+                            let e = (-x_thole).exp();
+                            (
+                                b1 - e * inv_r3,
+                                b2 - 3.0 * (1.0 + x_thole) * e * inv_r5,
+                                b3 - 15.0 * (1.0 + x_thole + 0.6 * x_thole * x_thole) * e * inv_r7,
+                            )
+                        }
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    if pol_w > 0.0 {
+                        (mm3, mm5, mm7, mm3, mm5, mm7)
+                    } else {
+                        (mm3, mm5, mm7, b1 - inv_r3, b2 - 3.0 * inv_r5, b3 - 15.0 * inv_r7)
+                    }
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                };
+                if has_mp {
+                    let fi = &frames[i];
+                    let fj = &frames[j];
+                    if fi.has_q || fj.has_q {
+                        let t5_3 = t5_pol * (1.0 / 3.0);
+                        if fj.has_q {
+                            phi_q[i] += t5_3 * dot3(d, mat3_vec(&fj.q_tens, d));
+                        }
+                        if fi.has_q {
+                            phi_q[j] += t5_3 * dot3(d, mat3_vec(&fi.q_tens, d));
+                        }
+                    }
+                    if fi.has_mu || fj.has_mu {
+                        if fi.has_mu {
+                            let mi = fi.mu_perm;
+                            let di = dot3(mi, d);
+                            phi_mu_perm[j] -= t3_pol * di;
+                            for k in 0..3 {
+                                field_mu_perm[3 * j + k] += t5_pol * d[k] * di - t3_pol * mi[k];
+                            }
+                        }
+                        if fj.has_mu {
+                            let mj = fj.mu_perm;
+                            let dj = dot3(mj, d);
+                            phi_mu_perm[i] += t3_pol * dj;
+                            for k in 0..3 {
+                                field_mu_perm[3 * i + k] += t5_pol * d[k] * dj - t3_pol * mj[k];
+                            }
+                        }
+                    }
+                }
+                pairs.push(EwaldPair {
+                    i: i as u32,
+                    j: j as u32,
+                    self_img: false,
+                    d,
+                    r,
+                    coul,
+                    dcoul,
+                    dpen_i,
+                    dpen_j,
+                    dcore,
+                    t3_mm,
+                    t5_mm,
+                    t7_mm,
+                    t3_pol,
+                    t5_pol,
+                    t7_pol,
+                });
+            }
+            continue;
         }
 
-        // 2. Distinct-atom pairs (i < j) across all periodic shifts within r_cut (plus any same-mol excluded pair)
+        // Brute-force small-cell / multi-image fallback
         let mut cur = 0usize;
         for j in (i + 1)..n {
             let same_frag = fi_frag == sys.frag[j];
@@ -1355,55 +1714,71 @@ fn build_pbc_edges(
     }
 
     // Inter-fragment (and periodic-image) donor-acceptor CT edges
+    let ct_clist = PeriodicCellList::try_build(cell, p_box, opts.r_off);
     for i in 0..n {
         if sys.ct_c[i] == 0.0 || sys.ct_class[i] == 0 {
             continue;
         }
-        for j in (i + 1)..n {
+        let mut handle_ct_pair = |j: usize, nv: [i32; 3], lv: [f64; 3]| {
             if sys.ct_class[i] * sys.ct_class[j] != -1 {
-                continue;
+                return;
             }
             let amplitude = sys.ct_c[i] * sys.ct_c[j];
             if amplitude == 0.0 {
-                continue;
+                return;
             }
             let same_frag = sys.frag[i] == sys.frag[j];
-            let same_mol_shift = [
-                shifts[j][0] - shifts[i][0],
-                shifts[j][1] - shifts[i][1],
-                shifts[j][2] - shifts[i][2],
+            if same_frag
+                && nv == [
+                    shifts[j][0] - shifts[i][0],
+                    shifts[j][1] - shifts[i][1],
+                    shifts[j][2] - shifts[i][2],
+                ]
+            {
+                return;
+            }
+            let d = [
+                p_box[i][0] - (p_box[j][0] + lv[0]),
+                p_box[i][1] - (p_box[j][1] + lv[1]),
+                p_box[i][2] - (p_box[j][2] + lv[2]),
             ];
+            let r2 = dot3(d, d);
+            if r2 >= r_off2 || r2 <= 1.0e-12 {
+                return;
+            }
+            let r = r2.sqrt();
             let width = (sys.slater_a[i] * sys.slater_a[j]).sqrt();
             let bias = (sys.ct_delta[i] - sys.v0[i]) - (sys.ct_delta[j] - sys.v0[j]);
-            for &(nv, lv) in &img_shifts {
-                if same_frag && nv == same_mol_shift {
+            let (s, ds_dx) = overlap(width * r);
+            let (f, df) = switch(r, opts.r_on, opts.r_off);
+            edges.push(PbcEdge {
+                edge: Edge {
+                    i,
+                    j,
+                    sigma: amplitude * s * f,
+                    dsigma: amplitude * (ds_dx * width * f + s * df),
+                    bias,
+                    dbias: 0.0,
+                    inter: true,
+                },
+                d,
+                r,
+            });
+        };
+        if let Some(ref cl) = ct_clist {
+            cl.for_each_neighbor(i, |j, nv| {
+                if j > i {
+                    handle_ct_pair(j, nv, cell.lattice_vec(nv));
+                }
+            });
+        } else {
+            for j in (i + 1)..n {
+                if sys.ct_class[i] * sys.ct_class[j] != -1 || sys.ct_c[j] == 0.0 {
                     continue;
                 }
-                let d = [
-                    p_box[i][0] - (p_box[j][0] + lv[0]),
-                    p_box[i][1] - (p_box[j][1] + lv[1]),
-                    p_box[i][2] - (p_box[j][2] + lv[2]),
-                ];
-                let r2 = dot3(d, d);
-                if r2 >= r_off2 || r2 <= 1.0e-12 {
-                    continue;
+                for &(nv, lv) in &img_shifts {
+                    handle_ct_pair(j, nv, lv);
                 }
-                let r = r2.sqrt();
-                let (s, ds_dx) = overlap(width * r);
-                let (f, df) = switch(r, opts.r_on, opts.r_off);
-                edges.push(PbcEdge {
-                    edge: Edge {
-                        i,
-                        j,
-                        sigma: amplitude * s * f,
-                        dsigma: amplitude * (ds_dx * width * f + s * df),
-                        bias,
-                        dbias: 0.0,
-                        inter: true,
-                    },
-                    d,
-                    r,
-                });
             }
         }
     }
@@ -1502,7 +1877,7 @@ fn build_pbc_edges(
 fn apply_ewald_coupled(
     sys: &ShellSystem,
     pairs: &[EwaldPair],
-    recip: &RecipTable,
+    recip: &RecipBackend,
     q: &[f64],
     mu: &[f64],
     w: &mut [f64],
@@ -1510,7 +1885,7 @@ fn apply_ewald_coupled(
     dipoles: bool,
 ) {
     let n = sys.n_atoms();
-    let kappa = recip.kappa;
+    let kappa = recip.kappa();
     let self_q = TWO_OVER_SQRT_PI * kappa; // 2 * kappa / sqrt(pi)
     let self_mu = (4.0 / 3.0) * kappa * kappa * kappa / PI.sqrt();
     for i in 0..n {
@@ -1648,7 +2023,37 @@ fn pairwise_pbc(
         }
     };
 
+    let disp_clist = PeriodicCellList::try_build(cell, p_box, r_cut_disp);
     let run_atom = |i: usize, ex_acc: &mut f64, ed_acc: &mut f64, g_acc: &mut [[f64; 3]], v_acc: &mut [[f64; 3]; 3]| {
+        if let Some(ref cl) = disp_clist {
+            cl.for_each_neighbor(i, |j, nv| {
+                if j <= i {
+                    return;
+                }
+                let same_frag = sys.frag[i] == sys.frag[j];
+                if same_frag
+                    && nv == [
+                        shifts[j][0] - shifts[i][0],
+                        shifts[j][1] - shifts[i][1],
+                        shifts[j][2] - shifts[i][2],
+                    ]
+                {
+                    return;
+                }
+                let lv = cell.lattice_vec(nv);
+                let d = [
+                    p_box[i][0] - (p_box[j][0] + lv[0]),
+                    p_box[i][1] - (p_box[j][1] + lv[1]),
+                    p_box[i][2] - (p_box[j][2] + lv[2]),
+                ];
+                let r2 = dot3(d, d);
+                if r2 >= r_cut2 || r2 <= 1.0e-12 {
+                    return;
+                }
+                eval_pair(i, j, d, r2.sqrt(), 1.0, ex_acc, ed_acc, g_acc, v_acc);
+            });
+            return;
+        }
         for &(_nv, lv) in &half_shifts {
             let d = [-lv[0], -lv[1], -lv[2]];
             let r2 = dot3(d, d);
@@ -1748,6 +2153,7 @@ fn pairwise_pbc(
         }
         let k2 = sys.inter_hb_soft_k2;
         let ion_amp = sys.inter_hb_ion_amp;
+        let hb_clist = PeriodicCellList::try_build(cell, p_box, opts.r_off);
         for &(d_idx, h_idx, r0) in &sys.donor_bonds {
             let u = sub3(unwrapped[h_idx], unwrapped[d_idx]);
             let rdh = dot3(u, u).sqrt();
@@ -1762,68 +2168,79 @@ fn pairwise_pbc(
 
             let mut omega = 0.0;
             let mut g_uhat = [0.0; 3];
-            for &a in &acc_atoms {
+            let mut handle_hb = |a: usize, nv: [i32; 3], lv: [f64; 3]| {
+                if sys.ct_class[a] != -1 {
+                    return;
+                }
                 let same_frag = sys.frag[a] == fh;
-                let same_mol_shift = [
-                    shifts[a][0] - shifts[h_idx][0],
-                    shifts[a][1] - shifts[h_idx][1],
-                    shifts[a][2] - shifts[h_idx][2],
+                if same_frag
+                    && nv == [
+                        shifts[a][0] - shifts[h_idx][0],
+                        shifts[a][1] - shifts[h_idx][1],
+                        shifts[a][2] - shifts[h_idx][2],
+                    ]
+                {
+                    return;
+                }
+                let v = [
+                    p_box[a][0] + lv[0] - p_box[h_idx][0],
+                    p_box[a][1] + lv[1] - p_box[h_idx][1],
+                    p_box[a][2] + lv[2] - p_box[h_idx][2],
                 ];
+                let r2 = dot3(v, v);
+                if r2 >= r_off2 || r2 < 1.0e-12 {
+                    return;
+                }
+                let r = r2.sqrt();
+                let vhat = [v[0] / r, v[1] / r, v[2] / r];
+                let cpsi = dot3(uhat, vhat);
+                if cpsi <= 0.0 {
+                    return;
+                }
                 let width = sqrt_a[h_idx] * sqrt_a[a];
                 let cc = sys.ct_c[h_idx] * sys.ct_c[a];
                 let cc_eff = cc / (1.0_f64 + (cc / INTER_HB_CC_CAP).powi(2)).sqrt();
                 let is_mono_anion = frag_size.get(&sys.frag[a]).copied().unwrap_or(0) == 1
                     && sys.q_formal[a] < 0.0;
                 let q_neg = if is_mono_anion { -sys.q_formal[a] } else { 0.0 };
-
-                for &(nv, lv) in &hb_shifts {
-                    if same_frag && nv == same_mol_shift {
-                        continue;
+                let c3 = cpsi * cpsi * cpsi;
+                let c4 = c3 * cpsi;
+                let (sw, dsw) = switch(r, opts.r_on, opts.r_off);
+                let (ov, dov_dx) = overlap(width * r);
+                let mut term = cc_eff * ov;
+                let mut dterm_dr = cc_eff * dov_dx * width;
+                if q_neg > 0.0 && ion_amp > 0.0 {
+                    let rr = r / INTER_HB_R_ION;
+                    let rr3 = rr * rr * rr;
+                    let den = 1.0 + rr3 * rr;
+                    term += ion_amp * q_neg / den;
+                    dterm_dr += -ion_amp * q_neg * (4.0 * rr3 / INTER_HB_R_ION) / (den * den);
+                }
+                let rad = sw * term;
+                let drad = dsw * term + sw * dterm_dr;
+                omega += rad * c4;
+                let dc = -chi * rad * 4.0 * c3;
+                let mut gv = [0.0; 3];
+                for k in 0..3 {
+                    g_uhat[k] += dc * vhat[k];
+                    gv[k] = -chi * drad * c4 * vhat[k] + dc * (uhat[k] - cpsi * vhat[k]) / r;
+                    grad[a][k] += gv[k];
+                    grad[h_idx][k] -= gv[k];
+                }
+                for p_ax in 0..3 {
+                    for q_ax in 0..3 {
+                        virial[p_ax][q_ax] += gv[p_ax] * v[q_ax];
                     }
-                    // v = (p_box[a] + lv) - p_box[h_idx]
-                    let v = [
-                        p_box[a][0] + lv[0] - p_box[h_idx][0],
-                        p_box[a][1] + lv[1] - p_box[h_idx][1],
-                        p_box[a][2] + lv[2] - p_box[h_idx][2],
-                    ];
-                    let r2 = dot3(v, v);
-                    if r2 >= r_off2 || r2 < 1.0e-12 {
-                        continue;
-                    }
-                    let r = r2.sqrt();
-                    let vhat = [v[0] / r, v[1] / r, v[2] / r];
-                    let cpsi = dot3(uhat, vhat);
-                    if cpsi <= 0.0 {
-                        continue;
-                    }
-                    let c3 = cpsi * cpsi * cpsi;
-                    let c4 = c3 * cpsi;
-                    let (sw, dsw) = switch(r, opts.r_on, opts.r_off);
-                    let (ov, dov_dx) = overlap(width * r);
-                    let mut term = cc_eff * ov;
-                    let mut dterm_dr = cc_eff * dov_dx * width;
-                    if q_neg > 0.0 && ion_amp > 0.0 {
-                        let rr = r / INTER_HB_R_ION;
-                        let rr3 = rr * rr * rr;
-                        let den = 1.0 + rr3 * rr;
-                        term += ion_amp * q_neg / den;
-                        dterm_dr += -ion_amp * q_neg * (4.0 * rr3 / INTER_HB_R_ION) / (den * den);
-                    }
-                    let rad = sw * term;
-                    let drad = dsw * term + sw * dterm_dr;
-                    omega += rad * c4;
-                    let dc = -chi * rad * 4.0 * c3;
-                    let mut gv = [0.0; 3];
-                    for k in 0..3 {
-                        g_uhat[k] += dc * vhat[k];
-                        gv[k] = -chi * drad * c4 * vhat[k] + dc * (uhat[k] - cpsi * vhat[k]) / r;
-                        grad[a][k] += gv[k];
-                        grad[h_idx][k] -= gv[k];
-                    }
-                    for p_ax in 0..3 {
-                        for q_ax in 0..3 {
-                            virial[p_ax][q_ax] += gv[p_ax] * v[q_ax];
-                        }
+                }
+            };
+            if let Some(ref cl) = hb_clist {
+                cl.for_each_neighbor(h_idx, |a, nv| {
+                    handle_hb(a, nv, cell.lattice_vec(nv));
+                });
+            } else {
+                for &a in &acc_atoms {
+                    for &(nv, lv) in &hb_shifts {
+                        handle_hb(a, nv, lv);
                     }
                 }
             }
@@ -1854,8 +2271,20 @@ pub fn eval_model_pbc(
     cell_ang: &[[f64; 3]; 3],
     pbc_opts: PbcOptions,
 ) -> Result<ShellffPbcResult, ShellffError> {
+    eval_model_pbc_with_shell_options(model, pos_ang, cell_ang, pbc_opts, model.options)
+}
+
+/// Evaluate a [`ShellffModel`] under 3D PBC with explicit [`ShellOptions`] override (e.g.
+/// `warm_start_order`, `pcg_tol`, `tcg_steps`).
+pub fn eval_model_pbc_with_shell_options(
+    model: &ShellffModel,
+    pos_ang: &[[f64; 3]],
+    cell_ang: &[[f64; 3]; 3],
+    pbc_opts: PbcOptions,
+    shell_opts: ShellOptions,
+) -> Result<ShellffPbcResult, ShellffError> {
     let sys = &model.system;
-    let opts = &model.options;
+    let opts = &shell_opts;
     let n = sys.n_atoms();
     if pos_ang.len() != n {
         return Err(ShellffError::InvalidInput(format!(
@@ -1884,7 +2313,16 @@ pub fn eval_model_pbc(
     let has_mp = !frames.is_empty();
 
     let (kappa, k_cut) = choose_ewald_params(pbc_opts.r_cut_ewald, pbc_opts.ewald_tol);
-    let recip = RecipTable::build(&cell, &p_box, kappa, k_cut);
+    let recip = match pbc_opts.recip_method {
+        PbcRecipMethod::Direct => RecipBackend::Direct(RecipTable::build(&cell, &p_box, kappa, k_cut)),
+        PbcRecipMethod::Spme {
+            grid_spacing,
+            spline_order,
+        } => RecipBackend::Spme {
+            kappa,
+            table: SpmeTable::build(&cell, &p_box, kappa, grid_spacing, spline_order),
+        },
+    };
     let (pairs, phi_core, e_core, mut phi_q, mut phi_mu_perm, mut field_mu_perm) =
         build_ewald_real_pairs(
             sys,
@@ -1999,24 +2437,53 @@ pub fn eval_model_pbc(
     }
 
     let mut x = vec![0.0; ne + nd];
-    // Warm-start from cached WarmGuess if available
+    // Warm-start from cached WarmGuess / ASPC predictor if available
     if let Ok(guard) = model.warm.try_lock() {
-        if let Some(prev) = guard.as_ref().filter(|g| g.n_atoms == n) {
-            let n_cov = sys.bonds.len().min(ne).min(prev.edge_p.len());
-            for b in 0..n_cov {
-                let (pi, pj, p_val) = prev.edge_p[b];
-                if pi == pbc_edges[b].edge.i && pj == pbc_edges[b].edge.j && root[b] > 0.0 {
-                    x[b] = p_val / root[b];
+        if let Some(prev) =
+            guard.predict(opts.warm_start_order, sys.bonds.len(), opts.tcg_steps > 0)
+        {
+            if prev.n_atoms == n {
+                let n_cov = sys.bonds.len().min(ne).min(prev.edge_p.len());
+                let mut prefix_ok = true;
+                for b in 0..n_cov {
+                    let (pi, pj, p_val) = prev.edge_p[b];
+                    if pi == pbc_edges[b].edge.i && pj == pbc_edges[b].edge.j {
+                        if root[b] > 0.0 {
+                            x[b] = p_val / root[b];
+                        }
+                    } else {
+                        prefix_ok = false;
+                        break;
+                    }
                 }
-            }
-            for (k, slot) in x[ne..].iter_mut().enumerate() {
-                *slot = prev.mu[k / 3][k % 3];
+                if !prefix_ok || ne > n_cov {
+                    let start = if prefix_ok { n_cov } else { 0 };
+                    let old: std::collections::HashMap<(usize, usize), f64> = prev.edge_p[start..]
+                        .iter()
+                        .map(|&(i, j, p)| ((i, j), p))
+                        .collect();
+                    for (b, pe) in pbc_edges.iter().enumerate().skip(start) {
+                        if let Some(&p_val) = old.get(&(pe.edge.i, pe.edge.j)) {
+                            if root[b] > 0.0 {
+                                x[b] = p_val / root[b];
+                            }
+                        }
+                    }
+                }
+                for (k, slot) in x[ne..].iter_mut().enumerate() {
+                    *slot = prev.mu[k / 3][k % 3];
+                }
             }
         }
     }
 
     let mut q_tmp = vec![0.0; n];
     let mut w_tmp = vec![0.0; n];
+    let max_it = if opts.tcg_steps > 0 {
+        opts.tcg_steps
+    } else {
+        opts.pcg_max_iter.max(500)
+    };
     let outcome = pcg(
         |z, out| {
             let (u, mu) = z.split_at(ne);
@@ -2031,9 +2498,9 @@ pub fn eval_model_pbc(
         &rhs,
         &mut x,
         opts.pcg_tol,
-        opts.pcg_max_iter.max(500),
+        max_it,
     );
-    if !outcome.converged {
+    if !outcome.converged && opts.tcg_steps == 0 {
         return Err(ShellffError::SingularSystem(
             "periodic Ewald PCG solver did not converge (non-positive-definite Hessian or iteration cap hit)".into(),
         ));
@@ -2103,9 +2570,9 @@ pub fn eval_model_pbc(
         mu_ind.clone()
     };
 
-    // Update warm guess for subsequent MD / optimization steps
+    // Update warm guess / ASPC history for subsequent MD / optimization steps
     if let Ok(mut slot) = model.warm.try_lock() {
-        *slot = Some(WarmGuess {
+        slot.push(WarmGuess {
             n_atoms: n,
             edge_p: pbc_edges
                 .iter()
@@ -2727,6 +3194,7 @@ mod tests {
             r_cut_ewald: 14.0,
             r_cut_disp: 18.0,
             ewald_tol: 1.0e-11,
+            ..PbcOptions::default()
         };
         let res = eval_model_pbc(&model, &pos, &cell, pbc_opts).unwrap();
 
@@ -2831,6 +3299,7 @@ mod tests {
             r_cut_ewald: 14.0,
             r_cut_disp: 18.0,
             ewald_tol: 1.0e-11,
+            ..PbcOptions::default()
         };
         let r0 = eval_model_pbc(&model, &pos, &cell, pbc_opts).unwrap();
 
@@ -3051,6 +3520,7 @@ mod tests {
             r_cut_ewald: 16.0,
             r_cut_disp: 20.0,
             ewald_tol: 1.0e-11,
+            ..PbcOptions::default()
         };
         let res = eval_model_pbc(&model, &pos, &cell, pbc_opts).unwrap();
         let res_split = eval_model_pbc(&model, &pos_split, &cell, pbc_opts).unwrap();
@@ -3220,6 +3690,7 @@ mod tests {
             r_cut_ewald: 14.0,
             r_cut_disp: 18.0,
             ewald_tol: 1.0e-11,
+            ..PbcOptions::default()
         };
         let res = eval_model_pbc(&model, &pos, &cell, pbc_opts).unwrap();
         let h = 1.0e-5;
@@ -3333,5 +3804,111 @@ mod tests {
         )
         .unwrap();
         assert!(eval_model_pbc(&m_p3, &p_p3, &cell_p3, PbcOptions::default()).is_err());
+    }
+
+    #[test]
+    fn pbc_spme_matches_direct_ewald_and_fd_forces_virial() {
+        let tbl = make_v3_table_with_multipoles();
+        let (z, pos, frag, formal, cell) = test_triclinic_water_box();
+        let model = ShellffModel::build_with_typed_table(
+            &z,
+            &pos,
+            &frag,
+            &formal,
+            None,
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &tbl,
+        )
+        .unwrap();
+        let dir_opts = PbcOptions {
+            r_cut_ewald: 14.0,
+            r_cut_disp: 18.0,
+            ewald_tol: 1.0e-9,
+            recip_method: PbcRecipMethod::Direct,
+        };
+        let spme_opts = PbcOptions {
+            r_cut_ewald: 14.0,
+            r_cut_disp: 18.0,
+            ewald_tol: 1.0e-9,
+            recip_method: PbcRecipMethod::Spme {
+                grid_spacing: 0.7,
+                spline_order: 6,
+            },
+        };
+        let r_dir = eval_model_pbc(&model, &pos, &cell, dir_opts).unwrap();
+        let r_spme = eval_model_pbc(&model, &pos, &cell, spme_opts).unwrap();
+        assert!(
+            (r_dir.energy_ev - r_spme.energy_ev).abs() < 1.0e-5,
+            "SPME energy mismatch vs Direct Ewald: {} vs {}",
+            r_spme.energy_ev,
+            r_dir.energy_ev
+        );
+        let max_df = r_dir
+            .forces
+            .iter()
+            .zip(&r_spme.forces)
+            .flat_map(|(a, b)| (0..3).map(move |k| (a[k] - b[k]).abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(max_df < 5.0e-5, "SPME force mismatch vs Direct Ewald: {max_df}");
+        let mut max_dw = 0.0_f64;
+        for a in 0..3 {
+            for b in 0..3 {
+                max_dw = max_dw.max((r_dir.virial_ev[a][b] - r_spme.virial_ev[a][b]).abs());
+            }
+        }
+        assert!(max_dw < 5.0e-5, "SPME virial mismatch vs Direct Ewald: {max_dw}");
+
+        // Exact FD verification of SPME forces & triclinic virial (must be variational to <1e-6!)
+        let eps = 1.0e-5;
+        let mut max_f_fd = 0.0_f64;
+        for i in 0..pos.len() {
+            for k in 0..3 {
+                let mut pp = pos.clone();
+                let mut pm = pos.clone();
+                pp[i][k] += eps;
+                pm[i][k] -= eps;
+                let ep = eval_model_pbc(&model, &pp, &cell, spme_opts).unwrap().energy_ev;
+                let em = eval_model_pbc(&model, &pm, &cell, spme_opts).unwrap().energy_ev;
+                let f_fd = -(ep - em) / (2.0 * eps);
+                max_f_fd = max_f_fd.max((r_spme.forces[i][k] - f_fd).abs());
+            }
+        }
+        assert!(max_f_fd < 1.0e-6, "SPME force vs FD mismatch: {max_f_fd}");
+
+        for (a, b) in [(0, 0), (1, 2), (2, 1)] {
+            let apply = |s: f64| {
+                let mut de = [[0.0; 3]; 3];
+                de[a][b] = s * eps;
+                let mut p2 = pos.clone();
+                for r in &mut p2 {
+                    let old = *r;
+                    for k in 0..3 {
+                        r[k] = old[k] + de[k][0] * old[0] + de[k][1] * old[1] + de[k][2] * old[2];
+                    }
+                }
+                let mut c2 = cell;
+                for row in 0..3 {
+                    for k in 0..3 {
+                        c2[row][k] = cell[row][k]
+                            + (de[k][0] * cell[row][0]
+                                + de[k][1] * cell[row][1]
+                                + de[k][2] * cell[row][2]);
+                    }
+                }
+                (p2, c2)
+            };
+            let (pp, cp) = apply(1.0);
+            let (pm, cm) = apply(-1.0);
+            let w_fd = (eval_model_pbc(&model, &pp, &cp, spme_opts).unwrap().energy_ev
+                - eval_model_pbc(&model, &pm, &cm, spme_opts).unwrap().energy_ev)
+                / (2.0 * eps);
+            assert!(
+                (r_spme.virial_ev[a][b] - w_fd).abs() < 5.0e-6,
+                "SPME virial[{a}][{b}] vs FD mismatch: {} vs {w_fd}",
+                r_spme.virial_ev[a][b]
+            );
+        }
     }
 }

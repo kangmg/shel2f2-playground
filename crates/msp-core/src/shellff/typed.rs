@@ -11,18 +11,19 @@
 
 use std::collections::HashMap;
 
+use super::gnn::{GraphResiduals, NeuralParamModel};
+use super::graphref::{GraphReference, RefGeom};
 use super::intra::{
     IntraParams, StretchBendTerm, TorsionTerm, UreyBradleyTerm, ANGLE_ANHARM_GAMMA,
-    INTER_HB_SOFT_K2, INTRA_HB_AMP, LINEAR_ANGLE, UB_ANHARM_GAMMA,
+    INTER_HB_ION_AMP, INTER_HB_SOFT_K2, INTRA_HB_AMP, LINEAR_ANGLE, UB_ANHARM_GAMMA,
 };
 use super::params::{AngleFlux, Bond, ShellOptions, ShellSystem, ShellffError};
-use super::topology::neighbour_lists;
 use super::provisional::{
     self, detect_bonds, normalise_bonds, self_repulsion, ParameterTable, ProvisionalSystem,
     TypeParams,
 };
-use super::graphref::{GraphReference, RefGeom};
-use super::reference::{invert_chi_geom, isolated_reference_geom};
+use super::reference::{gauge_fix_reference_geom, invert_chi_geom};
+use super::topology::neighbour_lists;
 use super::typing::{self, ATOM_TYPES};
 use super::units::ANGSTROM_TO_BOHR;
 
@@ -129,12 +130,18 @@ impl Default for ImproperTypeParams {
 /// The universal table: one row per atom type and sparse maps of type tuples.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypedTable {
-    /// Typing scheme version (`"shellff-typing-2"` or legacy `"shellff-typing-1"`).
+    /// Typing scheme version (`"shellff-typing-3"`, `"shellff-typing-2"`, or legacy `"shellff-typing-1"`).
     pub typing_version: String,
     /// `(parameters, chi)` in the order of [`ATOM_TYPES`].
     types: Vec<(TypeParams, f64)>,
     pub bond_sigma: f64,
     pub ct_gap: f64,
+    /// Fitted global H-bond parameters (`None` uses the typing-version default).
+    pub intra_hb_amp: Option<f64>,
+    pub hb_soft_k2: Option<f64>,
+    pub hb_ion_amp: Option<f64>,
+    /// Optional amortized run-once 2D-Graph-MPNN continuous parameterizer (`NA-ShellFF`, v3).
+    pub neural_param: Option<NeuralParamModel>,
     /// Key: [`typing::bond_key`].
     pub bond_types: HashMap<String, BondTypeParams>,
     /// Key: [`typing::angle_key`].
@@ -206,11 +213,25 @@ impl TypedTable {
             types,
             bond_sigma: legacy.bond_sigma,
             ct_gap: legacy.ct_gap,
+            intra_hb_amp: None,
+            hb_soft_k2: None,
+            hb_ion_amp: None,
+            neural_param: None,
             bond_types: HashMap::new(),
             angle_types: HashMap::new(),
             torsion_types: HashMap::new(),
             improper_types: HashMap::new(),
         }
+    }
+
+    /// The UNFITTED `shellff-typing-3` provisional table (v3 physics enabled, zero multipoles).
+    pub fn provisional_v3() -> Self {
+        let mut t = Self::provisional();
+        t.typing_version = typing::TYPING_VERSION_V3.to_string();
+        t.intra_hb_amp = Some(0.0);
+        t.hb_soft_k2 = Some(INTER_HB_SOFT_K2);
+        t.hb_ion_amp = Some(INTER_HB_ION_AMP);
+        t
     }
 
     /// Parameters and `chi` of the atom type `name`.
@@ -243,7 +264,12 @@ impl TypedTable {
     pub fn validate(&self) -> Result<(), ShellffError> {
         let bad = |msg: String| Err(ShellffError::InvalidInput(msg));
         for (name, t, chi) in self.types() {
-            if t.to_row().iter().any(|x| !x.is_finite()) || !chi.is_finite() {
+            if t.to_row().iter().any(|x| !x.is_finite())
+                || !chi.is_finite()
+                || !t.mu_par.is_finite()
+                || !t.q_zz.is_finite()
+                || !t.sigma_c.is_finite()
+            {
                 return bad(format!("atom type {name}: non-finite parameter"));
             }
             if !(t.z_val > 0.0 && t.slater_a > 0.0 && t.alpha > 0.0) {
@@ -251,11 +277,31 @@ impl TypedTable {
                     "atom type {name}: z_val, slater_a and alpha must be > 0"
                 ));
             }
-            if t.eta_extra < 0.0 || t.rep_k < 0.0 || t.c6 < 0.0 || t.sqrt_q < 0.0 || t.ct_c < 0.0 {
+            if t.eta_extra < 0.0
+                || t.rep_k < 0.0
+                || t.c6 < 0.0
+                || t.sqrt_q < 0.0
+                || t.ct_c < 0.0
+                || t.sigma_c < 0.0
+            {
                 return bad(format!(
-                    "atom type {name}: eta_extra, rep_k, c6, sqrt_q and ct_c must be >= 0"
+                    "atom type {name}: eta_extra, rep_k, c6, sqrt_q, ct_c and sigma_c must be >= 0"
                 ));
             }
+        }
+        for (gname, gval) in [
+            ("intra_hb_amp", self.intra_hb_amp),
+            ("hb_soft_k2", self.hb_soft_k2),
+            ("hb_ion_amp", self.hb_ion_amp),
+        ] {
+            if let Some(v) = gval {
+                if !v.is_finite() || v < 0.0 {
+                    return bad(format!("{gname} must be finite and >= 0"));
+                }
+            }
+        }
+        if let Some(gnn) = &self.neural_param {
+            gnn.validate()?;
         }
         if !(self.bond_sigma > 0.0 && self.bond_sigma.is_finite()) {
             return bad("bond_sigma must be finite and > 0".into());
@@ -317,13 +363,15 @@ impl TypedTable {
     }
 }
 
-/// A system built from a typed table, with its atom types.
+/// A system built from a typed table, with its atom types and optional cached GNN residuals.
 #[derive(Clone, Debug)]
 pub struct TypedSystem {
     pub built: ProvisionalSystem,
     pub atom_types: Vec<&'static str>,
     /// Reference geometry the intramolecular terms are built from.
     pub geom: RefGeom,
+    /// Run-once 2D-Graph-MPNN residuals cached during `setup()` (if `table.neural_param` is set).
+    pub gnn_residuals: Option<GraphResiduals>,
 }
 
 /// Build a [`ShellSystem`] from a [`TypedTable`]. Without `ref_charges` the reference charges
@@ -376,6 +424,17 @@ pub fn system_with_typed_table(
         .map(|p| p.map(|x| x * ANGSTROM_TO_BOHR))
         .collect();
     let geom = RefGeom::new(&ref_pos, fragment_ids, &bonds, graph)?;
+    let v2_physics = typing::is_v2_or_newer(&table.typing_version);
+    let v3_physics = typing::is_v3_physics(&table.typing_version);
+    let gnn_res = if v3_physics {
+        table
+            .neural_param
+            .as_ref()
+            .map(|gnn| gnn.predict(z, &bonds, formal_charges, &atom_types))
+    } else {
+        None
+    };
+    let neigh = neighbour_lists(n, &bonds);
     let mut sys = ShellSystem {
         frag: fragment_ids.to_vec(),
         q_formal: formal_charges.to_vec(),
@@ -386,7 +445,8 @@ pub fn system_with_typed_table(
         ct_class,
         bonds: bonds
             .iter()
-            .map(|&(i, j)| {
+            .enumerate()
+            .map(|(b_idx, &(i, j))| {
                 let (ti, tj) = (atom_types[i], atom_types[j]);
                 let bt = table
                     .bond_types
@@ -394,41 +454,85 @@ pub fn system_with_typed_table(
                     .copied()
                     .unwrap_or_default();
                 let r0 = geom.bond_length(i, j);
-                let flux = if ti == tj {
+                let mut flux = if ti == tj {
                     0.0
                 } else if ti < tj {
                     bt.flux
                 } else {
                     -bt.flux
                 };
+                let mut sigma = table.bond_sigma * bt.sigma_scale;
+                let gnn_bond_on = !matches!(ti, "Ow" | "Hw") && !matches!(tj, "Ow" | "Hw");
+                if gnn_bond_on {
+                    if let Some(ref res) = gnn_res {
+                        sigma *= res.bond[b_idx][1].exp();
+                        flux += res.bond[b_idx][2];
+                    }
+                }
                 Bond {
                     i,
                     j,
-                    sigma: table.bond_sigma * bt.sigma_scale,
+                    sigma,
                     flux,
                     r0,
                 }
             })
             .collect(),
         v0: vec![0.0; n],
+        v3_physics,
+        intra_pen_14: if v3_physics { 0.5 } else { 0.0 },
         ..ShellSystem::default()
     };
     for (i, name) in atom_types.iter().enumerate() {
         let (t, chi) = table.get(name).expect("typing returns known type names");
-        sys.ct_c
-            .push(if sys.ct_class[i] == 0 { 0.0 } else { t.ct_c });
+        // Water (`Ow`, `Hw`) and monatomic ions (`deg == 0`) have fixed invariant 2D graphs with
+        // dedicated base-table atom types; keep them governed purely by the bounded base table.
+        let gnn_atom_on = !neigh[i].is_empty() && !matches!(*name, "Ow" | "Hw");
+        let g = if gnn_atom_on {
+            gnn_res.as_ref().map(|r| r.atom[i])
+        } else {
+            None
+        };
+        let a = t.slater_a * g.map_or(1.0, |v| v[1].exp());
+        let eta_ex = t.eta_extra * g.map_or(1.0, |v| v[2].exp());
+        let alpha = t.alpha * g.map_or(1.0, |v| v[3].exp());
+        let rep_k = t.rep_k * g.map_or(1.0, |v| v[4].exp());
+        let c6 = t.c6 * g.map_or(1.0, |v| v[5].exp());
+        let ct_c = if sys.ct_class[i] == 0 {
+            0.0
+        } else {
+            t.ct_c * g.map_or(1.0, |v| v[6].exp())
+        };
+        let chi_i = *chi + g.map_or(0.0, |v| v[0]);
+        sys.ct_c.push(ct_c);
         sys.z_val.push(t.z_val);
-        sys.slater_a.push(t.slater_a);
-        sys.eta
-            .push(self_repulsion(opts.kernel, t.slater_a) + t.eta_extra);
-        sys.alpha.push(t.alpha);
-        sys.rep_k.push(t.rep_k);
-        sys.c6.push(t.c6);
+        sys.slater_a.push(a);
+        sys.eta.push(self_repulsion(opts.kernel, a) + eta_ex);
+        sys.alpha.push(alpha);
+        sys.rep_k.push(rep_k);
+        sys.c6.push(c6);
         sys.sqrt_q.push(t.sqrt_q);
-        sys.chi.push(*chi);
+        sys.chi.push(chi_i);
+        if v3_physics {
+            let mu_p = t.mu_par + g.map_or(0.0, |v| v[7]);
+            let qz = t.q_zz + g.map_or(0.0, |v| v[8]);
+            let is_sig_hal = matches!(*name, "Clc" | "Brc" | "Ic");
+            let sc = if is_sig_hal {
+                (t.sigma_c + g.map_or(0.0, |v| v[9])).max(0.0)
+            } else {
+                0.0
+            };
+            sys.mu_par.push(mu_p);
+            sys.q_zz.push(qz);
+            sys.sigma_c.push(sc);
+        }
     }
-    if table.typing_version == typing::TYPING_VERSION {
-        sys.inter_hb_soft_k2 = INTER_HB_SOFT_K2;
+    if v3_physics {
+        sys.rebuild_intra_near();
+    }
+    if v2_physics {
+        sys.inter_hb_soft_k2 = table.hb_soft_k2.unwrap_or(INTER_HB_SOFT_K2);
+        sys.inter_hb_ion_amp = table.hb_ion_amp.unwrap_or(INTER_HB_ION_AMP);
         for b in &sys.bonds {
             let (ti, tj) = (atom_types[b.i], atom_types[b.j]);
             if typing::type_z(tj) == Some(1) && typing::ct_class(tj) == 1 {
@@ -438,12 +542,18 @@ pub fn system_with_typed_table(
             }
         }
     }
+    if v3_physics {
+        for (i, name) in atom_types.iter().enumerate() {
+            if matches!(*name, "Clc" | "Brc" | "Ic") && neigh[i].len() == 1 && sys.sigma_c[i] > 0.0 {
+                sys.sigma_holes.push((neigh[i][0], i));
+            }
+        }
+    }
     let mut bond_lookup: HashMap<(usize, usize), (usize, usize, usize)> = HashMap::new();
     for (b_idx, b) in sys.bonds.iter().enumerate() {
         let key = if b.i < b.j { (b.i, b.j) } else { (b.j, b.i) };
         bond_lookup.insert(key, (b_idx, b.i, b.j));
     }
-    let neigh = neighbour_lists(n, &bonds);
     for (j, nb) in neigh.iter().enumerate() {
         for (x, &i) in nb.iter().enumerate() {
             for &k in &nb[x + 1..] {
@@ -477,13 +587,15 @@ pub fn system_with_typed_table(
         }
     }
     let mut q0 = match ref_charges {
-        Some(q) => q.to_vec(),
+        Some(q) => {
+            invert_chi_geom(&mut sys, &geom, q, opts)?;
+            q.to_vec()
+        }
         None => {
             sys.validate(opts)?;
-            isolated_reference_geom(&sys, &geom, opts)?.1
+            gauge_fix_reference_geom(&mut sys, &geom, opts)?
         }
     };
-    invert_chi_geom(&mut sys, &geom, &q0, opts)?;
     for atoms in sys.fragment_atoms() {
         let excess: f64 = atoms.iter().map(|&a| sys.q_formal[a] - q0[a]).sum();
         for &a in &atoms {
@@ -499,23 +611,45 @@ pub fn system_with_typed_table(
         },
         atom_types,
         geom,
+        gnn_residuals: gnn_res,
     })
 }
 
-/// Apply the type-tuple entries of `table` to the generic intramolecular terms.
+/// Apply the type-tuple entries of `table` (and optional run-once GNN bond/torsion residuals)
+/// to the generic intramolecular terms.
 pub fn apply_intra_table(
     params: &mut IntraParams,
     geom: &RefGeom,
     types: &[&str],
     table: &TypedTable,
 ) {
-    for b in &mut params.bonds {
+    apply_intra_table_with_gnn(params, geom, types, table, None);
+}
+
+pub fn apply_intra_table_with_gnn(
+    params: &mut IntraParams,
+    geom: &RefGeom,
+    types: &[&str],
+    table: &TypedTable,
+    gnn_res: Option<&GraphResiduals>,
+) {
+    let mut bond_idx_map: HashMap<(usize, usize), usize> = HashMap::new();
+    for (b_idx, b) in params.bonds.iter_mut().enumerate() {
+        let bk = if b.i < b.j { (b.i, b.j) } else { (b.j, b.i) };
+        bond_idx_map.insert(bk, b_idx);
         if let Some(t) = table
             .bond_types
             .get(&typing::bond_key(types[b.i], types[b.j]))
         {
             b.k *= t.k_scale;
             b.de *= t.de_scale;
+        }
+        if let Some(res) = gnn_res {
+            let gnn_bond_on =
+                !matches!(types[b.i], "Ow" | "Hw") && !matches!(types[b.j], "Ow" | "Hw");
+            if gnn_bond_on {
+                b.k *= res.bond[b_idx][0].exp();
+            }
         }
     }
     for a in &mut params.angles {
@@ -545,13 +679,16 @@ pub fn apply_intra_table(
             }
         }
     }
-    let v2_physics = table.typing_version == typing::TYPING_VERSION;
+    let v2_physics = typing::is_v2_or_newer(&table.typing_version);
+    let v3_physics = typing::is_v3_physics(&table.typing_version);
     params.donor_bonds.clear();
     if v2_physics {
         params.angle_anharm = ANGLE_ANHARM_GAMMA;
         params.ub_anharm = UB_ANHARM_GAMMA;
-        params.intra_hb_amp = INTRA_HB_AMP;
-        params.inter_hb_soft_k2 = INTER_HB_SOFT_K2;
+        params.intra_hb_amp = table
+            .intra_hb_amp
+            .unwrap_or(if v3_physics { 0.0 } else { INTRA_HB_AMP });
+        params.inter_hb_soft_k2 = table.hb_soft_k2.unwrap_or(INTER_HB_SOFT_K2);
         for b in &params.bonds {
             let (ti, tj) = (types[b.i], types[b.j]);
             if typing::type_z(tj) == Some(1) && typing::ct_class(tj) == 1 {
@@ -599,10 +736,6 @@ pub fn apply_intra_table(
                 .torsion_types
                 .get(&typing::torsion_key(types[t.j], types[t.k]))
         };
-        let Some(entry) = entry_opt else {
-            continue;
-        };
-        t.v *= entry.scale;
         let &(cnt, max_pi, max_pl, p_cnt) = &meta_by_bond[&(t.j, t.k)];
         let all_share = 1.0 / cnt as f64;
         let p_share = if !v2_physics || p_cnt == 0 {
@@ -612,42 +745,74 @@ pub fn apply_intra_table(
         } else {
             0.0
         };
-        for (order, &v) in entry.v.iter().enumerate() {
-            let n_ord = order as u32 + 1;
-            let share = if n_ord <= 2 { p_share } else { all_share };
-            if v != 0.0 && share != 0.0 {
+        if let Some(entry) = entry_opt {
+            t.v *= entry.scale;
+            for (order, &v) in entry.v.iter().enumerate() {
+                let n_ord = order as u32 + 1;
+                let share = if n_ord <= 2 { p_share } else { all_share };
+                if v != 0.0 && share != 0.0 {
+                    extra.push(TorsionTerm {
+                        i: t.i,
+                        j: t.j,
+                        k: t.k,
+                        l: t.l,
+                        n: n_ord,
+                        v: v * share,
+                        sign: 1.0,
+                    });
+                }
+            }
+            if entry.v4 != 0.0 && p_share != 0.0 {
                 extra.push(TorsionTerm {
                     i: t.i,
                     j: t.j,
                     k: t.k,
                     l: t.l,
-                    n: n_ord,
-                    v: v * share,
+                    n: 4,
+                    v: entry.v4 * p_share,
+                    sign: 1.0,
+                });
+            }
+            if entry.v6 != 0.0 && all_share != 0.0 {
+                extra.push(TorsionTerm {
+                    i: t.i,
+                    j: t.j,
+                    k: t.k,
+                    l: t.l,
+                    n: 6,
+                    v: entry.v6 * all_share,
                     sign: 1.0,
                 });
             }
         }
-        if entry.v4 != 0.0 && p_share != 0.0 {
-            extra.push(TorsionTerm {
-                i: t.i,
-                j: t.j,
-                k: t.k,
-                l: t.l,
-                n: 4,
-                v: entry.v4 * p_share,
-                sign: 1.0,
-            });
-        }
-        if entry.v6 != 0.0 && all_share != 0.0 {
-            extra.push(TorsionTerm {
-                i: t.i,
-                j: t.j,
-                k: t.k,
-                l: t.l,
-                n: 6,
-                v: entry.v6 * all_share,
-                sign: 1.0,
-            });
+        // Run-once 2D-Graph-MPNN torsion residuals (v3); masked on saturated hydrocarbon
+        // C3-C3 torsions (`C3/HC - C3 - C3 - C3/HC`) so aliphatic alkane conformers stay
+        // governed by the physically bounded base-table `C3-C3` Fourier terms.
+        let is_hydrocarbon_c3c3 = types[t.j] == "C3"
+            && types[t.k] == "C3"
+            && matches!(types[t.i], "C3" | "HC")
+            && matches!(types[t.l], "C3" | "HC");
+        if !is_hydrocarbon_c3c3 {
+            if let (Some(gnn), Some(res)) = (table.neural_param.as_ref(), gnn_res) {
+                let bk = if t.j < t.k { (t.j, t.k) } else { (t.k, t.j) };
+                if let Some(&b_idx) = bond_idx_map.get(&bk) {
+                    let dv = gnn.predict_torsion(res, t.i, t.j, t.k, t.l, &res.bond_feats[b_idx]);
+                    for (c, &n_ord) in [1u32, 2, 3, 4].iter().enumerate() {
+                        let share = if n_ord == 3 { all_share } else { p_share };
+                        if dv[c] != 0.0 && share != 0.0 {
+                            extra.push(TorsionTerm {
+                                i: t.i,
+                                j: t.j,
+                                k: t.k,
+                                l: t.l,
+                                n: n_ord,
+                                v: dv[c] * share,
+                                sign: 1.0,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
     params.torsions.extend(extra);
@@ -1167,5 +1332,257 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn v3_halogen_sigma_hole_multipoles_match_fd_and_pcg() {
+        use crate::shellff::Solver;
+        // F-I ... NH3 halogen bond (off-axis slightly so angular sigma-hole + multipole torques are all active!)
+        let z = [9, 53, 7, 1, 1, 1];
+        let pos = vec![
+            [0.0, 0.0, 0.0],
+            [1.92, 0.0, 0.0],
+            [4.55, 0.35, -0.18],
+            [5.05, 1.10, 0.12],
+            [5.02, -0.45, 0.25],
+            [4.88, 0.42, -1.12],
+        ];
+        let frag = [0, 0, 1, 1, 1, 1];
+        let fc = [0.0; 6];
+        let mut table = TypedTable::provisional_v3();
+        // Activate 1-coord permanent dipole, sigma-hole quadrupole, sigma-hole CT on Ic/Fi,
+        // and 3-coord pyramidal dipole + quadrupole on N3!
+        for (name, mp, qz, sc) in [
+            ("Fi", 0.22, -0.35, 0.0),
+            ("Ic", -0.18, 1.45, 0.72),
+            ("N3", 0.31, -0.55, 0.0),
+            ("HN", 0.08, 0.15, 0.0),
+        ] {
+            let (mut tp, chi) = *table.get(name).unwrap();
+            tp.mu_par = mp;
+            tp.q_zz = qz;
+            tp.sigma_c = sc;
+            table.set_type(name, tp, chi).unwrap();
+        }
+        let model_dense = ShellffModel::build_with_typed_table(
+            &z,
+            &pos,
+            &frag,
+            &fc,
+            None,
+            None,
+            ShellOptions {
+                solver: Solver::Dense,
+                ..ShellOptions::default()
+            },
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        let model_pcg = ShellffModel::build_with_typed_table(
+            &z,
+            &pos,
+            &frag,
+            &fc,
+            None,
+            None,
+            ShellOptions {
+                solver: Solver::Pcg,
+                ..ShellOptions::default()
+            },
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        assert_eq!(model_dense.system.sigma_holes.len(), 1);
+        let res_d = model_dense.eval(&pos).unwrap();
+        let res_p = model_pcg.eval(&pos).unwrap();
+        assert!(
+            (res_d.energy_ev - res_p.energy_ev).abs() < 1e-9,
+            "dense vs pcg energy mismatch: {} vs {}",
+            res_d.energy_ev,
+            res_p.energy_ev
+        );
+        for i in 0..6 {
+            for ax in 0..3 {
+                assert!(
+                    (res_d.forces[i][ax] - res_p.forces[i][ax]).abs() < 1e-8,
+                    "dense vs pcg force mismatch at ({i},{ax})"
+                );
+            }
+        }
+        // Central finite differences on EVERY atom & axis!
+        let h = 1e-5;
+        for atom in 0..6 {
+            for axis in 0..3 {
+                let mut p = pos.clone();
+                p[atom][axis] += h;
+                let ep = model_dense.eval(&p).unwrap().energy_ev;
+                p[atom][axis] -= 2.0 * h;
+                let em = model_dense.eval(&p).unwrap().energy_ev;
+                let fd = -(ep - em) / (2.0 * h);
+                assert!(
+                    (fd - res_d.forces[atom][axis]).abs() < 1e-5,
+                    "HAL FD mismatch atom {atom} axis {axis}: fd={fd} vs analytic={}",
+                    res_d.forces[atom][axis]
+                );
+            }
+        }
+        // Size-consistency check at 500 A separation: E_inter -> 0!
+        let mut far = pos.clone();
+        for p in &mut far[2..] {
+            p[0] += 500.0;
+        }
+        let res_far = model_dense.eval(&far).unwrap();
+        assert!(
+            res_far.terms.inter().abs() < 1e-6,
+            "dissociation inter energy not zero: {}",
+            res_far.terms.inter()
+        );
+    }
+
+    #[test]
+    fn v3_intra_15_core_pen_thole_pol_multipoles_and_gnn_match_fd() {
+        // Folded 1,3-propanediol-like chain HO-CH2-CH2-CH2-OH with 1-4 and 1-5+ H-bond contact
+        // plus a carbonyl C=O branch (tests 1-coord, 2-coord, 3-coord quadrupoles + 1-5+ pol + GNN!).
+        // Atoms: O(0)-C(1)-C(2)-C(3)-O(4)-H(5), H(6) on O(0), =O(7) on C(1), H(8,9) on C(2), H(10,11) on C(3)
+        let z = [8, 6, 6, 6, 8, 1, 1, 8, 1, 1, 1, 1];
+        let pos = vec![
+            [0.00, 0.00, 0.00],    // 0: OHc
+            [1.34, 0.10, 0.05],    // 1: Cco (3-coord planar!)
+            [2.05, 1.42, 0.12],    // 2: C3
+            [1.25, 2.65, -0.25],   // 3: C3
+            [-0.08, 2.45, 0.15],   // 4: OH (2-coord!)
+            [-0.45, 1.62, -0.18],  // 5: HO (1-5+ close to O(0) and O(7)!)
+            [-0.42, -0.82, 0.22],  // 6: HO
+            [1.92, -0.95, -0.15],  // 7: Oco (1-coord!)
+            [2.95, 1.40, -0.48],   // 8: HC
+            [2.32, 1.52, 1.18],    // 9: HC
+            [1.28, 2.88, -1.32],   // 10: HC
+            [1.68, 3.52, 0.25],    // 11: HC
+        ];
+        let bonds = vec![
+            (0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (0, 6), (1, 7),
+            (2, 8), (2, 9), (3, 10), (3, 11),
+        ];
+        let frag = [0u32; 12];
+        let fc = [0.0; 12];
+        let mut table = TypedTable::provisional_v3();
+        for (name, mp, qz) in [
+            ("OH", 0.24, -0.32),
+            ("OHc", 0.20, -0.28),
+            ("Oco", 0.30, 0.42),
+            ("Cco", 0.05, -0.50),
+            ("HO", -0.10, 0.12),
+        ] {
+            let (mut tp, chi) = *table.get(name).unwrap();
+            tp.mu_par = mp;
+            tp.q_zz = qz;
+            table.set_type(name, tp, chi).unwrap();
+        }
+        // Attach a non-zero seeded 2D-Graph MPNN!
+        let mut gnn = NeuralParamModel::zeros(8, 2);
+        let mut s: u64 = 0x1234_5678_9ABC;
+        let mut rng = || -> f64 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 11) as f64) / ((1u64 << 53) as f64) - 0.5) * 0.25
+        };
+        for x in gnn.w_in.iter_mut().chain(&mut gnn.b_in).chain(&mut gnn.type_emb)
+            .chain(&mut gnn.w_a1).chain(&mut gnn.w_a2).chain(&mut gnn.w_bs).chain(&mut gnn.w_bk)
+            .chain(&mut gnn.w_bsig).chain(&mut gnn.w_bflux).chain(&mut gnn.w_tc).chain(&mut gnn.w_t2)
+        {
+            *x = rng();
+        }
+        for l in &mut gnn.layers {
+            for x in l.w_m1.iter_mut().chain(&mut l.w_m2).chain(&mut l.w_u1).chain(&mut l.w_u2) {
+                *x = rng();
+            }
+        }
+        table.neural_param = Some(gnn);
+
+        let model = ShellffModel::build_with_typed_table(
+            &z,
+            &pos,
+            &frag,
+            &fc,
+            None,
+            Some(&bonds),
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        assert!(model.system.has_intra_pol());
+        let mut moved = pos.clone();
+        moved[5][0] += 0.08;
+        moved[5][1] -= 0.06;
+        moved[7][2] += 0.05;
+        let out = model.eval(&moved).unwrap();
+        // Verify induced dipoles are actually non-zero on a single fragment with 1-5+ pairs!
+        assert!(out.dipoles.iter().flatten().any(|&x| x.abs() > 1e-4));
+        let h = 1e-5;
+        for atom in [0usize, 1, 4, 5, 6, 7] {
+            for axis in 0..3 {
+                let mut p = moved.clone();
+                p[atom][axis] += h;
+                let ep = model.eval(&p).unwrap().energy_ev;
+                p[atom][axis] -= 2.0 * h;
+                let em = model.eval(&p).unwrap().energy_ev;
+                let fd = -(ep - em) / (2.0 * h);
+                assert!(
+                    (fd - out.forces[atom][axis]).abs() < 1e-5,
+                    "INTRA v3+GNN FD mismatch atom {atom} axis {axis}: fd={fd} vs analytic={}",
+                    out.forces[atom][axis]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v3_ref_charges_inversion_is_exact() {
+        // Folded ethylene glycol (has 1-4 and 1-5+ pairs + multipoles + 1-5+ Thole dipoles)
+        let z = [8, 6, 6, 8, 1, 1, 1, 1, 1, 1];
+        let pos = vec![
+            [-1.40, 0.20, 0.00],
+            [-0.70, -0.50, 0.50],
+            [0.70, -0.50, -0.20],
+            [1.40, 0.50, 0.40],
+            [-1.00, 1.05, 0.15],
+            [-0.75, -0.15, 1.53],
+            [-1.15, -1.49, 0.42],
+            [0.65, -0.25, -1.26],
+            [1.15, -1.49, -0.08],
+            [2.30, 0.35, 0.15],
+        ];
+        let frag = [0u32; 10];
+        let fc = [0.0; 10];
+        let q_ref = [-0.60, 0.20, 0.20, -0.60, 0.35, 0.05, 0.05, 0.05, 0.05, 0.25];
+        let mut table = TypedTable::provisional_v3();
+        for (name, mp, qz) in [("OH", 0.24, -0.32), ("HO", -0.10, 0.12), ("C3", 0.05, -0.15)] {
+            let (mut tp, chi) = *table.get(name).unwrap();
+            tp.mu_par = mp;
+            tp.q_zz = qz;
+            table.set_type(name, tp, chi).unwrap();
+        }
+        let model = ShellffModel::build_with_typed_table(
+            &z,
+            &pos,
+            &frag,
+            &fc,
+            Some(&q_ref),
+            None,
+            ShellOptions::default(),
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        let out = model.eval(&pos).unwrap();
+        let max_dq = out
+            .charges
+            .iter()
+            .zip(&q_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_dq < 1.0e-11, "v3 ref_charges inversion mismatch: max_dq={max_dq}");
     }
 }

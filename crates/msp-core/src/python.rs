@@ -1,4 +1,5 @@
 //! PyO3 bindings: the `msp_core` API of `DESIGN.md`.
+#![allow(clippy::useless_conversion)]
 
 use std::sync::{Arc, Mutex};
 
@@ -9,9 +10,11 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::microsolv::{self, MicrosolvOptions, Progress};
 use crate::model::{build_model_with_graph, energy_forces, isolated_charges, total_dipole};
-use crate::optimize::{Lbfgs, LbfgsOptions};
+use crate::optimize::{Eval, Lbfgs, LbfgsOptions};
 use crate::shellff::units::ANGSTROM_TO_BOHR;
-use crate::shellff::{GraphReference, ShellffModel};
+use crate::shellff::{
+    detect_fragments_pbc, unwrap_positions_pbc, GraphReference, PbcOptions, ShellffModel,
+};
 use crate::table_json::{typed_table_from_json, LoadedTable, DEFAULT_TABLE_JSON};
 use crate::topo::{assign_formal_charges, detect_fragments};
 
@@ -62,7 +65,7 @@ impl PyShellffTable {
         })
     }
 
-    /// The table shipped inside the extension (2026.12.5).
+    /// The table shipped inside the extension (2026.12.6).
     #[staticmethod]
     fn default() -> PyResult<Self> {
         Self::from_json(DEFAULT_TABLE_JSON)
@@ -157,7 +160,56 @@ struct PyShellffModel {
     qf: Vec<f64>,
 }
 
+fn parse_cell(cell: Option<&Bound<'_, PyAny>>) -> PyResult<Option<[[f64; 3]; 3]>> {
+    match cell {
+        None => Ok(None),
+        Some(c) if c.is_none() => Ok(None),
+        Some(c) => {
+            let arr: PyArrayLike2<'_, f64, AllowTypeChange> = c.extract()?;
+            let pts = points(&arr, Some(3), "cell")?;
+            Ok(Some([pts[0], pts[1], pts[2]]))
+        }
+    }
+}
+
+fn mat3<'py>(py: Python<'py>, m: &[[f64; 3]; 3]) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    rows(py, m)
+}
+
 impl PyShellffModel {
+    fn eval_pbc_dict<'py>(
+        &self,
+        py: Python<'py>,
+        pos: &[[f64; 3]],
+        cell: &[[f64; 3]; 3],
+        pbc_opts: PbcOptions,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let model = &self.inner;
+        let r = py
+            .allow_threads(|| model.eval_pbc_with_options(pos, cell, pbc_opts))
+            .map_err(verr)?;
+        let d = PyDict::new_bound(py);
+        d.set_item("energy", r.energy_ev)?;
+        d.set_item("forces", rows(py, &r.forces)?)?;
+        d.set_item("virial", mat3(py, &r.virial_ev)?)?;
+        d.set_item("stress", mat3(py, &r.stress_ev_a3)?)?;
+        d.set_item("charges", vec1(py, &r.charges))?;
+        d.set_item("dipoles", rows(py, &r.dipoles)?)?;
+        let t = &r.terms;
+        let terms = PyDict::new_bound(py);
+        for (k, v) in [
+            ("charge_functional", t.charge_functional),
+            ("exchange_repulsion", t.exchange_repulsion),
+            ("dispersion", t.dispersion),
+            ("inter", t.inter()),
+            ("intra", t.intra.total()),
+        ] {
+            terms.set_item(k, v)?;
+        }
+        d.set_item("terms", terms)?;
+        Ok(d)
+    }
+
     fn eval_dict<'py>(&self, py: Python<'py>, pos: &[[f64; 3]]) -> PyResult<Bound<'py, PyDict>> {
         let model = &self.inner;
         let r = py.allow_threads(|| model.eval(pos)).map_err(verr)?;
@@ -277,12 +329,33 @@ impl PyShellffModel {
 
     /// Energy (eV), forces (eV/A), charges (e), induced dipoles (e A), total dipole
     /// `sum q r + sum mu` (e A) and energy terms (eV) at `pos` (A).
+    /// When `cell` (3x3 lattice vectors in A, rows = a, b, c) is given, evaluates under 3D
+    /// Periodic Boundary Conditions (Ewald + multi-image short-range) and also returns
+    /// `virial` (3x3, eV) and `stress` (3x3, eV/A^3).
+    #[pyo3(signature = (pos, cell=None, *, r_cut_ewald=None, r_cut_disp=None, ewald_tol=None))]
     fn eval<'py>(
         &self,
         py: Python<'py>,
         pos: PyArrayLike2<'py, f64, AllowTypeChange>,
+        cell: Option<&Bound<'py, PyAny>>,
+        r_cut_ewald: Option<f64>,
+        r_cut_disp: Option<f64>,
+        ewald_tol: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let pos = points(&pos, Some(self.z.len()), "pos")?;
+        if let Some(cell_mat) = parse_cell(cell)? {
+            let mut opts = PbcOptions::default();
+            if let Some(v) = r_cut_ewald {
+                opts.r_cut_ewald = v * ANGSTROM_TO_BOHR;
+            }
+            if let Some(v) = r_cut_disp {
+                opts.r_cut_disp = v * ANGSTROM_TO_BOHR;
+            }
+            if let Some(v) = ewald_tol {
+                opts.ewald_tol = v;
+            }
+            return self.eval_pbc_dict(py, &pos, &cell_mat, opts);
+        }
         self.eval_dict(py, &pos)
     }
 
@@ -310,11 +383,13 @@ fn wants_stop(ret: &Bound<'_, PyAny>) -> bool {
     ret.extract::<bool>().map(|b| !b).unwrap_or(false) && !ret.is_none()
 }
 
-/// L-BFGS geometry optimisation with shellff (charges re-solved every step). The GIL is
-/// released between callback calls; `callback(step, energy, fmax, pos)` runs at step 0, every
-/// `report_every` steps and at the end, and stops the run by returning False.
+/// L-BFGS geometry optimisation with shellff (charges re-solved every step). Supports both
+/// non-periodic clusters (`cell=None`) and 3D periodic cells (`cell` 3x3 lattice vectors in A,
+/// rows = a, b, c). The GIL is released between callback calls; `callback(step, energy, fmax, pos)`
+/// runs at step 0, every `report_every` steps and at the end, and stops the run by returning False.
 #[pyfunction]
-#[pyo3(signature = (model, pos, fmax=0.05, max_steps=500, report_every=1, callback=None))]
+#[pyo3(signature = (model, pos, fmax=0.05, max_steps=500, report_every=1, callback=None, cell=None, *, r_cut_ewald=None, r_cut_disp=None, ewald_tol=None))]
+#[allow(clippy::too_many_arguments)]
 fn optimize<'py>(
     py: Python<'py>,
     model: &PyShellffModel,
@@ -323,14 +398,50 @@ fn optimize<'py>(
     max_steps: usize,
     report_every: usize,
     callback: Option<Bound<'py, PyAny>>,
+    cell: Option<&Bound<'py, PyAny>>,
+    r_cut_ewald: Option<f64>,
+    r_cut_disp: Option<f64>,
+    ewald_tol: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let pos0 = points(&pos, Some(model.z.len()), "pos")?;
     if !(fmax > 0.0 && fmax.is_finite()) {
         return Err(verr("fmax must be > 0"));
     }
+    let cell_mat = parse_cell(cell)?;
+    let mut pbc_opts = PbcOptions::default();
+    if let Some(v) = r_cut_ewald {
+        pbc_opts.r_cut_ewald = v * ANGSTROM_TO_BOHR;
+    }
+    if let Some(v) = r_cut_disp {
+        pbc_opts.r_cut_disp = v * ANGSTROM_TO_BOHR;
+    }
+    if let Some(v) = ewald_tol {
+        pbc_opts.ewald_tol = v;
+    }
+    if cell_mat.is_some() {
+        pbc_opts.validate().map_err(verr)?;
+    }
     let inner: &ShellffModel = &model.inner;
     let mut opt = py
-        .allow_threads(|| Lbfgs::new(|p: &[[f64; 3]]| energy_forces(inner, p), pos0, LbfgsOptions::default()))
+        .allow_threads(|| {
+            Lbfgs::new(
+                move |p: &[[f64; 3]]| -> Result<Eval, String> {
+                    if let Some(c) = cell_mat {
+                        let r = inner
+                            .eval_pbc_with_options(p, &c, pbc_opts)
+                            .map_err(|e| e.to_string())?;
+                        Ok(Eval {
+                            energy: r.energy_ev,
+                            forces: r.forces,
+                        })
+                    } else {
+                        energy_forces(inner, p)
+                    }
+                },
+                pos0,
+                LbfgsOptions::default(),
+            )
+        })
         .map_err(verr)?;
     let every = report_every.max(1);
     let call = |opt_steps: usize, e: f64, fm: f64, p: &[[f64; 3]]| -> PyResult<bool> {
@@ -385,7 +496,11 @@ fn optimize<'py>(
         call(opt.steps, opt.energy, opt.fmax(), &opt.pos)?;
     }
     let fm = opt.fmax();
-    let d = model.eval_dict(py, &opt.pos)?;
+    let d = if let Some(c) = cell_mat {
+        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts)?
+    } else {
+        model.eval_dict(py, &opt.pos)?
+    };
     d.set_item("pos", rows(py, &opt.pos)?)?;
     d.set_item("steps", opt.steps)?;
     d.set_item("converged", fm <= fmax)?;
@@ -513,11 +628,19 @@ fn microsolvate<'py>(
     Ok(out)
 }
 
-/// Fragment ids from covalent connectivity (shellff bond rule).
+/// Fragment ids from covalent connectivity (shellff bond rule); supports optional periodic `cell` (3x3, A).
 #[pyfunction(name = "detect_fragments")]
-fn py_detect_fragments(z: &Bound<'_, PyAny>, pos: PyArrayLike2<'_, f64, AllowTypeChange>) -> PyResult<Vec<u32>> {
+#[pyo3(signature = (z, pos, cell=None))]
+fn py_detect_fragments(
+    z: &Bound<'_, PyAny>,
+    pos: PyArrayLike2<'_, f64, AllowTypeChange>,
+    cell: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<u32>> {
     let z = parse_z(z)?;
     let pos = points(&pos, Some(z.len()), "pos")?;
+    if let Some(cell_mat) = parse_cell(cell)? {
+        return detect_fragments_pbc(&z, &pos, &cell_mat).map_err(verr);
+    }
     detect_fragments(&z, &pos).map_err(verr)
 }
 
@@ -553,6 +676,25 @@ fn py_atom_types(
     crate::shellff::typing::atom_types(&z, &bonds, Some(&qf)).map_err(verr)
 }
 
+/// Unwrap atomic coordinates (A) per covalent fragment across 3D periodic boundaries using
+/// valence-safe bond perception and exact triclinic minimum-image displacements.
+#[pyfunction(name = "unwrap_fragments")]
+#[pyo3(signature = (z, pos, fragment_ids, cell))]
+fn py_unwrap_fragments<'py>(
+    py: Python<'py>,
+    z: &Bound<'py, PyAny>,
+    pos: PyArrayLike2<'py, f64, AllowTypeChange>,
+    fragment_ids: &Bound<'py, PyAny>,
+    cell: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let z = parse_z(z)?;
+    let pos = points(&pos, Some(z.len()), "pos")?;
+    let frag = parse_fragments(Some(fragment_ids), &z, &pos)?;
+    let cell_mat = parse_cell(Some(cell))?.ok_or_else(|| verr("cell must be a (3, 3) array"))?;
+    let unw = unwrap_positions_pbc(&z, &pos, &frag, &cell_mat).map_err(verr)?;
+    rows(py, &unw)
+}
+
 #[pymodule]
 fn msp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyShellffTable>()?;
@@ -560,6 +702,7 @@ fn msp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(optimize, m)?)?;
     m.add_function(wrap_pyfunction!(microsolvate, m)?)?;
     m.add_function(wrap_pyfunction!(py_detect_fragments, m)?)?;
+    m.add_function(wrap_pyfunction!(py_unwrap_fragments, m)?)?;
     m.add_function(wrap_pyfunction!(py_formal_charges, m)?)?;
     m.add_function(wrap_pyfunction!(py_atom_types, m)?)?;
     m.add("DEFAULT_TABLE_JSON", DEFAULT_TABLE_JSON)?;

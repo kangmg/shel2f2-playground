@@ -9,17 +9,34 @@
 
 use serde_json::{Map, Value};
 
-use crate::shellff::typing::{is_supported_typing_version, type_index, TYPING_VERSION};
+use crate::shellff::gnn::{MpnnLayer, NeuralParamModel};
+use crate::shellff::typing::{
+    is_supported_typing_version, is_v3_physics, type_index, TYPING_VERSION,
+};
 use crate::shellff::{
     AngleTypeParams, BondTypeParams, ImproperTypeParams, ShellOptions, TorsionTypeParams,
     TypeParams, TypedTable,
 };
 
-/// Field order of an atom-type row (`shellff_params.TYPED_FIELDS`).
+/// Field order of an atom-type row (`shellff_params.TYPED_FIELDS` / `TYPED_FIELDS_V3`).
 pub const TYPED_FIELDS: [&str; 9] = [
     "z_val", "slater_a", "eta_extra", "alpha", "rep_k", "c6", "sqrt_q", "ct_c", "chi",
 ];
+pub const TYPED_FIELDS_V3: [&str; 12] = [
+    "z_val", "slater_a", "eta_extra", "alpha", "rep_k", "c6", "sqrt_q", "ct_c", "chi",
+    "mu_par", "q_zz", "sigma_c",
+];
 const GLOBAL_FIELDS: [&str; 5] = ["bond_sigma", "ct_gap", "a_thole", "s6", "s8"];
+const GLOBAL_FIELDS_V3: [&str; 8] = [
+    "bond_sigma",
+    "ct_gap",
+    "a_thole",
+    "s6",
+    "s8",
+    "intra_hb_amp",
+    "hb_soft_k2",
+    "hb_ion_amp",
+];
 
 /// A parsed released table: the typed table plus the global options it carries.
 #[derive(Clone, Debug)]
@@ -55,6 +72,81 @@ fn obj<'a>(v: &'a Value, where_: &str) -> Result<&'a Map<String, Value>, String>
         .ok_or_else(|| format!("{where_} must be an object"))
 }
 
+fn f64_vec(v: &Value, where_: &str) -> Result<Vec<f64>, String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("{where_} must be an array"))?;
+    arr.iter().map(|x| num(x, where_)).collect()
+}
+
+fn parse_neural_param(v: &Value) -> Result<NeuralParamModel, String> {
+    let m = obj(v, "neural_param")?;
+    let get = |k: &str| -> Result<&Value, String> {
+        m.get(k)
+            .ok_or_else(|| format!("neural_param lacks key {k:?}"))
+    };
+    let version = get("version")?
+        .as_u64()
+        .ok_or("neural_param.version must be an integer")? as u32;
+    let hidden_dim = get("hidden_dim")?
+        .as_u64()
+        .ok_or("neural_param.hidden_dim must be an integer")? as usize;
+    let raw_layers = get("layers")?
+        .as_array()
+        .ok_or("neural_param.layers must be an array")?;
+    let mut layers = Vec::with_capacity(raw_layers.len());
+    for (idx, lv) in raw_layers.iter().enumerate() {
+        let lm = obj(lv, &format!("neural_param.layers[{idx}]"))?;
+        let lg = |k: &str| -> Result<Vec<f64>, String> {
+            let x = lm
+                .get(k)
+                .ok_or_else(|| format!("neural_param.layers[{idx}] lacks {k:?}"))?;
+            f64_vec(x, &format!("neural_param.layers[{idx}].{k}"))
+        };
+        layers.push(MpnnLayer {
+            w_m1: lg("w_m1")?,
+            w_m2: lg("w_m2")?,
+            w_me: lg("w_me")?,
+            b_m: lg("b_m")?,
+            w_u1: lg("w_u1")?,
+            w_u2: lg("w_u2")?,
+            b_u: lg("b_u")?,
+            ln_g: lg("ln_g")?,
+            ln_b: lg("ln_b")?,
+        });
+    }
+    let fv = |k: &str| f64_vec(get(k)?, &format!("neural_param.{k}"));
+    let model = NeuralParamModel {
+        version,
+        hidden_dim,
+        w_in: fv("w_in")?,
+        b_in: fv("b_in")?,
+        type_emb: fv("type_emb")?,
+        layers,
+        w_a1: fv("w_a1")?,
+        b_a1: fv("b_a1")?,
+        w_a2: fv("w_a2")?,
+        b_a2: fv("b_a2")?,
+        w_bs: fv("w_bs")?,
+        w_be: fv("w_be")?,
+        b_bs: fv("b_bs")?,
+        w_bk: fv("w_bk")?,
+        b_bk: num(get("b_bk")?, "neural_param.b_bk")?,
+        w_bsig: fv("w_bsig")?,
+        b_bsig: num(get("b_bsig")?, "neural_param.b_bsig")?,
+        w_bflux: fv("w_bflux")?,
+        w_tc: fv("w_tc")?,
+        w_te: fv("w_te")?,
+        w_tp: fv("w_tp")?,
+        w_tb: fv("w_tb")?,
+        b_t: fv("b_t")?,
+        w_t2: fv("w_t2")?,
+        b_t2: fv("b_t2")?,
+    };
+    model.validate().map_err(|e| e.to_string())?;
+    Ok(model)
+}
+
 /// Parse the JSON text of a released table (or the `param_table` dict form of the harness).
 pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
     let root: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -74,11 +166,16 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
             return Err(format!("unsupported format_version {fv}"));
         }
     }
-    let mut out = TypedTable::provisional();
+    let v3 = is_v3_physics(version);
+    let mut out = if v3 {
+        TypedTable::provisional_v3()
+    } else {
+        TypedTable::provisional()
+    };
     out.typing_version = version.to_string();
     let mut opts = ShellOptions::default();
 
-    // atom types: dict rows (parameter file) or 9-value lists (param_table form)
+    // atom types: dict rows (parameter file) or 9/12-value lists (param_table form)
     let types = obj(
         root.get("atom_types").ok_or("table has no atom_types")?,
         "atom_types",
@@ -89,38 +186,76 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
         }
         let vals: Vec<f64> = match row {
             Value::Object(m) => {
-                if m.len() != TYPED_FIELDS.len() {
-                    return Err(format!(
-                        "atom_types[{name:?}] must have exactly the keys {TYPED_FIELDS:?}"
-                    ));
+                if v3 {
+                    for k in m.keys() {
+                        if !TYPED_FIELDS_V3.contains(&k.as_str()) {
+                            return Err(format!(
+                                "atom_types[{name:?}] has unknown key {k:?}"
+                            ));
+                        }
+                    }
+                    let mut v = Vec::with_capacity(12);
+                    for k in TYPED_FIELDS {
+                        let x = m
+                            .get(k)
+                            .ok_or_else(|| format!("atom_types[{name:?}] lacks {k:?}"))?;
+                        v.push(num(x, &format!("atom_types[{name:?}].{k}"))?);
+                    }
+                    for k in &TYPED_FIELDS_V3[9..] {
+                        let val = match m.get(*k) {
+                            Some(x) => num(x, &format!("atom_types[{name:?}].{k}"))?,
+                            None => 0.0,
+                        };
+                        v.push(val);
+                    }
+                    v
+                } else {
+                    if m.len() != TYPED_FIELDS.len() {
+                        return Err(format!(
+                            "atom_types[{name:?}] must have exactly the keys {TYPED_FIELDS:?}"
+                        ));
+                    }
+                    TYPED_FIELDS
+                        .iter()
+                        .map(|k| {
+                            m.get(*k)
+                                .ok_or_else(|| format!("atom_types[{name:?}] lacks {k:?}"))
+                                .and_then(|v| num(v, &format!("atom_types[{name:?}].{k}")))
+                        })
+                        .collect::<Result<_, _>>()?
                 }
-                TYPED_FIELDS
-                    .iter()
-                    .map(|k| {
-                        m.get(*k)
-                            .ok_or_else(|| format!("atom_types[{name:?}] lacks {k:?}"))
-                            .and_then(|v| num(v, &format!("atom_types[{name:?}].{k}")))
-                    })
-                    .collect::<Result<_, _>>()?
             }
-            Value::Array(a) if a.len() == 9 => a
+            Value::Array(a) if a.len() == 9 || (v3 && a.len() == 12) => a
                 .iter()
                 .map(|v| num(v, &format!("atom_types[{name:?}]")))
                 .collect::<Result<_, _>>()?,
-            _ => return Err(format!("atom_types[{name:?}]: expected 9 values")),
+            _ => {
+                return Err(format!(
+                    "atom_types[{name:?}]: expected {} values",
+                    if v3 { "9 or 12" } else { "9" }
+                ))
+            }
         };
-        let mut head = [0.0; 8];
-        head.copy_from_slice(&vals[..8]);
-        out.set_type(name, TypeParams::from_row(head), vals[8])
-            .map_err(|e| e.to_string())?;
+        let tp = if vals.len() == 12 {
+            TypeParams::from_row_v3([
+                vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[9],
+                vals[10], vals[11],
+            ])
+        } else {
+            let mut head = [0.0; 8];
+            head.copy_from_slice(&vals[..8]);
+            TypeParams::from_row(head)
+        };
+        out.set_type(name, tp, vals[8]).map_err(|e| e.to_string())?;
     }
 
     // globals: nested "globals" object (parameter file) or top-level keys (param_table form)
+    let allowed_globs: &[&str] = if v3 { &GLOBAL_FIELDS_V3 } else { &GLOBAL_FIELDS };
     let globals = match root.get("globals") {
         Some(g) => obj(g, "globals")?.clone(),
         None => root
             .iter()
-            .filter(|(k, _)| GLOBAL_FIELDS.contains(&k.as_str()))
+            .filter(|(k, _)| allowed_globs.contains(&k.as_str()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
     };
@@ -132,7 +267,15 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
             "a_thole" => opts.a_thole = v,
             "s6" => opts.s6 = v,
             "s8" => opts.s8 = v,
+            "intra_hb_amp" if v3 => out.intra_hb_amp = Some(v),
+            "hb_soft_k2" if v3 => out.hb_soft_k2 = Some(v),
+            "hb_ion_amp" if v3 => out.hb_ion_amp = Some(v),
             other => return Err(format!("unknown globals key {other:?}")),
+        }
+    }
+    if let Some(np) = root.get("neural_param") {
+        if !np.is_null() {
+            out.neural_param = Some(parse_neural_param(np)?);
         }
     }
 
@@ -237,8 +380,8 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
     })
 }
 
-/// The table shipped with this crate (`data/shellff_tables/2026.12.5.json`).
-pub const DEFAULT_TABLE_JSON: &str = include_str!("../data/shellff_tables/2026.12.5.json");
+/// The table shipped with this crate (`data/shellff_tables/2026.12.6.json`).
+pub const DEFAULT_TABLE_JSON: &str = include_str!("../data/shellff_tables/2026.12.6.json");
 
 #[cfg(test)]
 mod tests {
@@ -247,15 +390,24 @@ mod tests {
     #[test]
     fn shipped_table_parses() {
         let t = typed_table_from_json(DEFAULT_TABLE_JSON).unwrap();
-        assert_eq!(t.table_version, "2026.12.5");
+        assert_eq!(t.table_version, "2026.12.6");
         assert!(t.a_thole > 0.0);
         assert!(!t.table.bond_types.is_empty());
         assert!(!t.table.torsion_types.is_empty());
+        assert!(t.table.neural_param.is_some());
+    }
+
+    #[test]
+    fn legacy_2026_12_5_table_still_parses() {
+        let raw = include_str!("../data/shellff_tables/2026.12.5.json");
+        let t = typed_table_from_json(raw).unwrap();
+        assert_eq!(t.table_version, "2026.12.5");
+        assert!(t.table.neural_param.is_none());
     }
 
     #[test]
     fn wrong_typing_version_is_refused() {
-        let bad = DEFAULT_TABLE_JSON.replace("shellff-typing-2", "shellff-typing-0");
+        let bad = DEFAULT_TABLE_JSON.replace("shellff-typing-3", "shellff-typing-0");
         assert!(typed_table_from_json(&bad).is_err());
     }
 }

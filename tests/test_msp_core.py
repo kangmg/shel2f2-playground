@@ -41,7 +41,7 @@ def model_of(table, name):
 
 def test_table_loads(table):
     assert table.table_version == REF["table_version"] == "2026.12.1"
-    assert msp_core.ShellffTable.default().table_version == "2026.12.5"
+    assert msp_core.ShellffTable.default().table_version == "2026.12.6"
     with pytest.raises(ValueError):
         msp_core.ShellffTable.from_json(TABLE_FILE.read_text().replace("shellff-typing-1", "other"))
 
@@ -163,3 +163,135 @@ def test_microsolvate_timing_acetone_6_waters(table):
     check_clusters(clusters, 28, 6, 0)
     print(f"\nmicrosolvate acetone + 6 H2O: {dt:.2f} s, best E_int = {clusters[0]['interaction_energy']:.3f} eV")
     assert dt < 120
+
+
+def test_pbc_triclinic_forces_stress_wrapping_and_engine(table):
+    from microsolvation_playground.engines.shellff import ShellffEngine
+
+    z = np.array([8, 1, 1, 8, 1, 1, 8, 1, 1], dtype=np.int64)
+    pos = np.array([
+        [0.40, 0.50, 0.60],
+        [1.16, 1.08, 0.62],
+        [-0.34, 1.10, 0.55],
+        [3.25, 1.15, 0.72],
+        [3.88, 1.85, 0.90],
+        [3.65, 0.32, 0.95],
+        [6.90, 4.10, 3.80],
+        [7.62, 4.65, 3.60],
+        [6.45, 4.78, 4.25],
+    ], dtype=np.float64)
+    cell = np.array([
+        [7.80, 0.45, 0.10],
+        [0.25, 7.60, 0.35],
+        [-0.20, 0.30, 7.90],
+    ], dtype=np.float64)
+    # Intentionally split molecules across periodic boundaries
+    pos_split = pos.copy()
+    pos_split[1] += cell[0]
+    pos_split[7] -= cell[0] + cell[1]
+
+    frag = msp_core.detect_fragments(z, pos_split, cell=cell)
+    assert frag == [0, 0, 0, 1, 1, 1, 2, 2, 2]
+
+    eng = ShellffEngine().setup(z, pos_split, charge=0, cell=cell)
+    r0 = eng.compute(pos)
+    rs = eng.compute(pos_split)
+    assert abs(r0["energy"] - rs["energy"]) < 1e-10
+    np.testing.assert_allclose(r0["forces"], rs["forces"], atol=1e-10)
+    np.testing.assert_allclose(r0["stress"], rs["stress"], atol=1e-10)
+    np.testing.assert_allclose(r0["virial"], r0["virial"].T, atol=1e-12)
+
+    # Central FD force check on atom 0
+    h = 1e-5
+    f_fd = np.zeros(3)
+    for ax in range(3):
+        pp, pm = pos.copy(), pos.copy()
+        pp[0, ax] += h
+        pm[0, ax] -= h
+        f_fd[ax] = -(eng.compute(pp)["energy"] - eng.compute(pm)["energy"]) / (2 * h)
+    np.testing.assert_allclose(r0["forces"][0], f_fd, atol=1e-6)
+
+    # Central FD virial check on axial + shear strain
+    eps = 1e-5
+    for a, b in [(0, 0), (0, 1), (1, 2)]:
+        de = np.zeros((3, 3))
+        if a == b:
+            de[a, a] = eps
+        else:
+            de[a, b] = de[b, a] = 0.5 * eps
+        ep = eng.compute(pos @ (np.eye(3) + de.T), cell=cell @ (np.eye(3) + de.T))["energy"]
+        em = eng.compute(pos @ (np.eye(3) - de.T), cell=cell @ (np.eye(3) - de.T))["energy"]
+        w_fd = (ep - em) / (2 * eps)
+        assert abs(r0["virial"][a, b] - w_fd) < 1e-5
+
+
+def test_pbc_edge_cases_skewed_valence_optimize_and_ase_isomer_reuse():
+    """Verify exact triclinic minimum image, valence-safe PBC fragment detection, periodic
+    `ShellffEngine.optimize(cell)`, invalid `PbcOptions` rejection, and ASE calculator isomer reuse."""
+    from ase import Atoms
+    from microsolvation_playground.engines.shellff import ShellffEngine, make_ase_calculator
+
+    # 1. 30-degree skewed triclinic cell where naive fractional round() tears a 1.54 A C-C bond
+    cell_skew = np.array([[6.0, 0.0, 0.0], [5.196152422706632, 3.0, 0.0], [0.0, 0.0, 6.5]])
+    z_cc = np.array([6, 6, 1, 1, 1, 1, 1, 1], dtype=np.int64)
+    p_cc = np.array([
+        [0.5, 0.5, 1.0], [0.5, 2.04, 1.0],
+        [1.5, 0.1, 1.0], [0.0, 0.1, 1.9], [0.0, 0.1, 0.1],
+        [1.5, 2.44, 1.0], [0.0, 2.44, 1.9], [0.0, 2.44, 0.1],
+    ])
+    p_cc_wrap = p_cc.copy()
+    p_cc_wrap[1] += cell_skew[1] - cell_skew[0]
+    assert list(msp_core.detect_fragments(z_cc, p_cc_wrap, cell=cell_skew)) == [0] * 8
+    eng_sk = ShellffEngine().setup(z_cc, p_cc, charge=0, fragment_ids=np.zeros(8, dtype=np.int64), ref_pos=p_cc, cell=cell_skew)
+    r_pbc = eng_sk.model.eval(p_cc, cell=cell_skew)
+    r_wrap = eng_sk.model.eval(p_cc_wrap, cell=cell_skew)
+    r_gas = eng_sk.model.eval(p_cc)
+    assert abs(r_pbc["terms"]["intra"] - r_gas["terms"]["intra"]) < 1e-10
+    assert abs(r_pbc["energy"] - r_wrap["energy"]) < 1e-10
+
+    # 2. Invalid PbcOptions are rejected cleanly
+    for bad in ({"r_cut_ewald": -1.0}, {"r_cut_ewald": 0.0}, {"r_cut_disp": -1.0}, {"ewald_tol": -1e-6}, {"ewald_tol": 1.5}):
+        with pytest.raises(ValueError):
+            eng_sk.model.eval(p_cc, cell=cell_skew, **bad)
+
+    # 3. Valence-safe close-water PBC fragment detection & periodic ShellffEngine.optimize()
+    z_2w = np.array([8, 1, 1, 8, 1, 1], dtype=np.int64)
+    p_2w = np.array([
+        [0.5, 3.0, 3.0], [1.46, 3.0, 3.0], [0.26, 3.93, 3.0],
+        [5.0, 3.0, 3.0], [4.04, 3.0, 3.0], [5.24, 3.93, 3.0],
+    ])
+    cell_6 = np.diag([6.0, 6.0, 6.0])
+    eng_2w = ShellffEngine().setup(z_2w, p_2w, charge=0, cell=cell_6)
+    assert list(eng_2w.fragment_ids) == [0, 0, 0, 1, 1, 1]
+    opt = eng_2w.optimize(p_2w, fmax=5e-3, max_steps=400)
+    assert opt["converged"]
+    assert float(np.max(np.abs(eng_2w.compute(opt["pos"])["forces"]))) < 5e-3
+
+    # 4. ASE calculator reuses engine across MD steps on same Atoms, but rebuilds across isomers
+    z_iso = [6, 6, 8, 1, 1, 1, 1, 1, 1]
+    p_eth = np.array([
+        [0.0, 0.0, 0.0], [1.52, 0.0, 0.0], [2.05, 1.30, 0.0],
+        [-0.36, 1.03, 0.0], [-0.36, -0.51, 0.89], [-0.36, -0.51, -0.89],
+        [1.88, -0.51, 0.89], [1.88, -0.51, -0.89], [3.01, 1.30, 0.0],
+    ])
+    p_dme = np.array([
+        [-1.18, -0.35, 0.0], [1.18, -0.35, 0.0], [0.0, 0.45, 0.0],
+        [-2.04, 0.32, 0.0], [-1.20, -0.99, 0.89], [-1.20, -0.99, -0.89],
+        [2.04, 0.32, 0.0], [1.20, -0.99, 0.89], [1.20, -0.99, -0.89],
+    ])
+    a_eth = Atoms(numbers=z_iso, positions=p_eth)
+    a_dme = Atoms(numbers=z_iso, positions=p_dme)
+    calc = make_ase_calculator()
+    a_eth.calc = calc
+    _ = a_eth.get_potential_energy()
+    eng_obj = calc._engine
+    a_eth.positions[0, 0] += 0.01
+    _ = a_eth.get_potential_energy()
+    assert calc._engine is eng_obj
+    a_dme.calc = calc
+    e_reused = a_dme.get_potential_energy()
+    a_dme_fresh = Atoms(numbers=z_iso, positions=p_dme)
+    a_dme_fresh.calc = make_ase_calculator()
+    assert abs(e_reused - a_dme_fresh.get_potential_energy()) < 1e-12
+
+

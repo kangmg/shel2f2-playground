@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::topology::check_fragments_connected;
+use super::topology::{check_fragments_connected, neighbour_lists, pairs_within};
 use super::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 
 /// Errors raised by shellff construction and evaluation.
@@ -135,6 +135,24 @@ pub struct ShellSystem {
     pub donor_bonds: Vec<(usize, usize, f64)>,
     /// Amplitude `k_2` (hartree/bohr^2) of 3-body intermolecular H-bond donor softening (`0.0` for `v1`/provisional).
     pub inter_hb_soft_k2: f64,
+    /// Anionic Stark donor-softening amplitude for formally negative H-bond acceptors (default `0.145`).
+    pub inter_hb_ion_amp: f64,
+    /// Enable `shellff-typing-3` physics: unified 1-4/1-5+ Slater core penetration, 1-5+ Thole
+    /// charge-dipole polarization, local-frame permanent dipoles/quadrupoles, and directional sigma-hole CT.
+    pub v3_physics: bool,
+    /// Core-penetration weight on intramolecular 1-4 pairs (`0.5` in v3, `0.0` in v1/v2).
+    pub intra_pen_14: f64,
+    /// Sorted intramolecular near-neighbour list per atom `i`: `(j, topo_dist)` for `j > i` and
+    /// `topo_dist <= 3` (1-2, 1-3, 1-4 pairs). Used in O(1) amortized time to classify 1-4 / 1-5+ pairs.
+    pub intra_near: Vec<Vec<(u32, u8)>>,
+    /// Local-frame permanent dipole amplitude `mu_par` (e bohr); empty or zeros in v1/v2.
+    pub mu_par: Vec<f64>,
+    /// Local-frame traceless quadrupole amplitude `q_zz` (e bohr^2); empty or zeros in v1/v2.
+    pub q_zz: Vec<f64>,
+    /// Directional halogen sigma-hole CT acceptor softness amplitude `c_sigma` (>= 0); empty in v1/v2.
+    pub sigma_c: Vec<f64>,
+    /// 1-coordinate halogen sigma-hole bonds `(parent_r, halogen_x)` eligible for directional CT.
+    pub sigma_holes: Vec<(usize, usize)>,
 }
 
 /// Evaluation options (atomic units).
@@ -185,10 +203,10 @@ impl Default for ShellOptions {
             dipoles: true,
             inter_ct: true,
             solver: Solver::Auto,
-            dense_max_unknowns: 160,
+            dense_max_unknowns: 64,
             dense_fallback_max_unknowns: 4800,
             check_definite: true,
-            pcg_tol: 1.0e-10,
+            pcg_tol: 1.0e-12,
             pcg_max_iter: 4000,
             s6: 1.0,
             s8: 1.0,
@@ -204,6 +222,59 @@ fn invalid<T>(msg: String) -> Result<T, ShellffError> {
 impl ShellSystem {
     pub fn n_atoms(&self) -> usize {
         self.z_val.len()
+    }
+
+    /// Whether any atom carries a non-zero local-frame permanent dipole or traceless quadrupole.
+    pub fn has_multipoles(&self) -> bool {
+        self.v3_physics
+            && (self.mu_par.iter().any(|&x| x != 0.0) || self.q_zz.iter().any(|&x| x != 0.0))
+    }
+
+    /// Whether this system has intramolecular 1-5+ pairs (so dipoles/multipoles couple within a fragment).
+    pub fn has_intra_pol(&self) -> bool {
+        if !self.v3_physics {
+            return false;
+        }
+        // Any fragment with >= 5 atoms can have 1-5+ pairs; check precisely against intra_near.
+        let n = self.n_atoms();
+        for atoms in self.fragment_atoms() {
+            let m = atoms.len();
+            if m < 5 {
+                continue;
+            }
+            let total_pairs = m * (m - 1) / 2;
+            let near_pairs: usize = atoms
+                .iter()
+                .map(|&a| self.intra_near.get(a).map_or(0, Vec::len))
+                .sum();
+            if total_pairs > near_pairs {
+                return true;
+            }
+        }
+        let _ = n;
+        false
+    }
+
+    /// Populate `intra_near` from `self.bonds` (sorted `(j, dist)` for `j > i` and `dist <= 3`).
+    pub fn rebuild_intra_near(&mut self) {
+        let n = self.n_atoms();
+        if !self.v3_physics {
+            self.intra_near.clear();
+            return;
+        }
+        let bond_pairs: Vec<(usize, usize)> = self.bonds.iter().map(|b| (b.i, b.j)).collect();
+        let neigh = neighbour_lists(n, &bond_pairs);
+        let within = pairs_within(&neigh, 3);
+        self.intra_near = within
+            .into_iter()
+            .enumerate()
+            .map(|(i, list)| {
+                list.into_iter()
+                    .filter(|&(j, _)| j > i)
+                    .map(|(j, d)| (j as u32, d))
+                    .collect()
+            })
+            .collect();
     }
 
     /// Atom indices of every fragment, ordered by first appearance.
@@ -259,7 +330,19 @@ impl ShellSystem {
                 })
             })
             .collect();
-        ShellSystem {
+        let pick_opt = |v: &[f64]| -> Vec<f64> {
+            if v.is_empty() {
+                Vec::new()
+            } else {
+                atoms.iter().map(|&i| v[i]).collect()
+            }
+        };
+        let sub_sigma_holes: Vec<(usize, usize)> = self
+            .sigma_holes
+            .iter()
+            .filter_map(|&(r, x)| Some((local(r)?, local(x)?)))
+            .collect();
+        let mut sub = ShellSystem {
             z_val: pick(&self.z_val),
             frag: atoms.iter().map(|&i| self.frag[i]).collect(),
             q_formal: pick(&self.q_formal),
@@ -278,7 +361,19 @@ impl ShellSystem {
             angle_fluxes: sub_angle_fluxes,
             donor_bonds: Vec::new(),
             inter_hb_soft_k2: 0.0,
+            inter_hb_ion_amp: 0.0,
+            v3_physics: self.v3_physics,
+            intra_pen_14: self.intra_pen_14,
+            intra_near: Vec::new(),
+            mu_par: pick_opt(&self.mu_par),
+            q_zz: pick_opt(&self.q_zz),
+            sigma_c: pick_opt(&self.sigma_c),
+            sigma_holes: sub_sigma_holes,
+        };
+        if sub.v3_physics {
+            sub.rebuild_intra_near();
         }
+        sub
     }
 
     /// Every fragment as `(atom indices, subsystem)`, ordered by first appearance. Bonds are
@@ -325,12 +420,26 @@ impl ShellSystem {
                 });
             }
         }
+        let mut shs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); groups.len()];
+        for &(r, x) in &self.sigma_holes {
+            let ((gr, lr), (gx, lx)) = (owner[r], owner[x]);
+            if gr == gx {
+                shs[gr].push((lr, lx));
+            }
+        }
         groups
             .into_iter()
-            .zip(bonds.into_iter().zip(afs))
-            .map(|(atoms, (bonds, angle_fluxes))| {
+            .zip(bonds.into_iter().zip(afs.into_iter().zip(shs)))
+            .map(|(atoms, (bonds, (angle_fluxes, sigma_holes)))| {
                 let pick = |v: &[f64]| atoms.iter().map(|&i| v[i]).collect::<Vec<f64>>();
-                let sub = ShellSystem {
+                let pick_opt = |v: &[f64]| -> Vec<f64> {
+                    if v.is_empty() {
+                        Vec::new()
+                    } else {
+                        atoms.iter().map(|&i| v[i]).collect()
+                    }
+                };
+                let mut sub = ShellSystem {
                     z_val: pick(&self.z_val),
                     frag: atoms.iter().map(|&i| self.frag[i]).collect(),
                     q_formal: pick(&self.q_formal),
@@ -349,7 +458,18 @@ impl ShellSystem {
                     angle_fluxes,
                     donor_bonds: Vec::new(),
                     inter_hb_soft_k2: 0.0,
+                    inter_hb_ion_amp: 0.0,
+                    v3_physics: self.v3_physics,
+                    intra_pen_14: self.intra_pen_14,
+                    intra_near: Vec::new(),
+                    mu_par: pick_opt(&self.mu_par),
+                    q_zz: pick_opt(&self.q_zz),
+                    sigma_c: pick_opt(&self.sigma_c),
+                    sigma_holes,
                 };
+                if sub.v3_physics {
+                    sub.rebuild_intra_near();
+                }
                 (atoms, sub)
             })
             .collect()
@@ -379,6 +499,19 @@ impl ShellSystem {
             if v.iter().any(|x| !x.is_finite()) {
                 return invalid(format!("{name} contains non-finite values"));
             }
+        }
+        for (name, v) in [("mu_par", &self.mu_par), ("q_zz", &self.q_zz), ("sigma_c", &self.sigma_c)] {
+            if !v.is_empty() {
+                if v.len() != n {
+                    return invalid(format!("{name} has length {}, expected {n}", v.len()));
+                }
+                if v.iter().any(|x| !x.is_finite()) {
+                    return invalid(format!("{name} contains non-finite values"));
+                }
+            }
+        }
+        if self.sigma_c.iter().any(|&x| x < 0.0) {
+            return invalid("sigma_c entries must be >= 0".into());
         }
         if self.frag.len() != n || self.ct_class.len() != n {
             return invalid(format!("frag/ct_class must have length {n}"));

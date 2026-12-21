@@ -1,4 +1,4 @@
-"""shellff force field through the Rust extension ``msp_core`` (released table 2026.12.5)."""
+"""shellff force field through the Rust extension ``msp_core`` (released table 2026.12.6)."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -9,7 +9,7 @@ import numpy as np
 from .. import chem
 from .base import Engine
 
-TABLE_VERSION = "2026.12.5"
+TABLE_VERSION = "2026.12.6"
 TABLE_PATH = Path(__file__).resolve().parents[1] / "data" / f"shellff_table_{TABLE_VERSION}.json"
 SUPPORTED_Z = {1, 3, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 19, 20, 30, 34, 35, 37, 53, 55}
 
@@ -31,9 +31,98 @@ def load_table():
     return msp_core.ShellffTable.from_json(TABLE_PATH.read_text())
 
 
-def prepare_topology(z, pos, charge=0, fragment_ids=None, formal_charges=None):
+_PBC_COV_R = {
+    1: 0.31, 3: 1.28, 5: 0.84, 6: 0.76, 7: 0.71, 8: 0.66, 9: 0.57,
+    11: 1.66, 12: 1.41, 14: 1.11, 15: 1.07, 16: 1.05, 17: 1.02,
+    19: 2.03, 20: 1.76, 30: 1.22, 34: 1.20, 35: 1.20, 37: 2.20, 53: 1.39, 55: 2.44,
+}
+
+
+def _unwrap_fragments_pbc(z, pos, frag, cell):
+    """Unwrap each covalent fragment across periodic boundaries so bond-length / reference-geometry
+    perception sees intact molecules even when atoms straddle cell faces (exact triclinic MIC +
+    valence-safe covalent bonds)."""
+    pos = np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3)
+    h = np.ascontiguousarray(cell, dtype=np.float64).reshape(3, 3)
+    try:
+        import msp_core
+        if hasattr(msp_core, "unwrap_fragments"):
+            return np.asarray(
+                msp_core.unwrap_fragments(
+                    np.asarray(z, dtype=np.int64),
+                    pos,
+                    np.asarray(frag, dtype=np.int64),
+                    h,
+                ),
+                dtype=np.float64,
+            )
+    except ImportError:
+        pass
+    h_inv = np.linalg.inv(h)
+    recip = 2.0 * np.pi * h_inv.T
+    perp = np.array([2.0 * np.pi / np.linalg.norm(recip[k]) for k in range(3)], dtype=np.float64)
+    min_pw = float(perp.min())
+
+    def _mic(d):
+        s = d @ h_inv
+        d0 = d - np.round(s) @ h
+        best_r2 = float(np.dot(d0, d0))
+        if best_r2 <= 0.25 * min_pw * min_pw:
+            return d0
+        r0 = float(np.sqrt(best_r2))
+        m = np.ceil(r0 / perp + 0.5).astype(int)
+        best = d0
+        for n0 in range(-m[0], m[0] + 1):
+            for n1 in range(-m[1], m[1] + 1):
+                for n2 in range(-m[2], m[2] + 1):
+                    if n0 == 0 and n1 == 0 and n2 == 0:
+                        continue
+                    cand = d0 - (n0 * h[0] + n1 * h[1] + n2 * h[2])
+                    r2 = float(np.dot(cand, cand))
+                    if r2 < best_r2:
+                        best_r2 = r2
+                        best = cand
+        return best
+
+    out = pos.copy()
+    from collections import deque
+    for fid in np.unique(frag):
+        idx = np.where(frag == fid)[0]
+        if len(idx) <= 1:
+            continue
+        m = len(idx)
+        adj = [[] for _ in range(m)]
+        for a in range(m):
+            za = int(z[idx[a]])
+            ra = _PBC_COV_R.get(za, 1.50)
+            for b in range(a + 1, m):
+                zb = int(z[idx[b]])
+                rb = _PBC_COV_R.get(zb, 1.50)
+                d_mic = _mic(pos[idx[b]] - pos[idx[a]])
+                r = float(np.linalg.norm(d_mic))
+                if 0.3 < r <= 1.3 * (ra + rb):
+                    adj[a].append((b, d_mic))
+                    adj[b].append((a, -d_mic))
+        vis = [False] * m
+        for root in range(m):
+            if vis[root]:
+                continue
+            vis[root] = True
+            q = deque([root])
+            while q:
+                u = q.popleft()
+                for v, d_uv in adj[u]:
+                    if not vis[v]:
+                        vis[v] = True
+                        out[idx[v]] = out[idx[u]] + d_uv
+                        q.append(v)
+    return out
+
+
+def prepare_topology(z, pos, charge=0, fragment_ids=None, formal_charges=None, cell=None):
     """Fragment ids and per-atom formal charges; missing ones come from msp_core's shellff rules
-    (``detect_fragments`` / ``formal_charges``), or the Python heuristic when those are absent."""
+    (``detect_fragments`` / ``formal_charges``), or the Python heuristic when those are absent.
+    When ``cell`` (3x3 Angstrom) is provided, detects fragments and unwraps molecules across PBC."""
     z = np.asarray(z, dtype=np.int64)
     pos = np.asarray(pos, dtype=np.float64)
     try:
@@ -43,15 +132,19 @@ def prepare_topology(z, pos, charge=0, fragment_ids=None, formal_charges=None):
     if fragment_ids is not None:
         frag = np.asarray(fragment_ids, dtype=np.int64)
     elif msp_core is not None and hasattr(msp_core, "detect_fragments"):
-        frag = np.asarray(msp_core.detect_fragments(z, pos), dtype=np.int64)
+        frag = np.asarray(
+            msp_core.detect_fragments(z, pos, cell=cell) if cell is not None else msp_core.detect_fragments(z, pos),
+            dtype=np.int64,
+        )
     else:
         frag = chem.fragments(z, pos)
+    pos_topo = _unwrap_fragments_pbc(z, pos, frag, cell) if cell is not None else pos
     if formal_charges is not None:
         fc = np.asarray(formal_charges, dtype=np.float64)
     elif msp_core is not None and hasattr(msp_core, "formal_charges"):
-        fc = np.asarray(msp_core.formal_charges(z, pos, float(charge), frag), dtype=np.float64)
+        fc = np.asarray(msp_core.formal_charges(z, pos_topo, float(charge), frag), dtype=np.float64)
     else:
-        fc, _ = chem.guess_formal_charges(z, pos, charge)
+        fc, _ = chem.guess_formal_charges(z, pos_topo, charge)
     if len(frag) != len(z) or len(fc) != len(z):
         raise ValueError("fragment_ids and formal_charges must have one entry per atom")
     if abs(fc.sum() - charge) > 1e-6:
@@ -95,11 +188,12 @@ class ShellffEngine(Engine):
         ref_pos=None,
         graph_bonds=None,
         graph_angles=None,
+        cell=None,
         **_ignored,
     ):
         """``ref_pos``: the intramolecular reference geometry (resolved per covalent fragment when
-        omitted). For clusters from ``microsolvate`` it must be the cluster's ``ref_pos`` to
-        reproduce its energy."""
+        omitted). ``cell``: optional (3, 3) triclinic lattice matrix in Angstrom (rows = a, b, c)
+        enabling 3D Periodic Boundary Conditions (Ewald + multi-image short-range + exact stress)."""
         import msp_core
 
         from .. import refgeom
@@ -108,19 +202,22 @@ class ShellffEngine(Engine):
         pos_a = np.asarray(pos, dtype=np.float64).reshape(-1, 3)
         if len(pos_a) != len(z):
             raise ValueError("pos must have one row per atom")
+        cell_a = None if cell is None else np.asarray(cell, dtype=np.float64).reshape(3, 3)
         if ref_pos is None:
-            frag, fc = prepare_topology(z, pos_a, charge, fragment_ids, formal_charges)
-            ref, gb, ga = refgeom.resolve_model_reference(z, pos_a, frag, fc)
+            frag, fc = prepare_topology(z, pos_a, charge, fragment_ids, formal_charges, cell=cell_a)
+            pos_ref_in = _unwrap_fragments_pbc(z, pos_a, frag, cell_a) if cell_a is not None else pos_a
+            ref, gb, ga = refgeom.resolve_model_reference(z, pos_ref_in, frag, fc)
             if graph_bonds is None and graph_angles is None and (gb or ga):
                 graph_bonds, graph_angles = gb, ga
         else:
             ref = np.asarray(ref_pos, dtype=np.float64).reshape(-1, 3)
             if len(ref) != len(z):
                 raise ValueError("ref_pos must have one row per atom")
-            frag, fc = prepare_topology(z, ref, charge, fragment_ids, formal_charges)
+            frag, fc = prepare_topology(z, ref, charge, fragment_ids, formal_charges, cell=None)
         super().setup(z, pos_a, charge, spin, frag, fc)
         self.pos = pos_a.copy()
         self.ref_pos = ref
+        self.cell = cell_a
         self.graph_bonds = graph_bonds
         self.graph_angles = graph_angles
         self.model = msp_core.ShellffModel(
@@ -134,8 +231,20 @@ class ShellffEngine(Engine):
         )
         return self
 
-    def compute(self, pos) -> dict:
-        r = self.model.eval(np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3))
+    def compute(self, pos, cell=None) -> dict:
+        eff_cell = self.cell if cell is None else np.asarray(cell, dtype=np.float64).reshape(3, 3)
+        pos_a = np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3)
+        if eff_cell is not None:
+            r = self.model.eval(pos_a, cell=np.ascontiguousarray(eff_cell, dtype=np.float64))
+            return {
+                "energy": float(r["energy"]),
+                "forces": np.asarray(r["forces"], dtype=np.float64),
+                "virial": np.asarray(r["virial"], dtype=np.float64),
+                "stress": np.asarray(r["stress"], dtype=np.float64),
+                "charges": np.asarray(r["charges"], dtype=np.float64),
+                "induced_dipoles": np.asarray(r["dipoles"], dtype=np.float64) if r.get("dipoles") is not None else None,
+            }
+        r = self.model.eval(pos_a)
         return {
             "energy": float(r["energy"]),
             "forces": np.asarray(r["forces"], dtype=np.float64),
@@ -144,8 +253,99 @@ class ShellffEngine(Engine):
             "induced_dipoles": np.asarray(r["dipoles"], dtype=np.float64) if r.get("dipoles") is not None else None,
         }
 
-    def optimize(self, pos, fmax=0.05, max_steps=500, callback=None):
+    def optimize(self, pos, fmax=0.05, max_steps=500, callback=None, cell=None):
         import msp_core
 
-        return msp_core.optimize(self.model, np.ascontiguousarray(pos, dtype=np.float64), fmax=fmax,
-                                 max_steps=max_steps, report_every=1, callback=callback)
+        eff_cell = self.cell if cell is None else np.asarray(cell, dtype=np.float64).reshape(3, 3)
+        pos_a = np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3)
+        if eff_cell is not None:
+            return msp_core.optimize(
+                self.model,
+                pos_a,
+                fmax=fmax,
+                max_steps=max_steps,
+                report_every=1,
+                callback=callback,
+                cell=np.ascontiguousarray(eff_cell, dtype=np.float64),
+            )
+        return msp_core.optimize(
+            self.model,
+            pos_a,
+            fmax=fmax,
+            max_steps=max_steps,
+            report_every=1,
+            callback=callback,
+        )
+
+
+def make_ase_calculator(charge: int = 0, fragment_ids=None, formal_charges=None):
+    """Return an ASE ``Calculator`` backed by ``ShellffEngine`` supporting both non-periodic
+    clusters (energy, forces, charges, dipole) and 3D periodic cells (energy, forces, exact
+    analytical Voigt-6 stress in eV/A^3, charges)."""
+    from ase.calculators.calculator import Calculator, all_changes
+
+    class ShellffASECalculator(Calculator):
+        implemented_properties = ["energy", "free_energy", "forces", "stress", "charges", "dipole"]
+
+        def __init__(self, charge: int = 0, fragment_ids=None, formal_charges=None, **kwargs):
+            super().__init__(**kwargs)
+            self._charge = int(charge)
+            self._fragment_ids = fragment_ids
+            self._formal_charges = formal_charges
+            self._engine: ShellffEngine | None = None
+            self._sig: tuple | None = None
+            self._atoms_ref = None
+
+        def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+            import weakref
+
+            same_atoms = (
+                atoms is not None
+                and self._atoms_ref is not None
+                and self._atoms_ref() is atoms
+            )
+            super().calculate(atoms, properties, system_changes)
+            z = np.asarray(self.atoms.get_atomic_numbers(), dtype=np.int64)
+            pos = np.asarray(self.atoms.get_positions(), dtype=np.float64)
+            pbc = np.asarray(self.atoms.get_pbc(), dtype=bool)
+            if pbc.any() and not pbc.all():
+                raise ValueError("ShellFF PBC requires either all-True (3D) or all-False (0D) pbc")
+            is_pbc = bool(pbc.all())
+            cell = np.asarray(self.atoms.get_cell().array, dtype=np.float64) if is_pbc else None
+            q = int(self.atoms.info.get("charge", self._charge))
+            sig = (z.tobytes(), q, is_pbc)
+            if (
+                self._engine is None
+                or self._sig != sig
+                or "numbers" in system_changes
+                or not same_atoms
+            ):
+                self._engine = ShellffEngine().setup(
+                    z,
+                    pos,
+                    charge=q,
+                    fragment_ids=self._fragment_ids,
+                    formal_charges=self._formal_charges,
+                    cell=cell,
+                )
+                self._sig = sig
+                self._atoms_ref = weakref.ref(atoms) if atoms is not None else None
+            res = self._engine.compute(pos, cell=cell)
+            self.results = {
+                "energy": float(res["energy"]),
+                "free_energy": float(res["energy"]),
+                "forces": np.asarray(res["forces"], dtype=np.float64),
+                "charges": np.asarray(res["charges"], dtype=np.float64),
+            }
+            if is_pbc:
+                s = np.asarray(res["stress"], dtype=np.float64)
+                # ASE Voigt-6 order: (xx, yy, zz, yz, xz, xy) in eV/A^3
+                self.results["stress"] = np.array(
+                    [s[0, 0], s[1, 1], s[2, 2], s[1, 2], s[0, 2], s[0, 1]],
+                    dtype=np.float64,
+                )
+            elif "dipole" in res:
+                self.results["dipole"] = np.asarray(res["dipole"], dtype=np.float64)
+
+    return ShellffASECalculator(charge=charge, fragment_ids=fragment_ids, formal_charges=formal_charges)
+

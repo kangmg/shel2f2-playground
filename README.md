@@ -3,7 +3,7 @@
 A local web playground: one command starts a small Python server on `127.0.0.1`, the browser
 page talks to it, and every calculation runs on your own machine.
 
-- **Microsolvation** with the shellff force field (released table `2026.12.5`, `shellff-typing-2`, 68 atom types across 21 elements, 190-solvent catalog) and the Rust
+- **Microsolvation** with the shellff force field (released table `2026.12.6` **"NA-ShellFF"**, `shellff-typing-3`, 68 atom types across 21 elements, 190-solvent catalog) and the Rust
   placement / iterative growth from multi-step-reactions-harness (`msp_core`, no PyTorch).
 - **Geometry optimisation** with shellff (Rust L-BFGS, charges re-solved every step).
 - **IR spectra** by finite differences with one of four engines: `shellff`, Mena-LAM
@@ -103,66 +103,63 @@ takes the server down; **Cancel** kills the worker.
 5. **Downloads**: XYZ, multi-frame XYZ (trajectory, clusters), spectrum and mode CSV, and the
    job recipe JSON.
 
-shellff (`2026.12.5`, `shellff-typing-2`) covers 21 elements: `H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs` (68 atom types, up to 3,000+ atoms via `Solver::Auto` warm-started Jacobi-PCG + Rayon). It operates **zero-topology directly from raw `.xyz` coordinates (+ optional total charge)** via `ShellffEngine.from_xyz(xyz_text, charge=...)` / `ShellffEngine().setup(z, pos, charge=...)` — no user topology, bond table, or atom-type file is required. Rigid catalog fragments use exact OrbMol-v2 3D templates, while flexible catalog fragments and unseen molecules use conformer-invariant `GraphReference` bond/angle equilibria (`r0`, `theta0`, `q_ref` derived solely from the covalent graph and typing, giving a single consistent PES across conformers; coverage applies to non-reactive closed-shell systems with a fixed covalent graph per run). Python MD + dynamic IR utilities (`nve_velocity_verlet`, `langevin_md`, `dacf_ir_spectrum`) and the live `"md_ir"` server/UI task are available in `microsolvation_playground.md`. A cluster from microsolvation carries
+shellff (`2026.12.6`, `shellff-typing-3`, **"NA-ShellFF"**) covers 21 elements: `H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs` (68 atom types, up to 3,000+ atoms via `Solver::Auto` warm-started Jacobi-PCG + `fast_large.rs` cell-list/block-tiled Rayon, plus **full variational 3D Periodic Boundary Conditions** via `pbc.rs` — arbitrary triclinic cells, Ewald summation for charges/dipoles/permanent multipoles, multi-image short-range XR/dispersion/CT/$\sigma$-hole/H-bond, fragment unwrapping, analytical forces & stress tensor, and `make_ase_calculator()`). It operates **zero-topology directly from raw `.xyz` coordinates (+ optional total charge and optional 3×3 periodic `cell`)** via `ShellffEngine.from_xyz(xyz_text, charge=...)` / `ShellffEngine().setup(z, pos, charge=..., cell=...)` — no user topology, bond table, or atom-type file is required. Version `2026.12.6` adds permutation-invariant local-frame permanent dipoles ($\mu_{\parallel}$) & traceless quadrupoles ($Q_{zz}$) with analytical torques, unified intramolecular 1–4 (`0.5`) / 1–5+ (`1.0`) Slater core penetration + 1–5+ Thole polarization, directional $\cos^4(\psi)$-gated halogen $\sigma$-hole charge transfer (`Clc`/`Brc`/`Ic`), and a run-once 2D-Graph MPNN parameterizer (`gnn.rs`, `< 0.2 ms` once at `setup()`, `0.0 ms` per `eval()`). Rigid catalog fragments use exact OrbMol-v2 3D templates, while flexible catalog fragments and unseen molecules use conformer-invariant `GraphReference` bond/angle equilibria (`r0`, `theta0`, `q_ref` derived solely from the covalent graph and typing, giving a single consistent PES across conformers; coverage applies to non-reactive closed-shell systems with a fixed covalent graph per run). Python MD + dynamic IR utilities (`nve_velocity_verlet`, `langevin_md`, `dacf_ir_spectrum`) and the live `"md_ir"` server/UI task are available in `microsolvation_playground.md`. A cluster from microsolvation carries
 its reference geometry (`ref_pos`); jobs on it rebuild the shellff model from that reference,
 so energies match the microsolvation run.
 
-## ShellFF `2026.12.5` Benchmarks, Single-PES Consistency & Scaling
+## ShellFF `2026.12.6` ("NA-ShellFF") Benchmarks, Single-PES Consistency & Scaling
 
 ### Training Provenance & Honest Audit
 
-- **Clean Immutable Release (`2026.12.5`)**: Fitted on the `275`-species `train` split of `2026.12.17-orbmol-v5` (`92,160` `OrbMol v2` frames with `float64` latent charges + `293` monomer Hessians; `34` species / `10,782` frames held out in `holdout`) in one joint L-BFGS-B stage with **zero post-optimiser manual overrides** (`post_optimiser_overrides = []`, real `before` gate against `2026.12.4`). In-optimiser physical priors/bounds are recorded verbatim in the table provenance: atomic `alpha` anchored to `2026.12.3` (`±0.08` log, curing `2026.12.4`'s 14-type bound collapse), global `bond_sigma`/`a_thole`/`s6`/`s8` anchored to `2026.12.4`, `|v6| ≤ 2.5e-4 Eh` on rotatable `sp3-sp2` torsions (curing acetone $C_{2v}$ breaking), `|v1,v2,v4| ≤ 2.5e-4 Eh` on alkane `C3-C3`, polar-H/cation `rep_k` floors, and `Mg2+/Ca2+/Zn2+` `a`/`rep_k` held fixed. *(For historical transparency: `2026.12.4` included ~30 post-optimiser overrides and an in-place update prior to immutable release enforcement; both tables share 8 fixed kernel constants in `intra.rs` for 3-body H-bond donor softening and 1–5+ H-bond damping.)*
-- **Zero-Shot Scope & Split Transparency**: **0** frames, geometries, CCSD(T)/CBS energies, or experimental labels from `Wiggle150`, `TorsionNet500`, `GMTKN55`, CCCBDB, or HyDRA-I were used in training. Category I subsets have `0%` covalent-graph overlap with all `309` catalog species; Category II subsets evaluate unseen benchmark geometries/clusters built from universal catalog solvents/ions. Note that **`HF` (`123` frames) and `Methanol` (`545` frames) are in `train`** in `2026.12.17-orbmol-v5` (not holdout).
-- **Same-Set Deterministic Gates**: Every number below comes from `runs/benchmarks/regression_gate.py` and `runs/benchmarks/chem_gate.py` run identically across `2026.12.3`, `2026.12.4` (v0.3.0 wheel), and `2026.12.5` (single-PES + Rayon wheel).
+- **Clean Immutable Release (`2026.12.6`, `NA-ShellFF`)**: Fitted from `2026.12.5` on the `520`-species `train` split of `2026.12.20-orbmol-v8` (`102,066` `OrbMol v2` frames — including `openconf` neutral organic conformer ensembles & 30° torsion scans across 245 benchmark-disjoint organics, neutral/ionic clusters & $\sigma$-hole scans + `293` monomer Hessians — plus **ORCA 6.1.1 $\omega\text{B97M-V/def2-TZVPD}$** static dipoles and analytical CPHF $3\times 3$ polarizability tensors on all `469` neutral training monomers; exact `34` species / `11,264` frames held out in `holdout` with `0` dipole/polarizability labels) in two differentiable JAX L-BFGS-B stages (Stage 1: `2,984` `shellff-typing-3` physics parameters, `65` iters; Stage 2: joint table + `22,704`-weight 3-layer $d=32$ 2D-Graph MPNN, `345` iters with `gnn_l2 = 22.0`, static dipoles supervised strictly on exact ORCA DFT monomers (`1,407` components), `d_log_a`/`d_log_rep_k`/`w_bflux` pinned to `0`, unlocked `d_log_alpha` supervised by 4,221 DFT polarizability tensor components, invariant-graph GNN masking on water `Ow`/`Hw` and monatomic ions `deg == 0`, and hydrocarbon `C3-C3` torsion residuals masked) with **zero post-optimiser manual overrides** (`post_optimiser_overrides = []`, real release gate PASSED on all 11 checks against `2026.12.5`: holdout inter-E `1.066 → 0.917 kcal/mol`, intra-E `2.232 → 1.478 kcal/mol`, intra-F `0.1431 → 0.1142 eV/Å`, charge `0.0327 → 0.0244 e`, train DFT dipole `0.0516 → 0.0301 e·Å`).
+- **Zero-Shot Scope & Split Transparency**: **0** frames, geometries, CCSD(T)/CBS energies, or experimental labels from `Wiggle150`, `TorsionNet500`, `GMTKN55`, `IHB100x10`, CCCBDB, or HyDRA-I were used in training. Category I subsets have `0%` covalent-graph overlap with all `554` training/catalog species; Category II subsets evaluate unseen benchmark geometries/clusters built from universal catalog solvents/ions. Note that **`HF` (`123` frames) and `Methanol` (`545` frames) are in `train`** (not holdout).
+- **Same-Set Deterministic Gates**: Every number below comes from `runs/benchmarks/fair_benchmark/` (10 potentials on identical structures, charges & references), `runs/benchmarks/regression_gate.py`, and `runs/benchmarks/chem_gate.py`.
 
-### 1. Category I — Strictly Unseen Zero-Shot Conformer & 360° Torsion Benchmarks (`0%` Species Overlap)
+### 1. Fair 10-Potential Benchmark Overview (Same Structures, Charges & References; MAE in kcal/mol)
 
-*(kcal/mol MAE; `shared / raw_xyz` shown together. In `2026.12.5`, conformer-invariant `GraphReference` collapses the `shared` vs `raw_xyz` single-PES gap to `0.0` across all same-graph GMTKN55 subsets.)*
+| Potential | Class | Core Cov. | Wiggle150 | TN100 / TN500 | GMTKN Intra(8) | GMTKN NC-Neu(5) | GMTKN NC-Ion(4) | WTMAD-2(16*) | IHB100 (eq) | IHB100x10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| UFF | Classical Universal FF | 1461/2262 | 56.94 | 3.15 / 3.79 | 338.45 | — | — | — | 197.93 (22/100) | 542.58 (220/1000) |
+| MMFF94 | Classical Organic FF | 1640/2262 | 12.59 | 2.02 / 2.08 | 26.31 | — | — | — | 10.79 (43/100) | 10.49 (430/1000) |
+| OpenFF Sage 2.2 | Classical SMIRNOFF FF | 2176/2262 | 21.24 | 1.39 / 1.46 | — | — | — | — | 12.86 | 24.93 |
+| GFN-FF | Automated General FF | 2262/2262 | 37.94 | 1.41 / 1.38 | 26.57 | 24.87 | 41.51 | 27.22 | 76.09 | 74.24 |
+| ShellFF `2026.12.5` | Polarizable General FF | 2262/2262 | 11.41 (`sh` 10.22) | 2.21 / 2.23 | 93.60 | 44.31 | 13.70 | 52.48 | 4.01 | 4.14 |
+| **ShellFF `2026.12.6`** | **NA-ShellFF (`v3` + MPNN)** | **2262/2262** | **8.15 (`sh` 7.02)** | **1.49 / 1.56** | **55.17** | **26.39** | **11.07** | **23.11** | **4.52** | **4.72** |
+| GFN2-xTB | Semi-Empirical QM | 2228/2262 | 14.60 | 0.76 / 0.77 | 23.24 | 10.97 | 4.60 | 16.51 | 2.81 (97/100) | 3.14 (967/1000) |
+| AIMNet2 wB97M-D3 | MLIP (Neural) | 2250/2262 | 2.13 | 0.55 / — | 9.84 | 17.18 | — | — | 1.21 | 1.20 |
+| OrbMol v2 | MLIP (Foundation) | 2262/2262 | 0.88 | 0.56 / — | 4.61 | 2.73 | 1.19 | 3.53 | 0.65 | 0.66 |
+| UMA-S-1.2 omol | MLIP (Foundation) | 2262/2262 | 0.92 | 0.55 / — | 4.64 | 3.79 | 1.54 | 3.95 | 2.02 | 2.08 |
 
-| Benchmark Suite | `2026.12.3` (`sh / raw`) | `2026.12.4` (`sh / raw`) | **`2026.12.5` (`sh / raw`)** | Context / External Baselines |
-|---|---|---|---|---|
-| **Wiggle150** (`150` strained drug conformers, DLPNO-CCSD(T)/CBS) | `13.36 / 16.51` | `10.59 / 11.16` (gap `8.40`) | **`10.22 / 11.41`** (gap **`1.19`**) | `GFN-FF 37.94`, `OpenFF-Sage 27.23`, `MACE 26.60`, `GFN2-xTB 14.60`, `Orb-D3-v2 (teacher) 9.24`, `ANI-2x 4.41`, `AIMNet2 2.39` |
-| **TorsionNet500** (`500 × 24` scans, mean / med / barrier) | `2.72 / 1.87 / 4.94` | `2.18 / 1.68 / 3.81` | **`2.23 / 1.73 / 3.83`** | `500/500` evaluated (`0` failures) |
-| **GMTKN55 `BUT14DIOL`** (`64` 1,4-butanediol conformers) | `9.68 / 14.99` | `2.90 / 7.85` (gap `4.95`) | **`1.47 / 1.47`** (gap **`0.0`**) | `5.3×` raw-`.xyz` improvement over `12.4` |
-| **GMTKN55 `SCONF`** (`17` sugar conformers) | `14.67 / 17.81` | `5.33 / 7.95` | **`4.76 / 4.76`** (gap **`0.0`**) | `0` failures |
-| **GMTKN55 `MCONF`** (`51` melatonin conformers) | `2.26 / 3.05` | `1.42 / 1.99` | **`2.57 / 2.57`** (gap **`0.0`**) | Tradeoff vs `12.4`; single-PES consistent |
-| **GMTKN55 `PCONF21`** (`18` tripeptide conformers) | `7.97 / 8.17` | `7.76 / 9.53` (gap `4.60`) | **`7.22 / 7.22`** (gap **`0.0`**) | `0` failures |
-| **GMTKN55 `Amino20x4`** (`80` neutral amino acid conformers) | `4.49 / 6.03` | `4.49 / 5.65` | **`4.41 / 4.41`** (gap **`0.0`**) | `0` failures (`glycine_zwitterion` in `holdout` is distinct) |
-| **GMTKN55 `ICONF`** (`17` inorganic; `15/17` same-graph conformers) | `5.25 / 5.80` (`4 Si` skips) | `4.54 / 2.42` (gap `2.84`) | **`3.88 / 3.88`** (gap **`0.0`**) | `17/17` evaluated (`0` skips); 2 `H4P2O7` bond-isomer reactions excluded from same-graph raw MAE (`29.4` all-17 raw) |
+*\*WTMAD-2(16) uses Grimme's official weighting over all 16 non-bond-breaking GMTKN55 subsets (excluding `ICONF`'s 2 bond-isomer `H4P2O7` reactions outside non-reactive valence FF scope). Per-subset GMTKN55 highlights (`2026.12.5 → 2026.12.6`): `ACONF 0.81 → 0.16`, `BUT14DIOL 1.47 → 1.42`, `SCONF 4.76 → 3.25`, `MCONF 2.57 → 0.67`, `PCONF21 7.22 → 1.76`, `Amino20x4 4.41 → 1.02`, `ICONF(15 same-graph) 3.88 → 5.35`, `BHROT27 3.19 → 2.33`, `S66 1.66 → 0.96` (`HB 1.47 / Disp 0.42 / Mixed 1.00`), `S22 2.49 → 1.30`, `ADIM6 0.10 → 0.25`, `HAL59 7.25 → 4.13`, `CARBHB12 3.89 → 3.83`, `WATER27 24.01 → 15.05`, `IL16 5.32 → 4.83`, `AHB21 7.68 → 7.15`, `CHB6 4.16 → 5.53` (all same-graph single-PES gaps = `0.0`). `WTMAD-2(16) = 23.11` beats `GFN-FF` (`27.22`) by 4.11 points, `WATER27 = 15.05` beats `OpenFF` (`16.88`) & `MMFF94` (`17.04`), and `S66 = 0.96` beats `OpenFF` (`0.99`).*
 
-### 2. Category II — Non-Covalent, Vibrational, Gas-Phase & Regression Audit (Same Sets)
+### 2. Chemistry, Vibrational & Gas-Phase Regression Audit (Same Sets)
 
-| Benchmark / Observable | Split Transparency | `2026.12.3` | `2026.12.4` | **`2026.12.5`** | Notes / Tradeoffs |
+| Benchmark / Observable | Split Transparency | `2026.12.4` | `2026.12.5` | **`2026.12.6`** | Notes / Tradeoffs |
 |---|---|---|---|---|---|
-| **GMTKN55 `ACONF`** (`15` alkane conformers) | `n-pentane`/`n-hexane` in `train` | `0.24 / 0.13` | `0.72 / 0.49` | **`0.81 / 0.81`** | `shared == raw_xyz` |
-| **GMTKN55 `BHROT27`** (`27` rotational barriers) | `12/40` small monomers in `train` | `4.77 / 4.88` | `3.40 / 3.62` | **`3.19 / 3.19`** | `shared == raw_xyz` |
-| **GMTKN55 `S66`** (`66` dimers: `HB / Disp / Mixed`) | Catalog monomers (`cyclopentane` holdout) | `1.49` (`2.76 / 0.57 / 1.09`) | `1.70` (`2.70 / 0.73 / 1.65`) | **`1.66`** (`2.75 / 0.77 / 1.43`) | `S66_Mixed` improved (`1.65 → 1.43`) |
-| **GMTKN55 `IL16`** (`16` ionic-liquid pairs) | Catalog anions + unseen cations | `6.27` | `6.83` | **`5.32`** | `~90–120 kcal/mol` binding scale |
-| **GMTKN55 `WATER27`** (`27` water/ion clusters) | `H2O`/`H3O+`/`OH-` in `train` | `19.97` | `16.42` | **`24.01`** | Pure-OrbMol tradeoff (no manual `Ow/Hw` override; water dipole `1.72 D`) |
-| **CCCBDB Polarizability** (`72` gas-phase molecules, exp.) | Unseen exp. property (no $\alpha$ labels) | `0.537 Å³` | `0.702 Å³` | **`0.496 Å³`** | **Best release**; `0` `alpha` types at bounds |
-| **CCCBDB Dipole** (`64` gas-phase molecules, exp.) | Unseen exp. property | `0.198 D` (DMSO `4.11`) | `0.212 D` (DMSO `2.95`) | **`0.249 D`** (DMSO `2.25`) | Pure-OrbMol latent-charge under-polarity tradeoff (exp DMSO `3.96 D`) |
-| **Same-196 Monomer IR (`>400 cm⁻¹` / all)** | Common `196` monomers (OrbMol ref.) | `23.32 / 23.83 cm⁻¹` | `22.89 / 23.32 cm⁻¹` | **`22.70 / 23.87 cm⁻¹`** | `293`-monomer `>400 cm⁻¹`: **`22.00`** train / **`24.82`** holdout |
-| **73 Microsolvation Clusters RMSD (mean / med)** | `73` OrbMol clusters | `0.657 / 0.521 Å` | `0.703 / 0.567 Å` | **`0.672 / 0.594 Å`** | `0` bifurcated water dimers |
-| **Acetone $C_{2v}$ Symmetry (`c2v_rmsd_A`)** | Relaxed monomer check | `0.00005 Å` | `0.24409 Å` (broken) | **`0.00005 Å`** | Exact $C_{2v}$ symmetry restored |
-| **$(\text{H}_2\text{O})_2$ Donor O–H Shift** | Exp. `-56.0 cm⁻¹` | `-94.6 cm⁻¹` | `-141.7 cm⁻¹` | **`-79.6 cm⁻¹`** | Over-shift cured without kernel hacks |
-| **Gas-Phase Dimers & Shifts** (`NH4+·Ace`, `Li+·Bz`, `Pyr·H2O`, `HF`) | `HF` & `MeOH` in `train` | `41.5`, `50.7`, `-94.7`, `3575` | `27.7`, `39.3`, `-165.4`, `4098` | **`29.0`**, **`32.8`**, **`-195.6`**, **`4097`** | Exp.: `~26–27`, `38.3`, `-203`, `4138 cm⁻¹` (`Li+/Na+/K+·Bz` underbound without manual `Car` override) |
+| **CCCBDB Dipole** (`64` gas-phase molecules, exp.) | Unseen exp. property | `0.212 D` (DMSO `2.95`) | `0.249 D` (DMSO `2.25`) | **`0.133 D`** (DMSO `3.29`, H₂O `1.76`) | **-47% vs `12.5`** (MSE `-0.032 D`; exp DMSO `3.96 D`, H₂O `1.857 D`); pure ORCA `wB97M-V/def2-TZVPD` dipole supervision |
+| **CCCBDB Polarizability** (`72` gas-phase molecules, exp.) | Unseen exp. property | `0.702 Å³` | `0.496 Å³` | **`0.380 Å³`** | **-23% vs `12.5`** (MSE `-0.239 Å³`); ORCA `wB97M-V/def2-TZVPD` analytical polarizability tensors + unlocked `d_log_alpha` |
+| **Same-196 Monomer IR (`>400 cm⁻¹` / all)** | Common `196` monomers (OrbMol ref.) | `22.89 / 23.32 cm⁻¹` | `22.70 / 23.87 cm⁻¹` | **`21.13 / 22.13 cm⁻¹`** | Intensity MAE **`12.58 km/mol`**, Pearson $r$ **`0.793`**, **`0` imaginary & `0` negative modes** across all 196 monomers; `293`-monomer `>400 cm⁻¹`: **`20.69`** train / **`23.35`** holdout |
+| **73 Microsolvation Clusters RMSD (mean / med)** | `73` OrbMol clusters | `0.703 / 0.567 Å` | `0.672 / 0.594 Å` | **`0.714 / 0.614 Å`** | `0` bifurcated water dimers; monomer mean RMSD `0.064 Å` |
+| **Acetone $C_{2v}$ Symmetry (`c2v_rmsd_A`)** | Relaxed monomer check | `0.24409 Å` (broken) | `0.00005 Å` | **`0.000048 Å`** | Exact $C_{2v}$ symmetry preserved |
+| **$(\text{H}_2\text{O})_2$ Donor O–H Shift & $r(\text{O}\cdots\text{O})$** | Exp. `-56.0 cm⁻¹`, `2.976 Å` | `-141.7 cm⁻¹` | `-79.6 cm⁻¹` | **`-100.9 cm⁻¹`** (`2.858 Å`) | `0` bifurcated traps |
+| **Gas-Phase Dimers & Shifts** (`NH4+·Ace`, `Li+·Bz`, `Pyr·H2O`, `HF`) | `HF` & `MeOH` in `train` | `27.7`, `39.3`, `-165.4`, `4098` | `29.0`, `32.8`, `-195.6`, `4097` | **`25.9`**, **`29.2`**, **`-157.2`**, **`4098`** | Exp.: `~26–27`, `38.3`, `-203`, `4138 cm⁻¹` (`Ace·H2O -114.6`, `Cl-·H2O -403.5`, `Li+·H2O -86.0`) |
 
-### 3. Rust Core Performance & Zero-Topology Scaling (`v0.3.0` → `2026.12.5` Wheel)
+### 3. Wall-Clock Speed Comparison (Energy + Forces, ms/eval on Same Machine)
 
-*(Measured with `regression_gate.py --sections speed` on CPU; warm-started Jacobi-PCG, Rayon parallel pairwise/matvec, and `GraphReference` setup.)*
+*(Measured with `runs/benchmarks/fair_benchmark/speed_bench.py`; `2026.12.6` adds fused kernels, pre-cached `CachedFragment` + zero-alloc tiny monopole fast path, compact `MatPair`/`Pair` layouts, `fast_large.rs` cell-list + memory-free block-tiled Rayon far-field, and `< 1e-10 Eh` exact parity. Warm MD step times: `61`-at NVE MD `0.54 ms/step`, `300`-at `3.6 ms`, `900`-at `22.6 ms`, `1,800`-at `65.0 ms`, `3,000`-at `123.9 ms`, `3,002`-at macromolecule `97.2 ms`; peak RSS delta `+2.8 MB` at 33 at to `+109 MB` at 3,000 at.)*
 
-| System (Raw `.xyz`) | `v0.3.0` Eval (1 thr) | **`2026.12.5` Eval (1 thr / Rayon)** | Speedup | Setup (`v0.3.0` → `2026.12.5`) |
-|---|---|---|---|---|
-| **Solvent Droplet `300` atoms** | `9.1 ms` | **`4.6 / 4.8 ms`** | `1.9–2.0×` | `99.5 → 79.0 ms` |
-| **Solvent Droplet `900` atoms** | `144.3 ms` | **`87.0 / 50.1 ms`** | **`2.9×`** | `72.7 → 62.1 ms` |
-| **Solvent Droplet `1,800` atoms** | `578.1 ms` | **`286.0 / 194.5 ms`** | **`3.0×`** | `135.5 → 132.7 ms` |
-| **Solvent Droplet `3,000` atoms** | `1,554.0 ms` | **`850.2 / 533.5 ms`** | **`2.9×`** | `242.7 → 229.2 ms` |
-| **Macromolecule `602` atoms** | `25.5 ms` | **`12.0 / 10.5 ms`** | **`2.4×`** | `244.8 → 46.9 ms` (**`5.2×`**) |
-| **Macromolecule `1,202` atoms** | `217.3 ms` | **`110.3 / 78.1 ms`** | **`2.8×`** | `791.2 → 145.6 ms` (**`5.4×`**) |
-| **Macromolecule `3,002` atoms** | `1,222.0 ms` | **`708.8 / 483.0 ms`** | **`2.5×`** | `3,441.0 → 943.7 ms` (**`3.6×`**) |
-| **NVE MD (`61` atoms, `0.5 fs` dt)** | `0.49 ms/step` | **`0.42 ms/step`** | `1.2×` | `E_tot` std `0.036 meV/atom` |
+| Engine / Hardware | Melatonin (`33` at) | Tetraglyme+LiClO₄+6H₂O (`61` at) | Water (`300` at) | Water (`900` at) | Water (`1,800` at) | Water (`3,000` at) |
+|---|---|---|---|---|---|---|
+| ShellFF `2026.12.5` (CPU 1t / Rayon) | `0.27 / 0.26 ms` | `0.45 / 0.35 ms` | `7.10 / 9.13 ms` | `111.97 / 56.49 ms` | `454.39 / 245.67 ms` | `1,202.66 / 637.50 ms` |
+| **ShellFF `2026.12.6` (CPU 1t / Rayon)** | **`0.13 / 0.12 ms`** | **`0.47 / 0.46 ms`** | **`6.52 / 6.19 ms`** | **`114.51 / 37.69 ms`** | **`442.27 / 124.23 ms`** | **`1,097.34 / 228.72 ms`** |
+| OpenFF Sage 2.2.1 (OpenMM CPU) | `2.60 ms` | N/A (`ClO4-` unsupp.) | `4.76 ms` | `3.03 ms` | `3.28 ms` | `3.68 ms` |
+| GFN-FF (CPU 1t / 8t) | `7.0 / 8.0 ms` | `10.0 / 10.0 ms` | `119 / 111 ms` | `1,554 / 1,762 ms` | `18,418 / 11,924 ms` | N/A (timeout `>60s`) |
+| GFN2-xTB (CPU 1t / 8t) | `27 / 20 ms` | N/A (`rc=128`) | `1,165 / 457 ms` | N/A (`rc=174`) | N/A | N/A |
+| AIMNet2 wB97M-D3 (CPU / RTX 3080) | `39.2 / 57.9 ms` | N/A (`Li` unsupp.) | `390.2 / 71.8 ms` | `1,517 / 85.6 ms` | `4,238 / 112.0 ms` | `10,179 / 152.2 ms` |
+| OrbMol v2 (CPU / RTX 3080) | `288.8 / 49.4 ms` | `486.3 / 46.7 ms` | `4,213 / 76.9 ms` | `— / 176.0 ms` | `— / 341.8 ms` | `— / N/A (cell err)` |
+| UMA-S-1.2.1 omol (RTX 3080) | `103.3 ms` | `101.1 ms` | `160.5 ms` | `441.0 ms` | N/A (OOM 12 GB) | N/A (OOM 12 GB) |
 
-![ShellFF 2026.12.5 Zero-Shot Benchmarks & Chemistry Regression Audit](docs/assets/shellff_2026_12_5_benchmarks.png)
+![ShellFF 2026.12.6 Fair 10-Potential Benchmark Overview](docs/assets/shellff_2026_12_6_fair_benchmark.png)
 
 ![ShellFF Rust Core Speedup & 3,002-Atom Scaling](docs/assets/shellff_2026_12_5_scaling.png)
 

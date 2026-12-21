@@ -277,6 +277,12 @@ pub struct TypeParams {
     pub sqrt_q: f64,
     /// Intermolecular softness amplitude of the type when it is a donor or an acceptor.
     pub ct_c: f64,
+    /// Local-frame permanent axial / lone-pair dipole amplitude (e bohr; v3, 0.0 in v1/v2).
+    pub mu_par: f64,
+    /// Local-frame traceless axial / lone-pair / pi quadrupole amplitude (e bohr^2; v3, 0.0 in v1/v2).
+    pub q_zz: f64,
+    /// Directional halogen sigma-hole CT acceptor softness amplitude (v3, 0.0 in v1/v2).
+    pub sigma_c: f64,
 }
 
 impl TypeParams {
@@ -291,6 +297,26 @@ impl TypeParams {
             c6: v[5],
             sqrt_q: v[6],
             ct_c: v[7],
+            mu_par: 0.0,
+            q_zz: 0.0,
+            sigma_c: 0.0,
+        }
+    }
+
+    /// `[z_val, slater_a, eta_extra, alpha, rep_k, c6, sqrt_q, ct_c, mu_par, q_zz, sigma_c]`.
+    pub fn from_row_v3(v: [f64; 11]) -> Self {
+        Self {
+            z_val: v[0],
+            slater_a: v[1],
+            eta_extra: v[2],
+            alpha: v[3],
+            rep_k: v[4],
+            c6: v[5],
+            sqrt_q: v[6],
+            ct_c: v[7],
+            mu_par: v[8],
+            q_zz: v[9],
+            sigma_c: v[10],
         }
     }
 

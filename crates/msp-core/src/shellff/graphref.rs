@@ -22,7 +22,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use super::kernels::{erf_coulomb, slater_slater};
+use super::kernels::{erf_coulomb, slater_pair, slater_slater};
 use super::linalg::{lu_solve, pcg};
 use super::params::{CoulombKernel, ShellOptions, ShellSystem, ShellffError};
 use super::topology::{check_fragments_connected, neighbour_lists};
@@ -398,28 +398,64 @@ impl RefGeom {
     }
 }
 
-/// Charges and charge-functional energy of the isolated fragment `sub` (no dipoles, no
-/// intermolecular edges, covalent biases zero as at `r0` / `theta0`) with the pair distances
-/// `dist(x, y)` (bohr) instead of positions.
-pub fn virtual_isolated(
+/// Charges, chemical potentials, and charge-functional energy of the isolated fragment `sub`
+/// on virtual pair distances `dist(x, y)` (bohr). Includes `1-4`/`1-5+` Slater core penetration
+/// when `sub.v3_physics` is active.
+pub fn virtual_isolated_full(
     sub: &ShellSystem,
     dist: impl Fn(usize, usize) -> f64,
     opts: &ShellOptions,
-) -> Result<(Vec<f64>, f64), ShellffError> {
+) -> Result<(Vec<f64>, Vec<f64>, f64), ShellffError> {
     let n = sub.n_atoms();
+    let with_core = sub.v3_physics && opts.core_penetration && opts.kernel == CoulombKernel::Slater;
     let mut a = vec![0.0; n * n];
+    let mut phi_core = vec![0.0; n];
+    let mut e_core = 0.0;
+    let empty_near: &[(u32, u8)] = &[];
     for x in 0..n {
         a[x * n + x] = sub.eta[x];
+        let near = if with_core {
+            sub.intra_near.get(x).map_or(empty_near, Vec::as_slice)
+        } else {
+            empty_near
+        };
+        let mut cur = 0usize;
         for y in (x + 1)..n {
             let r = dist(x, y);
-            let j = match opts.kernel {
-                CoulombKernel::Slater => slater_slater(sub.slater_a[x], sub.slater_a[y], r).0,
-                CoulombKernel::Erf => erf_coulomb(sub.slater_a[x], sub.slater_a[y], r).0,
+            let pen_w = if with_core {
+                while cur < near.len() && (near[cur].0 as usize) < y {
+                    cur += 1;
+                }
+                if cur < near.len() && (near[cur].0 as usize) == y {
+                    if near[cur].1 == 3 { sub.intra_pen_14 } else { 0.0 }
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
+            let j = if pen_w > 0.0 {
+                let a_min = sub.slater_a[x].min(sub.slater_a[y]);
+                if a_min * r > 42.0 {
+                    1.0 / r
+                } else {
+                    let [coul, _, f1x, _, f1y, _] = slater_pair(sub.slater_a[x], sub.slater_a[y], r);
+                    phi_core[x] += sub.z_val[y] * pen_w * (f1x - coul);
+                    phi_core[y] += sub.z_val[x] * pen_w * (f1y - coul);
+                    e_core += sub.z_val[x] * sub.z_val[y] * pen_w * (1.0 / r - f1x - f1y + coul);
+                    coul
+                }
+            } else {
+                match opts.kernel {
+                    CoulombKernel::Slater => slater_slater(sub.slater_a[x], sub.slater_a[y], r).0,
+                    CoulombKernel::Erf => erf_coulomb(sub.slater_a[x], sub.slater_a[y], r).0,
+                }
             };
             a[x * n + y] = j;
             a[y * n + x] = j;
         }
     }
+    let chi_eff: Vec<f64> = sub.chi.iter().zip(&phi_core).map(|(c, p)| c + p).collect();
     let hard = |q: &[f64], out: &mut [f64]| {
         for (x, o) in out.iter_mut().enumerate() {
             *o = a[x * n..(x + 1) * n].iter().zip(q).map(|(p, v)| p * v).sum();
@@ -431,14 +467,14 @@ pub fn virtual_isolated(
         )
     };
     let q: Vec<f64> = if n <= MAX_DENSE_ATOMS {
-        // (I + L A) q = q^f - L chi with L the sigma-weighted bond Laplacian.
+        // (I + L A) q = q^f - L chi_eff with L the sigma-weighted bond Laplacian.
         let mut mat = vec![0.0; n * n];
         for x in 0..n {
             mat[x * n + x] = 1.0;
         }
         let mut rhs = sub.q_formal.clone();
         for b in &sub.bonds {
-            let dchi = b.sigma * (sub.chi[b.i] - sub.chi[b.j]);
+            let dchi = b.sigma * (chi_eff[b.i] - chi_eff[b.j]);
             rhs[b.i] -= dchi;
             rhs[b.j] += dchi;
             for c in 0..n {
@@ -467,7 +503,7 @@ pub fn virtual_isolated(
             .bonds
             .iter()
             .enumerate()
-            .map(|(b, e)| -root[b] * (sub.chi[e.i] + pot[e.i] - sub.chi[e.j] - pot[e.j]))
+            .map(|(b, e)| -root[b] * (chi_eff[e.i] + pot[e.i] - chi_eff[e.j] - pot[e.j]))
             .collect();
         let inv_diag: Vec<f64> = sub
             .bonds
@@ -502,14 +538,27 @@ pub fn virtual_isolated(
     };
     let mut aq = vec![0.0; n];
     hard(&q, &mut aq);
-    let mut energy: f64 = (0..n).map(|x| q[x] * (sub.chi[x] + 0.5 * aq[x])).sum();
+    let mut energy: f64 = e_core + (0..n).map(|x| q[x] * (chi_eff[x] + 0.5 * aq[x])).sum::<f64>();
+    let v: Vec<f64> = (0..n).map(|x| chi_eff[x] + aq[x]).collect();
     for b in &sub.bonds {
-        let g = (sub.chi[b.i] + aq[b.i]) - (sub.chi[b.j] + aq[b.j]);
+        let g = v[b.i] - v[b.j];
         energy += 0.5 * b.sigma * g * g;
     }
-    if !energy.is_finite() || q.iter().any(|v| !v.is_finite()) {
+    if !energy.is_finite() || q.iter().any(|val| !val.is_finite()) {
         return Err(singular());
     }
+    Ok((q, v, energy))
+}
+
+/// Charges and charge-functional energy of the isolated fragment `sub` (no dipoles, no
+/// intermolecular edges, covalent biases zero as at `r0` / `theta0`) with the pair distances
+/// `dist(x, y)` (bohr) instead of positions.
+pub fn virtual_isolated(
+    sub: &ShellSystem,
+    dist: impl Fn(usize, usize) -> f64,
+    opts: &ShellOptions,
+) -> Result<(Vec<f64>, f64), ShellffError> {
+    let (q, _, energy) = virtual_isolated_full(sub, dist, opts)?;
     Ok((q, energy))
 }
 

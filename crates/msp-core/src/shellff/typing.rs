@@ -11,16 +11,29 @@
 use super::params::ShellffError;
 use super::topology::neighbour_lists;
 
-/// Version tag of the typing rules; a typed parameter table made for an unsupported version is refused.
+/// Version tag of the v2 typing rules (`2026.12.4` .. `2026.12.5`).
 pub const TYPING_VERSION: &str = "shellff-typing-2";
+/// Version tag of the v3 physics + NA-ShellFF typing rules (`2026.12.6+`).
+pub const TYPING_VERSION_V3: &str = "shellff-typing-3";
 /// Legacy v1 typing tag (58 atom types, tables `2026.12.0` .. `2026.12.3`).
 pub const LEGACY_TYPING_VERSION: &str = "shellff-typing-1";
 /// Number of atom types in `shellff-typing-1` (first 58 entries of [`ATOM_TYPES`]).
 pub const LEGACY_ATOM_TYPE_COUNT: usize = 58;
 
-/// Whether `version` is supported by this build (`shellff-typing-2` or legacy `shellff-typing-1`).
+/// Whether `version` is supported by this build (`shellff-typing-1`, `-2`, or `-3`).
 pub fn is_supported_typing_version(version: &str) -> bool {
-    version == TYPING_VERSION || version == LEGACY_TYPING_VERSION
+    version == TYPING_VERSION_V3 || version == TYPING_VERSION || version == LEGACY_TYPING_VERSION
+}
+
+/// Whether `version` enables v2+ physics (anharmonic angles/UB, 3-body H-bond softening, v2 torsions).
+pub fn is_v2_or_newer(version: &str) -> bool {
+    version == TYPING_VERSION || version == TYPING_VERSION_V3
+}
+
+/// Whether `version` enables v3 physics (unified 1-4/1-5+ core penetration & 1-5+ Thole polarization,
+/// local-frame permanent dipoles & traceless quadrupoles, directional sigma-hole CT, run-once 2D-Graph MPNN).
+pub fn is_v3_physics(version: &str) -> bool {
+    version == TYPING_VERSION_V3
 }
 
 /// `(name, atomic number, charge-transfer class)` of every atom type (-1 donor, +1 acceptor).

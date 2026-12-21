@@ -9,12 +9,15 @@
 //! The kernels work in atomic units; [`ShellffModel`] is the crate-facing entry point in
 //! Angstrom / eV. The module does not depend on the rest of the crate.
 
+mod fast_large;
+pub mod gnn;
 pub mod graphref;
 pub mod intra;
 pub mod kernels;
 pub mod linalg;
 pub mod pairwise;
 pub mod params;
+pub mod pbc;
 pub mod provisional;
 pub mod reference;
 pub mod ssqe;
@@ -29,9 +32,13 @@ mod tests;
 #[cfg(test)]
 mod tests_intra;
 
+pub use gnn::{GraphResiduals, MpnnLayer, NeuralParamModel};
 pub use graphref::{GraphReference, RefGeom};
 pub use intra::{IntraEnergies, IntraOptions, IntraParams};
 pub use params::{Bond, CoulombKernel, ShellOptions, ShellSystem, ShellffError, Solver};
+pub use pbc::{
+    detect_fragments_pbc, eval_model_pbc, unwrap_positions_pbc, Cell, PbcOptions, ShellffPbcResult,
+};
 pub use provisional::{ParameterTable, TypeParams};
 pub use reference::IsolatedReference;
 pub use ssqe::{SolveStats, SsqeSolution, WarmGuess};
@@ -101,18 +108,35 @@ fn interaction_unchecked_warm(
     opts: &ShellOptions,
     guess: Option<&WarmGuess>,
 ) -> Result<Interaction, ShellffError> {
-    let single_frag = sys.frag.first().is_none_or(|&f0| sys.frag.iter().all(|&f| f == f0));
+    interaction_unchecked_cached(sys, None, pos, opts, guess, None, true)
+}
+
+fn interaction_unchecked_cached(
+    sys: &ShellSystem,
+    cached_frags: Option<&[reference::CachedFragment]>,
+    pos: &[[f64; 3]],
+    opts: &ShellOptions,
+    guess: Option<&WarmGuess>,
+    frag_warms: Option<&mut [Option<WarmGuess>]>,
+    need_iso_grad: bool,
+) -> Result<Interaction, ShellffError> {
+    let single_frag = match cached_frags {
+        Some(f) => f.len() <= 1,
+        None => sys.frag.first().is_none_or(|&f0| sys.frag.iter().all(|&f| f == f0)),
+    };
     if single_frag {
-        // Without other fragments, inter-fragment charge fields and CT edges vanish identically
-        // (`mu == 0`, `E_inter == 0`, and the cluster solution IS the isolated-fragment reference).
-        let eff_opts = if sys.n_atoms() > 128 && matches!(opts.solver, Solver::Auto) {
-            ShellOptions {
-                dipoles: false,
-                inter_ct: false,
-                ..*opts
-            }
-        } else {
-            *opts
+        // Without other fragments, inter-fragment charge fields and CT edges vanish identically.
+        // In v3, fragments with 1-5+ pairs still carry intramolecular Thole dipoles; otherwise
+        // induced dipoles vanish identically (permanent dipoles still enter via `mu_perm`).
+        let has_intra_pol = match cached_frags.and_then(|f| f.first()) {
+            Some(f) => f.has_intra_pol,
+            None => sys.has_intra_pol(),
+        };
+        let need_dip = opts.dipoles && has_intra_pol;
+        let eff_opts = ShellOptions {
+            dipoles: need_dip,
+            inter_ct: false,
+            ..*opts
         };
         let solution = ssqe::solve_with_warm(sys, pos, &eff_opts, guess)?;
         let iso_grad = ssqe::gradient(sys, &solution);
@@ -133,10 +157,17 @@ fn interaction_unchecked_warm(
     }
     let solution = ssqe::solve_with_warm(sys, pos, opts, guess)?;
     let mut gradient = ssqe::gradient(sys, &solution);
-    let isolated = reference::isolated_reference(sys, pos, opts)?;
-    for (g, g_iso) in gradient.iter_mut().zip(&isolated.gradient) {
-        for k in 0..3 {
-            g[k] -= g_iso[k];
+    let isolated = match cached_frags {
+        Some(frags) => {
+            reference::isolated_reference_cached(sys, frags, pos, opts, frag_warms, need_iso_grad)?
+        }
+        None => reference::isolated_reference(sys, pos, opts)?,
+    };
+    if need_iso_grad {
+        for (g, g_iso) in gradient.iter_mut().zip(&isolated.gradient) {
+            for k in 0..3 {
+                g[k] -= g_iso[k];
+            }
         }
     }
     let pair = pairwise::pair_terms(sys, pos, opts, &mut gradient);
@@ -278,6 +309,10 @@ pub struct ShellffModel {
     /// Compact PCG warm-start cache (`O(N + E)`); speeds up sequential MD / optimisation steps
     /// without blocking concurrent batch evaluations (`try_lock`).
     warm: std::sync::Mutex<Option<WarmGuess>>,
+    /// Pre-built per-fragment subsystems cached once at setup for fast `isolated_reference`.
+    cached_frags: Vec<reference::CachedFragment>,
+    /// Per-fragment PCG warm-start cache for multi-fragment systems with large `1-5+` fragments.
+    frag_warms: std::sync::Mutex<Vec<Option<WarmGuess>>>,
 }
 
 impl Clone for ShellffModel {
@@ -290,6 +325,8 @@ impl Clone for ShellffModel {
             ref_charges: self.ref_charges.clone(),
             atom_types: self.atom_types.clone(),
             warm: std::sync::Mutex::new(None),
+            cached_frags: self.cached_frags.clone(),
+            frag_warms: std::sync::Mutex::new(vec![None; self.cached_frags.len()]),
         }
     }
 }
@@ -393,6 +430,7 @@ impl ShellffModel {
             options,
             intra,
             None,
+            None,
         )
     }
 
@@ -459,9 +497,11 @@ impl ShellffModel {
             options,
             intra,
             Some(table),
+            typed.gnn_residuals.as_ref(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         z: &[i32],
         geom: &RefGeom,
@@ -470,7 +510,10 @@ impl ShellffModel {
         options: ShellOptions,
         intra: Option<IntraOptions>,
         typed_table: Option<&TypedTable>,
+        gnn_res: Option<&GraphResiduals>,
     ) -> Result<Self, ShellffError> {
+        let cached_frags = reference::build_cached_fragments(&built.system);
+        let n_frags = cached_frags.len();
         let mut model = Self {
             system: built.system,
             options,
@@ -479,12 +522,14 @@ impl ShellffModel {
             ref_charges: built.ref_charges,
             atom_types,
             warm: std::sync::Mutex::new(None),
+            cached_frags,
+            frag_warms: std::sync::Mutex::new(vec![None; n_frags]),
         };
         if let Some(iopts) = intra {
             let mut params =
                 intra::provisional_intra(z, geom, &model.bonds, &model.ref_charges, &iopts)?;
             if let (Some(table), Some(types)) = (typed_table, model.atom_types.as_ref()) {
-                typed::apply_intra_table(&mut params, geom, types, table);
+                typed::apply_intra_table_with_gnn(&mut params, geom, types, table, gnn_res);
             }
             let p0_by_bond: Vec<f64> = model
                 .system
@@ -556,15 +601,36 @@ impl ShellffModel {
         guess: Option<&SsqeSolution>,
     ) -> Result<AtomicEvaluation, ShellffError> {
         let warm = guess.map(SsqeSolution::warm_guess);
-        self.eval_atomic_warm(pos, warm.as_ref())
+        self.eval_atomic_warm(pos, warm.as_ref(), false, true)
     }
 
     fn eval_atomic_warm(
         &self,
         pos: &[[f64; 3]],
         guess: Option<&WarmGuess>,
+        use_frag_warms: bool,
+        need_iso_grad: bool,
     ) -> Result<AtomicEvaluation, ShellffError> {
-        let out = interaction_unchecked_warm(&self.system, pos, &self.options, guess)?;
+        let mut local_warms = if use_frag_warms && self.cached_frags.len() > 1 {
+            self.frag_warms.try_lock().ok().map(|g| g.clone())
+        } else {
+            None
+        };
+        let eff_iso_grad = need_iso_grad || self.intra.is_none();
+        let out = interaction_unchecked_cached(
+            &self.system,
+            Some(&self.cached_frags),
+            pos,
+            &self.options,
+            guess,
+            local_warms.as_deref_mut(),
+            eff_iso_grad,
+        )?;
+        if let Some(ws) = local_warms {
+            if let Ok(mut slot) = self.frag_warms.try_lock() {
+                *slot = ws;
+            }
+        }
         let mut gradient = out.gradient.clone();
         let mut terms = EnergyTerms {
             charge_functional: out.charge_functional,
@@ -577,9 +643,11 @@ impl ShellffModel {
             // Intramolecular electrostatics: the isolated-fragment functional (already
             // solved for the interaction energy) minus the excluded reference-charge pairs.
             e.electrostatic += out.isolated.energy - params.es_offset;
-            for (g, g_iso) in gradient.iter_mut().zip(&out.isolated.gradient) {
-                for k in 0..3 {
-                    g[k] += g_iso[k];
+            if eff_iso_grad || self.cached_frags.len() <= 1 {
+                for (g, g_iso) in gradient.iter_mut().zip(&out.isolated.gradient) {
+                    for k in 0..3 {
+                        g[k] += g_iso[k];
+                    }
                 }
             }
             terms.intra = e;
@@ -611,7 +679,7 @@ impl ShellffModel {
         } else {
             None
         };
-        let out = self.eval_atomic_warm(&pos, guess.as_ref())?;
+        let out = self.eval_atomic_warm(&pos, guess.as_ref(), true, false)?;
         let force_scale = -HARTREE_TO_EV * ANGSTROM_TO_BOHR;
         let solution = out.interaction.solution;
         if uses_pcg && !solution.stats.dense {
@@ -635,6 +703,26 @@ impl ShellffModel {
             terms: out.terms.scaled(HARTREE_TO_EV),
             stats: solution.stats,
         })
+    }
+
+    /// Energy, forces, virial, stress, charges, and total dipoles under 3D Periodic Boundary
+    /// Conditions for an arbitrary triclinic cell `cell_ang` (rows = `a, b, c` in Angstrom).
+    pub fn eval_pbc(
+        &self,
+        pos_ang: &[[f64; 3]],
+        cell_ang: &[[f64; 3]; 3],
+    ) -> Result<ShellffPbcResult, ShellffError> {
+        pbc::eval_model_pbc(self, pos_ang, cell_ang, PbcOptions::default())
+    }
+
+    /// Periodic evaluation with explicit [`PbcOptions`] (Ewald & dispersion cutoffs / tolerance).
+    pub fn eval_pbc_with_options(
+        &self,
+        pos_ang: &[[f64; 3]],
+        cell_ang: &[[f64; 3]; 3],
+        pbc_opts: PbcOptions,
+    ) -> Result<ShellffPbcResult, ShellffError> {
+        pbc::eval_model_pbc(self, pos_ang, cell_ang, pbc_opts)
     }
 
     /// Per-term decomposition at `pos_ang` (Angstrom) in eV: elst / pol / ct / xr / disp of

@@ -118,6 +118,46 @@ pub fn erf(x: f64) -> f64 {
     (2.0 / PI.sqrt() * (-x2).exp() * sum).copysign(x)
 }
 
+/// Complementary error function `erfc(x) = 1 - erf(x)` to full double precision for `x >= 0`.
+/// Uses `1 - erf(x)` for `x <= 1.5` and the exact Lentz continued fraction for `x > 1.5` so
+/// there is zero catastrophic cancellation in Ewald tails (`x = 2..10`).
+pub fn erfc(x: f64) -> f64 {
+    if x < 0.0 {
+        return 2.0 - erfc(-x);
+    }
+    if x <= 1.5 {
+        return 1.0 - erf(x);
+    }
+    if x >= 27.0 {
+        return 0.0;
+    }
+    // Continued fraction: erfc(x) = (exp(-x^2) / sqrt(pi)) * (1 / (x + (1/2) / (x + 1 / (x + (3/2) / ...))))
+    // Evaluated via modified Lentz algorithm.
+    let mut b = x;
+    let mut c = 1.0e30;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    for n in 1..120 {
+        let an = 0.5 * (n as f64);
+        b = x;
+        d = b + an * d;
+        if d.abs() < 1.0e-30 {
+            d = 1.0e-30;
+        }
+        c = b + an / c;
+        if c.abs() < 1.0e-30 {
+            c = 1.0e-30;
+        }
+        d = 1.0 / d;
+        let del = d * c;
+        h *= del;
+        if (del - 1.0).abs() < 1.0e-16 {
+            break;
+        }
+    }
+    (-x * x).exp() * h / PI.sqrt()
+}
+
 /// AMOEBA-style exponential Thole factors `[lambda3, lambda5, lambda7]`.
 pub fn thole(r: f64, alpha_i: f64, alpha_j: f64, a_thole: f64) -> [f64; 3] {
     let x = a_thole * r * r * r / (alpha_i * alpha_j).sqrt();
@@ -177,4 +217,45 @@ pub fn tang_toennies(n: u32, x: f64) -> (f64, f64) {
         }
     }
     (e * tail, df)
+}
+
+/// Fused `(overlap(x), tang_toennies(6, x), tang_toennies(8, x))` sharing a single `exp(-x)`
+/// and polynomial prefix evaluation. Matches separate calls to machine precision.
+#[inline]
+pub fn overlap_and_tt68(x: f64) -> ((f64, f64), (f64, f64), (f64, f64)) {
+    let e = (-x).exp();
+    let s = (1.0 + x + x * x * (1.0 / 3.0)) * e;
+    let ds = -(x * (1.0 / 3.0)) * (1.0 + x) * e;
+
+    let t1 = x;
+    let t2 = t1 * x * (1.0 / 2.0);
+    let t3 = t2 * x * (1.0 / 3.0);
+    let t4 = t3 * x * (1.0 / 4.0);
+    let t5 = t4 * x * (1.0 / 5.0);
+    let t6 = t5 * x * (1.0 / 6.0);
+    let t7 = t6 * x * (1.0 / 7.0);
+    let t8 = t7 * x * (1.0 / 8.0);
+    let df6 = e * t6;
+    let df8 = e * t8;
+
+    if x >= 2.0 {
+        let p6 = 1.0 + t1 + t2 + t3 + t4 + t5 + t6;
+        let p8 = p6 + t7 + t8;
+        return ((s, ds), (1.0 - e * p6, df6), (1.0 - e * p8, df8));
+    }
+
+    let mut term = t8;
+    let mut tail8 = 0.0_f64;
+    let mut k = 8.0_f64;
+    loop {
+        k += 1.0;
+        term *= x / k;
+        tail8 += term;
+        if term <= tail8 * 1.0e-17 {
+            break;
+        }
+    }
+    let f8 = e * tail8;
+    let f6 = e * (t7 + t8 + tail8);
+    ((s, ds), (f6, df6), (f8, df8))
 }

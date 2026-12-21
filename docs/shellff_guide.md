@@ -216,9 +216,11 @@ RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4 python your_script.py
 
 ## 7. Benchmark & Scaling Summary
 
-![ShellFF 2026.12.6 Fair 10-Potential Benchmark Overview](assets/shellff_2026_12_6_fair_benchmark.png)
+See [benchmarks/README.md](../benchmarks/README.md) for full tables and vector PDFs.
 
-![ShellFF 2026.12.6 Linear Scaling & MD ASPC Acceleration](assets/shellff_2026_12_6_linear_scaling.png)
+![ShellFF 2026.12.6 Accuracy and Speed](../benchmarks/figures/fig1_accuracy_and_speed.png)
+
+![ShellFF 2026.12.6 Linear Scaling and MD ASPC Acceleration](../benchmarks/figures/fig2_linear_scaling_and_md.png)
 
 ---
 

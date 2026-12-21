@@ -103,88 +103,24 @@ takes the server down; **Cancel** kills the worker.
 5. **Downloads**: XYZ, multi-frame XYZ (trajectory, clusters), spectrum and mode CSV, and the
    job recipe JSON.
 
-shellff (`2026.12.6`, `shellff-typing-3`, **"NA-ShellFF"**) covers 21 elements: `H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs` (68 atom types, up to 3,000+ atoms via `Solver::Auto` warm-started Jacobi-PCG + `fast_large.rs` cell-list/block-tiled Rayon, plus **full variational 3D Periodic Boundary Conditions** via `pbc.rs` — arbitrary triclinic cells, Ewald summation for charges/dipoles/permanent multipoles, multi-image short-range XR/dispersion/CT/$\sigma$-hole/H-bond, fragment unwrapping, analytical forces & stress tensor, and `make_ase_calculator()`). It operates **zero-topology directly from raw `.xyz` coordinates (+ optional total charge and optional 3×3 periodic `cell`)** via `ShellffEngine.from_xyz(xyz_text, charge=...)` / `ShellffEngine().setup(z, pos, charge=..., cell=...)` — no user topology, bond table, or atom-type file is required. Version `2026.12.6` adds permutation-invariant local-frame permanent dipoles ($\mu_{\parallel}$) & traceless quadrupoles ($Q_{zz}$) with analytical torques, unified intramolecular 1–4 (`0.5`) / 1–5+ (`1.0`) Slater core penetration + 1–5+ Thole polarization, directional $\cos^4(\psi)$-gated halogen $\sigma$-hole charge transfer (`Clc`/`Brc`/`Ic`), and a run-once 2D-Graph MPNN parameterizer (`gnn.rs`, `< 0.2 ms` once at `setup()`, `0.0 ms` per `eval()`). Rigid catalog fragments use exact OrbMol-v2 3D templates, while flexible catalog fragments and unseen molecules use conformer-invariant `GraphReference` bond/angle equilibria (`r0`, `theta0`, `q_ref` derived solely from the covalent graph and typing, giving a single consistent PES across conformers; coverage applies to non-reactive closed-shell systems with a fixed covalent graph per run). Python MD + dynamic IR utilities (`nve_velocity_verlet`, `langevin_md`, `dacf_ir_spectrum`) and the live `"md_ir"` server/UI task are available in `microsolvation_playground.md`. A cluster from microsolvation carries
-its reference geometry (`ref_pos`); jobs on it rebuild the shellff model from that reference,
-so energies match the microsolvation run.
+A cluster from microsolvation carries its reference geometry (`ref_pos`); downstream jobs on it rebuild the `shellff` model from that reference so energies stay consistent. Python MD and dynamic DACF IR helpers (`nve_velocity_verlet`, `langevin_md`, `dacf_ir_spectrum`) live in `microsolvation_playground.md`.
 
-## ShellFF `2026.12.6` ("NA-ShellFF") Benchmarks, Single-PES Consistency & Scaling
+## ShellFF `2026.12.6` ("NA-ShellFF")
 
-> **Full User Guide & API Reference**: See [docs/shellff_guide.md](docs/shellff_guide.md) for zero-topology quick-start examples, ASE `Calculator` usage, 3D PBC (`Direct` / `SPME`), large-system `FMM` & `Wolf Cutoff` selection, MD `ASPC`/`TCG` presets, complete keyword option tables, and scope/limitations.
+Zero-topology, polarizable, charge-transfer universal force field in pure Rust (`msp_core`) covering **21 elements** (`H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs`), with **3D Periodic Boundary Conditions** (triclinic Direct Ewald & $O(N \log N)$ SPME), opt-in **$O(N)$ FMM / Wolf Cutoff**, and **Kolafa ASPC / TCG MD acceleration**.
 
-### Training Provenance & Honest Audit
+- **User Guide & API Reference**: [docs/shellff_guide.md](docs/shellff_guide.md) *(zero-topology `.xyz`, ASE `Calculator`, 3D PBC SPME, FMM/Cutoff, MD ASPC, option tables)*
+- **Full Benchmarks & Figures**: [benchmarks/README.md](benchmarks/README.md) *(10-potential comparison, scaling & MD acceleration, 3D PBC X23b/DMC-ICE13/bulk water, 6-set NCIAtlas, dipole/polarizability/IR)*
 
-- **Clean Immutable Release (`2026.12.6`, `NA-ShellFF`)**: Fitted from `2026.12.5` on the `520`-species `train` split of `2026.12.20-orbmol-v8` (`102,066` `OrbMol v2` frames — including `openconf` neutral organic conformer ensembles & 30° torsion scans across 245 benchmark-disjoint organics, neutral/ionic clusters & $\sigma$-hole scans + `293` monomer Hessians — plus **ORCA 6.1.1 $\omega\text{B97M-V/def2-TZVPD}$** static dipoles and analytical CPHF $3\times 3$ polarizability tensors on all `469` neutral training monomers; exact `34` species / `11,264` frames held out in `holdout` with `0` dipole/polarizability labels) in two differentiable JAX L-BFGS-B stages (Stage 1: `2,984` `shellff-typing-3` physics parameters, `65` iters; Stage 2: joint table + `22,704`-weight 3-layer $d=32$ 2D-Graph MPNN, `345` iters with `gnn_l2 = 22.0`, static dipoles supervised strictly on exact ORCA DFT monomers (`1,407` components), `d_log_a`/`d_log_rep_k`/`w_bflux` pinned to `0`, unlocked `d_log_alpha` supervised by 4,221 DFT polarizability tensor components, invariant-graph GNN masking on water `Ow`/`Hw` and monatomic ions `deg == 0`, and hydrocarbon `C3-C3` torsion residuals masked) with **zero post-optimiser manual overrides** (`post_optimiser_overrides = []`, real release gate PASSED on all 11 checks against `2026.12.5`: holdout inter-E `1.066 → 0.917 kcal/mol`, intra-E `2.232 → 1.478 kcal/mol`, intra-F `0.1431 → 0.1142 eV/Å`, charge `0.0327 → 0.0244 e`, train DFT dipole `0.0516 → 0.0301 e·Å`).
-- **Zero-Shot Scope & Split Transparency**: **0** frames, geometries, CCSD(T)/CBS energies, or experimental labels from `Wiggle150`, `TorsionNet500`, `GMTKN55`, `IHB100x10`, CCCBDB, or HyDRA-I were used in training. Category I subsets have `0%` covalent-graph overlap with all `554` training/catalog species; Category II subsets evaluate unseen benchmark geometries/clusters built from universal catalog solvents/ions. Note that **`HF` (`123` frames) and `Methanol` (`545` frames) are in `train`** (not holdout).
-- **Same-Set Deterministic Gates**: Every number below comes from `runs/benchmarks/fair_benchmark/` (10 potentials on identical structures, charges & references), `runs/benchmarks/regression_gate.py`, and `runs/benchmarks/chem_gate.py`.
+| Metric | ShellFF `2026.12.6` | Reference Context |
+|---|---|---|
+| **GMTKN55 WTMAD-2 (16)** | **`23.11`** kcal/mol | GFN-FF `27.22`, GFN2-xTB `16.51` |
+| **Wiggle150 / S66 / IHB100x10** | **`8.15` / `0.96` / `4.72`** kcal/mol | OpenFF Sage `21.24 / 0.99 / 24.93` |
+| **NCIAtlas (6-set, 15,555 pts)** | **`2.85`** kcal/mol mean MAE | HB375 `1.30`, D442 `1.28`, R739 `1.31` |
+| **3D PBC X23b (zero-shot)** | **`13.63`** kJ/mol (`3.26` kcal/mol) | GFN2-xTB `14.1–15.1`, AIMNet2 `39.5` kJ/mol |
+| **Speed (CPU)** | **`0.12 ms`** (33 at) · **`6.2 ms`** (300 at) | PBC SPME `362 ms` (3k at, `4.28×`); Cutoff `1.12 s` (10k at) |
 
-### 1. Fair 10-Potential Benchmark Overview (Same Structures, Charges & References; MAE in kcal/mol)
-
-| Potential | Class | Core Cov. | Wiggle150 | TN100 / TN500 | GMTKN Intra(8) | GMTKN NC-Neu(5) | GMTKN NC-Ion(4) | WTMAD-2(16*) | IHB100 (eq) | IHB100x10 |
-|---|---|---|---|---|---|---|---|---|---|---|
-| UFF | Classical Universal FF | 1461/2262 | 56.94 | 3.15 / 3.79 | 338.45 | — | — | — | 197.93 (22/100) | 542.58 (220/1000) |
-| MMFF94 | Classical Organic FF | 1640/2262 | 12.59 | 2.02 / 2.08 | 26.31 | — | — | — | 10.79 (43/100) | 10.49 (430/1000) |
-| OpenFF Sage 2.2 | Classical SMIRNOFF FF | 2176/2262 | 21.24 | 1.39 / 1.46 | — | — | — | — | 12.86 | 24.93 |
-| GFN-FF | Automated General FF | 2262/2262 | 37.94 | 1.41 / 1.38 | 26.57 | 24.87 | 41.51 | 27.22 | 76.09 | 74.24 |
-| ShellFF `2026.12.5` | Polarizable General FF | 2262/2262 | 11.41 (`sh` 10.22) | 2.21 / 2.23 | 93.60 | 44.31 | 13.70 | 52.48 | 4.01 | 4.14 |
-| **ShellFF `2026.12.6`** | **NA-ShellFF (`v3` + MPNN)** | **2262/2262** | **8.15 (`sh` 7.02)** | **1.49 / 1.56** | **55.17** | **26.39** | **11.07** | **23.11** | **4.52** | **4.72** |
-| GFN2-xTB | Semi-Empirical QM | 2228/2262 | 14.60 | 0.76 / 0.77 | 23.24 | 10.97 | 4.60 | 16.51 | 2.81 (97/100) | 3.14 (967/1000) |
-| AIMNet2 wB97M-D3 | MLIP (Neural) | 2250/2262 | 2.13 | 0.55 / — | 9.84 | 17.18 | — | — | 1.21 | 1.20 |
-| OrbMol v2 | MLIP (Foundation) | 2262/2262 | 0.88 | 0.56 / — | 4.61 | 2.73 | 1.19 | 3.53 | 0.65 | 0.66 |
-| UMA-S-1.2 omol | MLIP (Foundation) | 2262/2262 | 0.92 | 0.55 / — | 4.64 | 3.79 | 1.54 | 3.95 | 2.02 | 2.08 |
-
-*\*WTMAD-2(16) uses Grimme's official weighting over all 16 non-bond-breaking GMTKN55 subsets (excluding `ICONF`'s 2 bond-isomer `H4P2O7` reactions outside non-reactive valence FF scope). Per-subset GMTKN55 highlights (`2026.12.5 → 2026.12.6`): `ACONF 0.81 → 0.16`, `BUT14DIOL 1.47 → 1.42`, `SCONF 4.76 → 3.25`, `MCONF 2.57 → 0.67`, `PCONF21 7.22 → 1.76`, `Amino20x4 4.41 → 1.02`, `ICONF(15 same-graph) 3.88 → 5.35`, `BHROT27 3.19 → 2.33`, `S66 1.66 → 0.96` (`HB 1.47 / Disp 0.42 / Mixed 1.00`), `S22 2.49 → 1.30`, `ADIM6 0.10 → 0.25`, `HAL59 7.25 → 4.13`, `CARBHB12 3.89 → 3.83`, `WATER27 24.01 → 15.05`, `IL16 5.32 → 4.83`, `AHB21 7.68 → 7.15`, `CHB6 4.16 → 5.53` (all same-graph single-PES gaps = `0.0`). `WTMAD-2(16) = 23.11` beats `GFN-FF` (`27.22`) by 4.11 points, `WATER27 = 15.05` beats `OpenFF` (`16.88`) & `MMFF94` (`17.04`), and `S66 = 0.96` beats `OpenFF` (`0.99`).*
-
-### 2. Chemistry, Vibrational & Gas-Phase Regression Audit (Same Sets)
-
-| Benchmark / Observable | Split Transparency | `2026.12.4` | `2026.12.5` | **`2026.12.6`** | Notes / Tradeoffs |
-|---|---|---|---|---|---|
-| **CCCBDB Dipole** (`64` gas-phase molecules, exp.) | Unseen exp. property | `0.212 D` (DMSO `2.95`) | `0.249 D` (DMSO `2.25`) | **`0.133 D`** (DMSO `3.29`, H₂O `1.76`) | **-47% vs `12.5`** (MSE `-0.032 D`; exp DMSO `3.96 D`, H₂O `1.857 D`); pure ORCA `wB97M-V/def2-TZVPD` dipole supervision |
-| **CCCBDB Polarizability** (`72` gas-phase molecules, exp.) | Unseen exp. property | `0.702 Å³` | `0.496 Å³` | **`0.380 Å³`** | **-23% vs `12.5`** (MSE `-0.239 Å³`); ORCA `wB97M-V/def2-TZVPD` analytical polarizability tensors + unlocked `d_log_alpha` |
-| **Same-196 Monomer IR (`>400 cm⁻¹` / all)** | Common `196` monomers (OrbMol ref.) | `22.89 / 23.32 cm⁻¹` | `22.70 / 23.87 cm⁻¹` | **`21.13 / 22.13 cm⁻¹`** | Intensity MAE **`12.58 km/mol`**, Pearson $r$ **`0.793`**, **`0` imaginary & `0` negative modes** across all 196 monomers; `293`-monomer `>400 cm⁻¹`: **`20.69`** train / **`23.35`** holdout |
-| **73 Microsolvation Clusters RMSD (mean / med)** | `73` OrbMol clusters | `0.703 / 0.567 Å` | `0.672 / 0.594 Å` | **`0.714 / 0.614 Å`** | `0` bifurcated water dimers; monomer mean RMSD `0.064 Å` |
-| **Acetone $C_{2v}$ Symmetry (`c2v_rmsd_A`)** | Relaxed monomer check | `0.24409 Å` (broken) | `0.00005 Å` | **`0.000048 Å`** | Exact $C_{2v}$ symmetry preserved |
-| **$(\text{H}_2\text{O})_2$ Donor O–H Shift & $r(\text{O}\cdots\text{O})$** | Exp. `-56.0 cm⁻¹`, `2.976 Å` | `-141.7 cm⁻¹` | `-79.6 cm⁻¹` | **`-100.9 cm⁻¹`** (`2.858 Å`) | `0` bifurcated traps |
-| **Gas-Phase Dimers & Shifts** (`NH4+·Ace`, `Li+·Bz`, `Pyr·H2O`, `HF`) | `HF` & `MeOH` in `train` | `27.7`, `39.3`, `-165.4`, `4098` | `29.0`, `32.8`, `-195.6`, `4097` | **`25.9`**, **`29.2`**, **`-157.2`**, **`4098`** | Exp.: `~26–27`, `38.3`, `-203`, `4138 cm⁻¹` (`Ace·H2O -114.6`, `Cl-·H2O -403.5`, `Li+·H2O -86.0`) |
-
-### 3. Wall-Clock Speed Comparison (Energy + Forces, ms/eval on Same Machine)
-
-*(Measured with `runs/benchmarks/fair_benchmark/speed_bench.py`; `2026.12.6` adds fused kernels, pre-cached `CachedFragment` + zero-alloc tiny monopole fast path, compact `MatPair`/`Pair` layouts, `fast_large.rs` cell-list + memory-free block-tiled Rayon far-field, and `< 1e-10 Eh` exact parity. Warm MD step times: `61`-at NVE MD `0.54 ms/step`, `300`-at `3.6 ms`, `900`-at `22.6 ms`, `1,800`-at `65.0 ms`, `3,000`-at `123.9 ms`, `3,002`-at macromolecule `97.2 ms`; peak RSS delta `+2.8 MB` at 33 at to `+109 MB` at 3,000 at.)*
-
-| Engine / Hardware | Melatonin (`33` at) | Tetraglyme+LiClO₄+6H₂O (`61` at) | Water (`300` at) | Water (`900` at) | Water (`1,800` at) | Water (`3,000` at) |
-|---|---|---|---|---|---|---|
-| ShellFF `2026.12.5` (CPU 1t / Rayon) | `0.27 / 0.26 ms` | `0.45 / 0.35 ms` | `7.10 / 9.13 ms` | `111.97 / 56.49 ms` | `454.39 / 245.67 ms` | `1,202.66 / 637.50 ms` |
-| **ShellFF `2026.12.6` (CPU 1t / Rayon)** | **`0.13 / 0.12 ms`** | **`0.47 / 0.46 ms`** | **`6.52 / 6.19 ms`** | **`114.51 / 37.69 ms`** | **`442.27 / 124.23 ms`** | **`1,097.34 / 228.72 ms`** |
-| OpenFF Sage 2.2.1 (OpenMM CPU) | `2.60 ms` | N/A (`ClO4-` unsupp.) | `4.76 ms` | `3.03 ms` | `3.28 ms` | `3.68 ms` |
-| GFN-FF (CPU 1t / 8t) | `7.0 / 8.0 ms` | `10.0 / 10.0 ms` | `119 / 111 ms` | `1,554 / 1,762 ms` | `18,418 / 11,924 ms` | N/A (timeout `>60s`) |
-| GFN2-xTB (CPU 1t / 8t) | `27 / 20 ms` | N/A (`rc=128`) | `1,165 / 457 ms` | N/A (`rc=174`) | N/A | N/A |
-| AIMNet2 wB97M-D3 (CPU / RTX 3080) | `39.2 / 57.9 ms` | N/A (`Li` unsupp.) | `390.2 / 71.8 ms` | `1,517 / 85.6 ms` | `4,238 / 112.0 ms` | `10,179 / 152.2 ms` |
-| OrbMol v2 (CPU / RTX 3080) | `288.8 / 49.4 ms` | `486.3 / 46.7 ms` | `4,213 / 76.9 ms` | `— / 176.0 ms` | `— / 341.8 ms` | `— / N/A (cell err)` |
-| UMA-S-1.2.1 omol (RTX 3080) | `103.3 ms` | `101.1 ms` | `160.5 ms` | `441.0 ms` | N/A (OOM 12 GB) | N/A (OOM 12 GB) |
-
-![ShellFF 2026.12.6 Fair 10-Potential Benchmark Overview](docs/assets/shellff_2026_12_6_fair_benchmark.png)
-
-### 4. Opt-In Linear / Quasi-Linear Scaling (PBC SPME, Non-Periodic FMM & Wolf Cutoff) & MD ASPC Acceleration
-
-*(Default modes — Exact all-pairs non-periodic & Direct Ewald PBC, `warm_start_order=1`, `pcg_tol=1e-12`, `tcg_steps=0` — remain **100% unchanged**. All accelerated modes are pure Rust with zero new Cargo dependencies and opt-in per `compute()` / `eval()` call; benchmarked with `runs/benchmarks/fair_benchmark/linear_scaling_bench.py` on **4 CPU Rayon threads**.)*
-
-- **3D PBC `pbc_method="spme"` ($O(N \log N)$)**: Pure-Rust mixed-radix 3D FFT + order-4/6 cardinal B-spline SPME (charges, dipoles, permanent quadrupoles, exact analytical forces & triclinic virial) + $O(N)$ triclinic periodic 3D cell-list. Beats Direct Ewald above ~500 atoms: **`361.8 ms` vs `1,549.2 ms` (`4.28×` faster) at `3,000` atoms** and **`785.1 ms` at `6,084` atoms** (`O(N^0.84)` vs `O(N^1.60)`), with **`0.0029 meV/atom` energy** and **`0.00008 eV/Å` max force** parity vs Direct Ewald.
-- **Non-Periodic `far_field="fmm"` ($O(N)$) & `far_field="cutoff"` ($O(N)$)**: Algebraically symmetric Dual-Tree Cartesian FMM (`P=6`, exact P2P near-field) scales as `O(N^0.74)` (`1,507 ms` at `6,000` atoms, **`2,349 ms` vs `4,038 ms` (`1.72×` faster) at `10,002` atoms**, `dE = 0.30 meV/atom`, `max dF = 0.0030 eV/Å`); opt-in Wolf/DSF spherical cutoff (`r_cut=12 Å`) scales as `O(N^1.19)` (**`1,117 ms` at `10,002` atoms, `3.62×` faster**).
-- **MD Acceleration (`warm_start_order=4`, `pcg_tol=1e-9`, `tcg_steps=3`)**: Multi-step Lagrange / Kolafa ASPC extrapolation across dipoles + covalent & intermolecular CT edges cuts steady-state PCG iterations by **2.1–2.4×** at `pcg_tol=1e-9` (exact NVE conservation) and **6.7–8.0× (`3.0` iters)** with `tcg_steps=3` (**`1.49–1.99×` wall-clock MD speedup**, `NVE σ(Etot) = 0.08–0.18 meV/atom`, PBC bulk water drift `-0.360` vs `-0.361 meV/at/ps` converged).
-
-```python
-eng = ShellffEngine().setup(z, pos, charge=0, cell=cell)
-# 1) O(N log N) 3D PBC SPME
-res = eng.compute(pos, pbc_method="spme", spme_grid_spacing=0.65, spme_order=6)
-# 2) O(N) non-periodic FMM or Wolf cutoff (when cell=None)
-res = eng.compute(pos, far_field="fmm", fmm_theta=0.45, fmm_leaf_size=24)
-res = eng.compute(pos, far_field="cutoff", cutoff_rcut=12.0, cutoff_alpha=0.18)
-# 3) MD ASPC + optional TCG (call eng.model.reset_warm_start() between trajectories)
-res = eng.compute(pos, warm_start_order=4, pcg_tol=1e-9)   # or tcg_steps=3
-```
-
-![ShellFF 2026.12.6 Linear Scaling (FMM, Wolf Cutoff, PBC SPME) & MD ASPC Acceleration](docs/assets/shellff_2026_12_6_linear_scaling.png)
-
-![ShellFF Rust Core Speedup & 3,002-Atom Scaling](docs/assets/shellff_2026_12_5_scaling.png)
+![ShellFF 2026.12.6 Fair 10-Potential Accuracy and Speed](benchmarks/figures/fig1_accuracy_and_speed.png)
 
 ## API (JSON, 127.0.0.1 only)
 

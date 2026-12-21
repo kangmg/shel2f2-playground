@@ -184,10 +184,11 @@ pub fn switch(r: f64, r_on: f64, r_off: f64) -> (f64, f64) {
     } else {
         let w = r_off - r_on;
         let t = (r - r_on) / w;
-        let t2 = t * t;
+        let u = 1.0 - t;
+        let u2 = u * u;
         (
-            1.0 - t2 * t * (10.0 - 15.0 * t + 6.0 * t2),
-            -30.0 * t2 * (1.0 - 2.0 * t + t2) / w,
+            u2 * u * (1.0 + 3.0 * t + 6.0 * t * t),
+            -30.0 * t * t * u2 / w,
         )
     }
 }

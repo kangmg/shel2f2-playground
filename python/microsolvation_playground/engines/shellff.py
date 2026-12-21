@@ -280,20 +280,22 @@ class ShellffEngine(Engine):
         )
 
 
-def make_ase_calculator(charge: int = 0, fragment_ids=None, formal_charges=None):
+def make_ase_calculator(charge: int = 0, fragment_ids=None, formal_charges=None, **eval_kwargs):
     """Return an ASE ``Calculator`` backed by ``ShellffEngine`` supporting both non-periodic
     clusters (energy, forces, charges, dipole) and 3D periodic cells (energy, forces, exact
-    analytical Voigt-6 stress in eV/A^3, charges)."""
+    analytical Voigt-6 stress in eV/A^3, charges). Extra ``eval_kwargs`` (e.g. ``pbc_method="spme"``,
+    ``far_field="fmm"``, ``warm_start_order=4``, ``pcg_tol=1e-9``) are forwarded to ``compute()``."""
     from ase.calculators.calculator import Calculator, all_changes
 
     class ShellffASECalculator(Calculator):
         implemented_properties = ["energy", "free_energy", "forces", "stress", "charges", "dipole"]
 
-        def __init__(self, charge: int = 0, fragment_ids=None, formal_charges=None, **kwargs):
+        def __init__(self, charge: int = 0, fragment_ids=None, formal_charges=None, eval_kwargs=None, **kwargs):
             super().__init__(**kwargs)
             self._charge = int(charge)
             self._fragment_ids = fragment_ids
             self._formal_charges = formal_charges
+            self._eval_kwargs = dict(eval_kwargs or {})
             self._engine: ShellffEngine | None = None
             self._sig: tuple | None = None
             self._atoms_ref = None
@@ -332,7 +334,7 @@ def make_ase_calculator(charge: int = 0, fragment_ids=None, formal_charges=None)
                 )
                 self._sig = sig
                 self._atoms_ref = weakref.ref(atoms) if atoms is not None else None
-            res = self._engine.compute(pos, cell=cell)
+            res = self._engine.compute(pos, cell=cell, **self._eval_kwargs)
             self.results = {
                 "energy": float(res["energy"]),
                 "free_energy": float(res["energy"]),
@@ -349,5 +351,10 @@ def make_ase_calculator(charge: int = 0, fragment_ids=None, formal_charges=None)
             elif "dipole" in res:
                 self.results["dipole"] = np.asarray(res["dipole"], dtype=np.float64)
 
-    return ShellffASECalculator(charge=charge, fragment_ids=fragment_ids, formal_charges=formal_charges)
+    return ShellffASECalculator(
+        charge=charge,
+        fragment_ids=fragment_ids,
+        formal_charges=formal_charges,
+        eval_kwargs=eval_kwargs,
+    )
 

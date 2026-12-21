@@ -937,9 +937,9 @@ impl PeriodicCellList {
         let mut atom_bin = Vec::with_capacity(p_box.len());
         for (i, &r) in p_box.iter().enumerate() {
             let s = cell.cart_to_frac(r);
-            let b0 = ((s[0].rem_euclid(1.0) * nc[0] as f64).floor() as usize).min(nc[0] - 1);
-            let b1 = ((s[1].rem_euclid(1.0) * nc[1] as f64).floor() as usize).min(nc[1] - 1);
-            let b2 = ((s[2].rem_euclid(1.0) * nc[2] as f64).floor() as usize).min(nc[2] - 1);
+            let b0 = ((s[0].clamp(0.0, 1.0) * nc[0] as f64).floor() as usize).min(nc[0] - 1);
+            let b1 = ((s[1].clamp(0.0, 1.0) * nc[1] as f64).floor() as usize).min(nc[1] - 1);
+            let b2 = ((s[2].clamp(0.0, 1.0) * nc[2] as f64).floor() as usize).min(nc[2] - 1);
             bins[(b0 * nc[1] + b1) * nc[2] + b2].push(i);
             atom_bin.push([b0, b1, b2]);
         }
@@ -3672,6 +3672,7 @@ mod tests {
         let (z, pos, frag, formal, cell) = test_triclinic_water_box();
         let opts = ShellOptions {
             dipoles: false,
+            pcg_tol: 1.0e-13,
             ..ShellOptions::default()
         };
         let model = ShellffModel::build_with_typed_table(

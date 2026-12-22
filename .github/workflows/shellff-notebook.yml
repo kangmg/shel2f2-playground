@@ -1,0 +1,106 @@
+name: ShellFF notebook
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/shellff-notebook.yml'
+      - 'notebooks/shellff_md_ir.py'
+
+permissions:
+  contents: read
+
+jobs:
+  execute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      RAYON_NUM_THREADS: '2'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Build pinned ShellFF and prepare Python
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12
+          mkdir -p "$RUNNER_TEMP/shellff-src"
+          git archive c7520ae74a29737439104e642a31934db7dbe75a | tar -x -C "$RUNNER_TEMP/shellff-src"
+          cargo --version
+          uv pip install "$RUNNER_TEMP/shellff-src/crates/msp-core" 'marimo==0.23.11' 'aseview==0.0.28' 'altair>=5.5,<7' nbformat matplotlib
+          echo "PYTHONPATH=$RUNNER_TEMP/shellff-src/python" >> "$GITHUB_ENV"
+      - name: Execute and verify the marimo notebook
+        run: |
+          mkdir -p executed
+          .venv/bin/marimo check notebooks/shellff_md_ir.py
+          .venv/bin/python - <<'PY'
+          import csv
+          import runpy
+          from pathlib import Path
+          import matplotlib.pyplot as plt
+          import numpy as np
+
+          app = runpy.run_path('notebooks/shellff_md_ir.py')['app']
+          _, result = app.run()
+          traj, spec = result['trajectory'], result['spectrum']
+          dt, steps = result['dt'], result['step_count']
+          assert result['opt_converged'] and result['fmax'] <= 0.015
+          assert steps == 4000 and len(traj['frames']) > 2
+          assert np.isfinite(spec['intensity_norm']).all()
+          assert np.isclose(np.max(spec['intensity_norm']), 1)
+          delta = (traj['etot'] - traj['etot'][0]) * 1000
+          assert np.isfinite(delta).all()
+          report = (f'BFGS converged: maximum force {result["fmax"]:.5f} eV/Å; '
+                    f'O···O = {result["oo"]:.4f} Å.\n'
+                    f'NVE: {steps} steps × {dt} fs; {len(traj["frames"])} saved frames.\n'
+                    f'Peak-to-peak total-energy variation: {np.ptp(delta):.4f} meV.\n')
+          print(report)
+          Path('executed/shellff_run.txt').write_text(report, encoding='utf-8')
+          viewer = result['viewer_html']
+          assert '<script' in viewer
+          Path('executed/shellff_aseview.html').write_text(viewer, encoding='utf-8')
+          with Path('executed/shellff_ir.csv').open('w', newline='') as stream:
+              out = csv.writer(stream)
+              out.writerow(['wavenumber_cm-1', 'relative_intensity'])
+              out.writerows(zip(spec['freq_cm1'], spec['intensity_norm']))
+          fig, (ax, bx) = plt.subplots(2, 1, figsize=(7.4, 4.7), layout='constrained')
+          ax.plot(spec['freq_cm1'], spec['intensity_norm'], color='#415ddb', lw=1.15)
+          ax.set(xlabel='Wavenumber (cm⁻¹)', ylabel='Relative IR intensity', title='ShellFF water dimer · 2 ps NVE')
+          bx.plot(np.arange(steps + 1) * dt / 1000, delta, color='#bb441f', lw=0.85)
+          bx.set(xlabel='Time (ps)', ylabel='Δ total energy (meV)')
+          for panel in (ax, bx):
+              panel.grid(alpha=0.2)
+          fig.savefig('executed/shellff_result.png', dpi=130)
+          PY
+      - name: Export notebook with recorded outputs
+        run: |
+          .venv/bin/marimo export ipynb notebooks/shellff_md_ir.py -o executed/shellff_md_ir.ipynb
+          .venv/bin/python - <<'PY'
+          from pathlib import Path
+          from base64 import b64encode
+          import nbformat as nb
+
+          out = Path('executed')
+          f = out / 'shellff_md_ir.ipynb'
+          notebook = nb.read(f, as_version=4)
+          notebook.cells[:0] = [nb.v4.new_markdown_cell(
+              '# Recorded ShellFF results\n\n'
+              'The plot and summary below come from the native ShellFF run. '
+              'Use the original marimo source for live controls; this artifact also contains '
+              'the standalone aseview viewer and numerical CSV.\n\n'
+              '![IR spectrum and energy conservation](attachment:shellff_result.png)\n\n'
+              '~~~text\n' + (out / 'shellff_run.txt').read_text() + '~~~',
+              attachments={'shellff_result.png': {'image/png': b64encode((out / 'shellff_result.png').read_bytes()).decode()}},
+          )]
+          nb.validate(notebook)
+          nb.write(notebook, f)
+          print('Verified Jupyter v4 file:', len(notebook.cells), 'cells')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shellff-executed-notebook
+          path: executed/
+          if-no-files-found: error

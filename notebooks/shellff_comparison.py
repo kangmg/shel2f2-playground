@@ -2,14 +2,13 @@
 # # ShellFF water dimer: optimization, Hessian and MD
 # One isolated, neutral water dimer, three ways to look at it. Follow the BFGS
 # relaxation and partial charges, calculate harmonic IR from a projected Hessian,
-# then compare it with IR from a 2 ps classical NVE trajectory on the same potential.
+# then compare it with IR from three 20 ps classical NVE trajectories on the same potential.
 # All three animations are exported by **aseview**, not generated from the plots.
 # Reproduce the full run with the repository's **ShellFF comparison notebook**
 # GitHub Actions workflow, which uses `uv`, the pinned ShellFF build and Chromium.
 
 # %%
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -160,9 +159,10 @@ print(f'Animated strongest harmonic mode: {nu[peak_mode]:.1f} cm⁻¹ (cartoon a
 show_gif(normal_view, 'shellff_hessian_mode.gif', 30, fps=12)
 
 # %% [markdown]
-# ## 3. 2 ps NVE: energies, fmax, dipole and charge history
+# ## 3. 20 ps × 3 NVE: energies, fmax, dipole and charge history
 # Velocity Verlet with a 0.5 fs step and initial kinetic temperature of 100 K
-# (seed 17); no thermostat. The observer records charge and force on each engine
+# (seeds 17, 29, 43); no thermostat. The histories and GIF below show seed 17;
+# spectra use all three seeds. The observer records charge and force on each engine
 # call, so the histories are synchronized to the integration steps. Monomer labels
 # refer to the original atom groups; partial charges are model quantities, not
 # directly measurable atomic charges. The inset-free curves are not smoothed.
@@ -179,10 +179,24 @@ def observe(pos):
     return data
 
 
-dt, steps = .5, 4000
-traj = md.nve_velocity_verlet(observe, eng_md.z, x0, dt_fs=dt, steps=steps,
-                              temp_k=100, seed=17, save_coords_every=40)
-q_history, f_history = np.asarray(q_history), np.asarray(f_history)
+dt, steps = .5, 40000
+seeds = (17, 29, 43)
+replicas = []
+for seed in seeds:
+    q_history.clear()
+    f_history.clear()
+    eng_md.reset_warm_start()
+    run = md.nve_velocity_verlet(observe, eng_md.z, x0, dt_fs=dt, steps=steps,
+                                 temp_k=100, seed=seed, save_coords_every=400)
+    q, f = np.asarray(q_history), np.asarray(f_history)
+    assert len(q) == steps + 1 and len(run['frames']) == 101
+    assert all(np.isfinite(v).all() for v in (run['etot'], run['dipoles'], q, f))
+    assert np.max(np.abs(q.sum(axis=1))) < 1e-6
+    span = np.ptp(run['etot']) * 1000
+    oo_max = max(np.linalg.norm(p[0] - p[3]) for p in run['frames'])
+    print(f'Seed {seed}: NVE energy span {span:.4f} meV; largest sampled O···O {oo_max:.3f} Å.')
+    replicas.append((run, q, f))
+traj, q_history, f_history = replicas[0]
 t = np.arange(steps+1) * dt / 1000
 e_dev = (traj['etot'] - traj['etot'][0]) * 1000
 dipole = np.linalg.norm(traj['dipoles'], axis=1) * 4.8032047
@@ -212,33 +226,57 @@ show_plot(fig, 'md_history.png')
 np.savetxt(OUT/'md_history.csv', np.c_[t, traj['epot'], traj['ekin'], e_dev, f_history, dipole, q_a, q_total, q_history], delimiter=',',
            header='time_ps,potential_eV,kinetic_eV,total_shift_meV,fmax_eV_per_A,dipole_D,q_water1_e,q_total_e,q_O1,q_H1a,q_H1b,q_O2,q_H2a,q_H2b', comments='')
 md_frames = [Atoms(atoms.symbols, positions=p) for p in traj['frames']]
-# Uniform sample of 51 snapshots at 40 fs intervals; display cadence is not real time.
+# Uniform sample of 51 snapshots at 400 fs intervals; display cadence is not real time.
 md_view = MolecularViewer(md_frames[::2], showCell=False, showHBond=True)
 show_gif(md_view, 'shellff_md.gif', len(md_frames[::2]), fps=14)
 
 # %% [markdown]
-# ## 4. Harmonic IR vs. MD IR on the same ShellFF surface
-# MD IR is the Fourier power of the windowed total dipole velocity. The gray
-# sticks are equilibrium normal modes; the orange envelope uses a 22 cm⁻¹ FWHM
-# Gaussian purely for viewing. The envelope and MD trace are independently
-# normalized to their own maxima. The nominal 2 ps Fourier spacing is about
-# 16.7 cm⁻¹, not the zero-padded grid spacing. A single short trajectory is not
-# enough to assign small shifts or compare absolute intensities.
+# ## 4. Harmonic IR, ensemble MD IR and trajectory-length sensitivity
+# For each length, use the first 2, 10 or 20 ps from each of the three runs.
+# Average unnormalized dipole-velocity power across seeds before normalizing.
+# The prefixes are nested, not independent samples. The nominal Fourier spacings
+# are 16.7, 3.34 and 1.67 cm⁻¹ respectively, before zero-padding and Hann window
+# broadening. We apply a common 8 cm⁻¹ display smoothing to all MD curves.
+# The harmonic 22 cm⁻¹ envelope is just a visual guide. Intensities are relative.
+# Three seeds probe reproducibility; the seed range is not a confidence interval.
 
 # %%
-spec = md.dacf_ir_spectrum(traj['dipoles'], dt_fs=dt, max_cm1=4300, smooth_cm1=0)
-freq, md_ir = spec['freq_cm1'], spec['intensity_norm']
-assert np.isfinite(md_ir).all() and np.isclose(md_ir.max(), 1.0)
+lengths = (2, 10, 20)
+results = {}
+print('Length   Fourier spacing   Mean-spectrum O–H peak   Individual seed peak range')
+for length in lengths:
+    n = round(length * 1000 / dt) + 1
+    spectra = [md.dacf_ir_spectrum(run['dipoles'][:n], dt_fs=dt, max_cm1=4300,
+                                   smooth_cm1=8) for run, _, _ in replicas]
+    freq = spectra[0]['freq_cm1']
+    assert all(np.array_equal(freq, entry['freq_cm1']) for entry in spectra)
+    raw = np.stack([entry['intensity_raw'] for entry in spectra])
+    mean = raw.mean(axis=0)
+    assert np.isfinite(raw).all() and mean.max() > 0
+    band = (freq >= 3000) & (freq <= 4200)
+    peaks = freq[band][np.argmax(raw[:, band], axis=1)]
+    peak = freq[band][np.argmax(mean[band])]
+    print(f'{length:>2} ps       {1e12/(2.99792458e10*length):6.2f} cm⁻¹'
+          f'           {peak:7.1f} cm⁻¹         {peaks.min():.1f}–{peaks.max():.1f} cm⁻¹')
+    results[length] = (freq, mean / mean.max(), raw / mean.max())
+
+freq, md_ir, seed_curves = results[20]
 gauss = np.exp(-0.5*((freq[:,None]-nu[real])/(22/2.35482))**2) @ intensity[real]
 gauss /= gauss.max()
-fig, ax = plt.subplots(figsize=(9.6, 3.45), layout='constrained')
-ax.plot(freq, md_ir, color='#3057aa', lw=1.35, label='2 ps NVE dipole spectrum')
+fig, (ax, bx) = plt.subplots(2, 1, figsize=(9.6, 6.4), layout='constrained')
+ax.plot(freq, md_ir, color='#3057aa', lw=1.15, label='20 ps × 3, mean power')
 ax.plot(freq, gauss, color='#a85824', lw=1.1, label='Hessian, 22 cm⁻¹ envelope')
 ax.vlines(nu[real], 0, intensity[real] / intensity[peak_mode], color='#777c85', lw=.8, alpha=.65, label='Harmonic sticks')
-ax.set(xlabel='Wavenumber (cm⁻¹)', ylabel='Relative intensity', xlim=(0, 4300), ylim=(0, 1.10))
+ax.set(xlim=(0, 4300), ylabel='Relative IR intensity')
 ax.legend(fontsize=8, loc='upper center', ncols=3)
+for length, color in zip(lengths, ('#9a68a6', '#368571', '#3057aa')):
+    w, curve, _ = results[length]
+    bx.plot(w, curve, color=color, lw=1.1, label=f'{length} ps × 3')
+bx.set(xlabel='Wavenumber (cm⁻¹)', ylabel='Relative IR intensity', xlim=(3000, 4200), title='O–H stretching region: sensitivity to trajectory length')
+ax.set_xlabel('Wavenumber (cm⁻¹)')
+bx.legend(fontsize=8)
 show_plot(fig, 'ir_comparison.png')
-np.savetxt(OUT/'ir_comparison.csv', np.c_[freq, md_ir, gauss], delimiter=',',
-           header='wavenumber_cm-1,md_relative_ir,harmonic_broadened_relative_ir', comments='')
-print(f'Dominant bins: harmonic {nu[peak_mode]:.1f} cm⁻¹; MD {freq[np.argmax(md_ir)]:.1f} cm⁻¹. '
-      'These are maxima, not necessarily the same transition.')
+for length, (w, y, members) in results.items():
+    np.savetxt(OUT/f'ir_{length}ps.csv', np.c_[w, y, members.T], delimiter=',',
+               header='wavenumber_cm-1,mean_relative_ir,seed17,seed29,seed43', comments='')
+print('Band maxima can switch between overlapping stretches; differences are not paired mode shifts.')

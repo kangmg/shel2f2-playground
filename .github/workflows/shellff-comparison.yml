@@ -1,0 +1,71 @@
+name: ShellFF comparison notebook
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/shellff-comparison.yml'
+      - 'notebooks/shellff_comparison.py'
+permissions:
+  contents: read
+jobs:
+  notebook:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      RAYON_NUM_THREADS: '2'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Build ShellFF and install notebook tools
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12
+          mkdir -p "$RUNNER_TEMP/shellff-src"
+          git archive c7520ae74a29737439104e642a31934db7dbe75a | tar -x -C "$RUNNER_TEMP/shellff-src"
+          uv pip install "$RUNNER_TEMP/shellff-src/crates/msp-core" 'aseview==0.0.28' 'ase==3.26.0' 'playwright==1.58.0' matplotlib pillow nbformat nbclient ipykernel
+          .venv/bin/python -m playwright install --with-deps chromium
+          .venv/bin/python -m ipykernel install --prefix="$PWD/.venv" --name shellff-comparison
+          echo "PYTHONPATH=$RUNNER_TEMP/shellff-src/python" >> "$GITHUB_ENV"
+      - name: Execute Jupyter cells and check the embedded GIFs and plots
+        run: |
+          .venv/bin/python - <<'PY'
+          import re
+          from pathlib import Path
+          import nbformat as nb
+          from nbclient import NotebookClient
+          source = Path('notebooks/shellff_comparison.py').read_text(encoding='utf-8')
+          sections = re.split(r'^# %%( \[markdown\])?\s*\n', source, flags=re.M)
+          assert not sections[0].strip()
+          cells = []
+          for kind, body in zip(sections[1::2], sections[2::2]):
+              if kind:
+                  cells.append(nb.v4.new_markdown_cell('\n'.join(re.sub(r'^# ?', '', line) for line in body.strip().splitlines())))
+              else:
+                  cells.append(nb.v4.new_code_cell(body.strip()))
+          notebook = nb.v4.new_notebook(cells=cells, metadata={'kernelspec': {
+              'name': 'python3', 'display_name': 'Python 3', 'language': 'python'}})
+          NotebookClient(notebook, kernel_name='shellff-comparison', timeout=360).execute()
+          nb.validate(notebook)
+          gif = 0
+          png = 0
+          for cell in notebook.cells:
+              for o in cell.get('outputs', []):
+                  if o.output_type == 'stream':
+                      print(o.text.rstrip())
+                  gif += 'image/gif' in o.get('data', {})
+                  png += 'image/png' in o.get('data', {})
+          assert gif == 3 and png == 3, (gif, png)
+          out = Path('shellff_media')
+          nb.write(notebook, out / 'shellff_comparison.ipynb')
+          print(f'Validated {len(notebook.cells)} cells, {gif} embedded aseview GIFs and {png} plots.')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shellff-comparison-results
+          path: shellff_media/
+          if-no-files-found: ignore

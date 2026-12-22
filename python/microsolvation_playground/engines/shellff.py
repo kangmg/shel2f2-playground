@@ -255,6 +255,36 @@ class ShellffEngine(Engine):
             "pcg_iters": int(r.get("pcg_iters", 0)),
         }
 
+    @classmethod
+    def from_atoms(
+        cls,
+        z,
+        pos,
+        *,
+        charge: int = 0,
+        spin: int = 1,
+        cell=None,
+        fragment_ids=None,
+        formal_charges=None,
+        ref_pos=None,
+    ) -> "ShellffEngine":
+        """Zero-topology constructor from atomic numbers and coordinates (Angstrom)."""
+        return cls().setup(
+            z,
+            pos,
+            charge=charge,
+            spin=spin,
+            cell=cell,
+            fragment_ids=fragment_ids,
+            formal_charges=formal_charges,
+            ref_pos=ref_pos,
+        )
+
+    def reset_warm_start(self) -> None:
+        """Clear cached ASPC/PCG warm-start history (call between independent trajectories)."""
+        if getattr(self, "model", None) is not None and hasattr(self.model, "reset_warm_start"):
+            self.model.reset_warm_start()
+
     def optimize(self, pos, fmax=0.05, max_steps=500, callback=None, cell=None):
         import msp_core
 
@@ -280,81 +310,110 @@ class ShellffEngine(Engine):
         )
 
 
-def make_ase_calculator(charge: int = 0, fragment_ids=None, formal_charges=None, **eval_kwargs):
-    """Return an ASE ``Calculator`` backed by ``ShellffEngine`` supporting both non-periodic
-    clusters (energy, forces, charges, dipole) and 3D periodic cells (energy, forces, exact
-    analytical Voigt-6 stress in eV/A^3, charges). Extra ``eval_kwargs`` (e.g. ``pbc_method="spme"``,
-    ``far_field="fmm"``, ``warm_start_order=4``, ``pcg_tol=1e-9``) are forwarded to ``compute()``."""
-    from ase.calculators.calculator import Calculator, all_changes
+try:
+    from ase.calculators.calculator import Calculator as _ASECalculator
+    from ase.calculators.calculator import all_changes as _ase_all_changes
+except ImportError:  # pragma: no cover - optional ASE dependency
+    _ASECalculator = object
+    _ase_all_changes = ()
 
-    class ShellffASECalculator(Calculator):
-        implemented_properties = ["energy", "free_energy", "forces", "stress", "charges", "dipole"]
 
-        def __init__(self, charge: int = 0, fragment_ids=None, formal_charges=None, eval_kwargs=None, **kwargs):
-            super().__init__(**kwargs)
-            self._charge = int(charge)
-            self._fragment_ids = fragment_ids
-            self._formal_charges = formal_charges
-            self._eval_kwargs = dict(eval_kwargs or {})
-            self._engine: ShellffEngine | None = None
-            self._sig: tuple | None = None
-            self._atoms_ref = None
+class ShellffCalculator(_ASECalculator):
+    """ASE ``Calculator`` backed by :class:`ShellffEngine`.
 
-        def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
-            import weakref
+    Supports both 0D molecules/clusters (``energy``, ``forces``, ``charges``, ``dipole``)
+    and 3D periodic cells (``energy``, ``forces``, exact analytical Voigt-6 ``stress`` in
+    ``eV/A^3``, ``charges``).
 
-            same_atoms = (
-                atoms is not None
-                and self._atoms_ref is not None
-                and self._atoms_ref() is atoms
+    Any extra keyword arguments (e.g. ``pbc_method="spme"``, ``far_field="fmm"``,
+    ``far_field="cutoff"``, ``warm_start_order=4``, ``pcg_tol=1e-9``, ``tcg_steps=3``) are
+    forwarded directly to ``ShellffEngine.compute()``.
+    """
+
+    implemented_properties = ["energy", "free_energy", "forces", "stress", "charges", "dipole"]
+
+    def __init__(
+        self,
+        charge: int = 0,
+        fragment_ids=None,
+        formal_charges=None,
+        **eval_kwargs,
+    ):
+        if _ASECalculator is object:
+            raise ImportError("ShellffCalculator requires ASE (`pip install ase`)")
+        ase_keys = {k: eval_kwargs.pop(k) for k in ("restart", "label", "atoms", "directory") if k in eval_kwargs}
+        super().__init__(**ase_keys)
+        self._charge = int(charge)
+        self._fragment_ids = fragment_ids
+        self._formal_charges = formal_charges
+        self._eval_kwargs = dict(eval_kwargs)
+        self._engine: ShellffEngine | None = None
+        self._sig: tuple | None = None
+        self._atoms_ref = None
+
+    def reset_warm_start(self) -> None:
+        """Clear cached ASPC/PCG warm-start history."""
+        if self._engine is not None:
+            self._engine.reset_warm_start()
+
+    def calculate(self, atoms=None, properties=("energy",), system_changes=_ase_all_changes):
+        import weakref
+
+        same_atoms = (
+            atoms is not None
+            and self._atoms_ref is not None
+            and self._atoms_ref() is atoms
+        )
+        super().calculate(atoms, properties, system_changes)
+        z = np.asarray(self.atoms.get_atomic_numbers(), dtype=np.int64)
+        pos = np.asarray(self.atoms.get_positions(), dtype=np.float64)
+        pbc = np.asarray(self.atoms.get_pbc(), dtype=bool)
+        if pbc.any() and not pbc.all():
+            raise ValueError("ShellFF PBC requires either all-True (3D) or all-False (0D) pbc")
+        is_pbc = bool(pbc.all())
+        cell = np.asarray(self.atoms.get_cell().array, dtype=np.float64) if is_pbc else None
+        q = int(self.atoms.info.get("charge", self._charge))
+        sig = (z.tobytes(), q, is_pbc)
+        if (
+            self._engine is None
+            or self._sig != sig
+            or "numbers" in system_changes
+            or not same_atoms
+        ):
+            self._engine = ShellffEngine().setup(
+                z,
+                pos,
+                charge=q,
+                fragment_ids=self._fragment_ids,
+                formal_charges=self._formal_charges,
+                cell=cell,
             )
-            super().calculate(atoms, properties, system_changes)
-            z = np.asarray(self.atoms.get_atomic_numbers(), dtype=np.int64)
-            pos = np.asarray(self.atoms.get_positions(), dtype=np.float64)
-            pbc = np.asarray(self.atoms.get_pbc(), dtype=bool)
-            if pbc.any() and not pbc.all():
-                raise ValueError("ShellFF PBC requires either all-True (3D) or all-False (0D) pbc")
-            is_pbc = bool(pbc.all())
-            cell = np.asarray(self.atoms.get_cell().array, dtype=np.float64) if is_pbc else None
-            q = int(self.atoms.info.get("charge", self._charge))
-            sig = (z.tobytes(), q, is_pbc)
-            if (
-                self._engine is None
-                or self._sig != sig
-                or "numbers" in system_changes
-                or not same_atoms
-            ):
-                self._engine = ShellffEngine().setup(
-                    z,
-                    pos,
-                    charge=q,
-                    fragment_ids=self._fragment_ids,
-                    formal_charges=self._formal_charges,
-                    cell=cell,
-                )
-                self._sig = sig
-                self._atoms_ref = weakref.ref(atoms) if atoms is not None else None
-            res = self._engine.compute(pos, cell=cell, **self._eval_kwargs)
-            self.results = {
-                "energy": float(res["energy"]),
-                "free_energy": float(res["energy"]),
-                "forces": np.asarray(res["forces"], dtype=np.float64),
-                "charges": np.asarray(res["charges"], dtype=np.float64),
-            }
-            if is_pbc:
-                s = np.asarray(res["stress"], dtype=np.float64)
-                # ASE Voigt-6 order: (xx, yy, zz, yz, xz, xy) in eV/A^3
-                self.results["stress"] = np.array(
-                    [s[0, 0], s[1, 1], s[2, 2], s[1, 2], s[0, 2], s[0, 1]],
-                    dtype=np.float64,
-                )
-            elif "dipole" in res:
-                self.results["dipole"] = np.asarray(res["dipole"], dtype=np.float64)
+            self._sig = sig
+            self._atoms_ref = weakref.ref(atoms) if atoms is not None else None
+        res = self._engine.compute(pos, cell=cell, **self._eval_kwargs)
+        self.results = {
+            "energy": float(res["energy"]),
+            "free_energy": float(res["energy"]),
+            "forces": np.asarray(res["forces"], dtype=np.float64),
+            "charges": np.asarray(res["charges"], dtype=np.float64),
+        }
+        if is_pbc:
+            s = np.asarray(res["stress"], dtype=np.float64)
+            # ASE Voigt-6 order: (xx, yy, zz, yz, xz, xy) in eV/A^3
+            self.results["stress"] = np.array(
+                [s[0, 0], s[1, 1], s[2, 2], s[1, 2], s[0, 2], s[0, 1]],
+                dtype=np.float64,
+            )
+        elif "dipole" in res:
+            self.results["dipole"] = np.asarray(res["dipole"], dtype=np.float64)
 
-    return ShellffASECalculator(
+
+def make_ase_calculator(charge: int = 0, fragment_ids=None, formal_charges=None, **eval_kwargs) -> ShellffCalculator:
+    """Backward-compatible alias returning :class:`ShellffCalculator`."""
+    return ShellffCalculator(
         charge=charge,
         fragment_ids=fragment_ids,
         formal_charges=formal_charges,
-        eval_kwargs=eval_kwargs,
+        **eval_kwargs,
     )
 

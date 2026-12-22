@@ -21,58 +21,38 @@ ShellFF is a **zero-topology, polarizable, charge-transfer universal force field
 
 ## 2. Quick Start
 
-### 2.1 Zero-Topology Single-Point Evaluation (from `.xyz` or arrays)
+### 2.1 ASE `ShellffCalculator` (0D Clusters & 3D Periodic Cells)
 
-```python
-import numpy as np
-from microsolvation_playground.engines.shellff import ShellffEngine
-
-# Option A: directly from an .xyz file or XYZ string
-eng = ShellffEngine.from_xyz("cluster.xyz", charge=0)
-res = eng.compute(eng.pos)
-
-# Option B: from atomic numbers and coordinates (Angstrom)
-z = np.array([8, 1, 1], dtype=np.int64)
-pos = np.array([[0.0, 0.0, 0.0], [0.957, 0.0, 0.0], [-0.240, 0.927, 0.0]])
-eng = ShellffEngine().setup(z, pos, charge=0)
-res = eng.compute(pos)
-
-print("Energy (eV):", res["energy"])
-print("Forces (eV/A):", res["forces"].shape)          # (N, 3)
-print("Charges (e):", res["charges"])                 # (N,)
-print("Total dipole (e*A):", res["dipole"])           # (3,)
-print("Induced dipoles (e*A):", res["induced_dipoles"].shape)  # (N, 3)
-print("PCG iterations:", res["pcg_iters"])
-```
-
-### 2.2 Geometry Optimization
-
-```python
-opt = eng.optimize(pos, fmax=0.01, max_steps=500)
-print("Converged:", opt["converged"], "Steps:", opt["steps"], "Final E (eV):", opt["energy"])
-relaxed_pos = opt["positions"]
-```
-
-### 2.3 ASE `Calculator` Integration (0D Clusters & 3D Periodic Cells)
-
-`make_ase_calculator()` automatically detects `atoms.pbc` (either all `False` for 0D or all `True` for 3D triclinic PBC) and caches the setup whenever composition, total charge, and PBC flag are unchanged.
+`ShellffCalculator` automatically detects `atoms.pbc` (all `False` for 0D or all `True` for 3D triclinic PBC), supports exact analytical Voigt-6 stress (`atoms.get_stress()` in `eV/Å³`), and forwards any opt-in scaling or MD options (`pbc_method`, `far_field`, `warm_start_order`, `pcg_tol`, `tcg_steps`).
 
 ```python
 from ase import Atoms
 from ase.optimize import BFGS
-from microsolvation_playground.engines.shellff import make_ase_calculator
+from microsolvation_playground import ShellffCalculator
 
-atoms = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
-atoms.info["charge"] = 0
-atoms.calc = make_ase_calculator()
+atoms = Atoms("OH2", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+atoms.calc = ShellffCalculator(charge=0)
 
 print("E (eV):", atoms.get_potential_energy())
 print("F (eV/A):", atoms.get_forces())
 print("Charges (e):", atoms.get_charges())
 print("Dipole (e*A):", atoms.get_dipole_moment())
 
-# Works seamlessly with ASE optimizers, MD, and Stress / UnitCellFilter for 3D PBC:
 BFGS(atoms, logfile=None).run(fmax=0.01)
+```
+
+### 2.2 Native Python (`ShellffEngine`, No ASE Required)
+
+```python
+import numpy as np
+from microsolvation_playground import ShellffEngine
+
+# From .xyz file/string or raw (z, pos) arrays
+eng = ShellffEngine.from_xyz("cluster.xyz", charge=0)
+# eng = ShellffEngine.from_atoms(z, pos, charge=0, cell=cell)
+
+res = eng.compute(eng.pos)
+opt = eng.optimize(eng.pos, fmax=0.01, max_steps=500)
 ```
 
 ---

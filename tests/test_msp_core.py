@@ -386,4 +386,33 @@ def test_linear_scaling_spme_fmm_cutoff_and_aspc_md():
     assert float(np.max(np.abs(et1 - et4))) < 1e-6
 
 
+def test_top_level_shellff_calculator_and_native_api():
+    """Verify first-class top-level ``ShellffCalculator`` (0D + 3D PBC SPME) and ``ShellffEngine.from_atoms``."""
+    from ase import Atoms
+    from microsolvation_playground import ShellffCalculator, ShellffEngine
+
+    pos = np.array([[0.0, 0.0, 0.0], [0.957, 0.0, 0.0], [-0.240, 0.927, 0.0]])
+    z = np.array([8, 1, 1], dtype=np.int64)
+
+    eng = ShellffEngine.from_atoms(z, pos, charge=0)
+    r_nat = eng.compute(pos)
+    eng.reset_warm_start()
+
+    mol = Atoms("OH2", positions=pos)
+    mol.calc = ShellffCalculator(charge=0)
+    assert abs(mol.get_potential_energy() - r_nat["energy"]) < 1e-12
+    assert np.allclose(mol.get_forces(), r_nat["forces"], atol=1e-12)
+    assert np.allclose(mol.get_charges(), r_nat["charges"], atol=1e-12)
+    assert np.allclose(mol.get_dipole_moment(), r_nat["dipole"], atol=1e-12)
+
+    # 3D PBC with opt-in SPME + ASPC forwarded through ShellffCalculator
+    box = Atoms("OH2", positions=pos + 3.0, cell=np.diag([8.0, 8.0, 8.0]), pbc=True)
+    calc_pbc = ShellffCalculator(charge=0, pbc_method="spme", spme_grid_spacing=0.6, warm_start_order=4)
+    box.calc = calc_pbc
+    e_pbc = box.get_potential_energy()
+    s_pbc = box.get_stress()
+    assert np.isfinite(e_pbc) and s_pbc.shape == (6,) and np.all(np.isfinite(s_pbc))
+    calc_pbc.reset_warm_start()
+
+
 

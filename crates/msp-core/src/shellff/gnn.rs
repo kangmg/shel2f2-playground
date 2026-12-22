@@ -7,9 +7,9 @@
 //! 4-atom torsion parameters.
 
 use super::params::ShellffError;
-use super::provisional::ELEMENTS;
+use super::provisional::LEGACY_ELEMENTS_21;
 use super::topology::neighbour_lists;
-use super::typing::{self, ATOM_TYPES};
+use super::typing::{self, ATOM_TYPES, V3_ATOM_TYPE_COUNT};
 
 pub const NODE_FEAT_DIM: usize = 34;
 pub const EDGE_FEAT_DIM: usize = 6;
@@ -171,7 +171,7 @@ pub fn graph_features(
     let mut type_ids = Vec::with_capacity(n);
     for i in 0..n {
         let mut nf = [0.0; NODE_FEAT_DIM];
-        if let Some(e_idx) = ELEMENTS.iter().position(|&el| el == z[i]) {
+        if let Some(e_idx) = LEGACY_ELEMENTS_21.iter().position(|&el| el == z[i]) {
             nf[e_idx] = 1.0;
         }
         let cn_slot = neigh[i].len().min(5);
@@ -264,7 +264,19 @@ impl NeuralParamModel {
         };
         check("w_in", &self.w_in, d * NODE_FEAT_DIM)?;
         check("b_in", &self.b_in, d)?;
-        check("type_emb", &self.type_emb, ATOM_TYPES.len() * d)?;
+        let valid_emb_len =
+            self.type_emb.len() == ATOM_TYPES.len() * d || self.type_emb.len() == V3_ATOM_TYPE_COUNT * d;
+        if !valid_emb_len {
+            return bad(format!(
+                "type_emb has len {}, expected {} or {}",
+                self.type_emb.len(),
+                V3_ATOM_TYPE_COUNT * d,
+                ATOM_TYPES.len() * d
+            ));
+        }
+        if self.type_emb.iter().any(|x| !x.is_finite()) {
+            return bad("type_emb contains non-finite values".into());
+        }
         for (l, layer) in self.layers.iter().enumerate() {
             check(&format!("layers[{l}].w_m1"), &layer.w_m1, d * d)?;
             check(&format!("layers[{l}].w_m2"), &layer.w_m2, d * d)?;
@@ -316,9 +328,16 @@ impl NeuralParamModel {
         for i in 0..n {
             let mut v = self.b_in.clone();
             matvec_add(&self.w_in, &node_feats[i], d, NODE_FEAT_DIM, &mut v);
-            let emb = &self.type_emb[type_ids[i] * d..(type_ids[i] + 1) * d];
-            for k in 0..d {
-                v[k] = silu(v[k] + emb[k]);
+            let emb_end = (type_ids[i] + 1) * d;
+            if emb_end <= self.type_emb.len() {
+                let emb = &self.type_emb[type_ids[i] * d..emb_end];
+                for k in 0..d {
+                    v[k] = silu(v[k] + emb[k]);
+                }
+            } else {
+                for val in &mut v {
+                    *val = silu(*val);
+                }
             }
             h.push(v);
         }

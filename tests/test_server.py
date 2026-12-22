@@ -100,7 +100,9 @@ def test_structure_endpoint(server):
     assert st == 200 and body["formula"] == "H2O" and body["n_atoms"] == 3 and body["spin"] == 1
     assert body["shellff_supported"]
     st, body = req(server, "POST", "/api/structure", {"text": "1\n\nFe 0 0 0\n", "charge": 2})
-    assert st == 200 and not body["shellff_supported"]
+    assert st == 200 and body["shellff_supported"]
+    st, body = req(server, "POST", "/api/structure", {"text": "1\n\nPd 0 0 0\n", "charge": 2})
+    assert st == 200 and body["shellff_supported"]
     assert req(server, "POST", "/api/structure", {"text": "garbage"})[0] == 400
 
 
@@ -166,11 +168,10 @@ def test_shellff_microsolvate_then_ir_on_cluster(server):
 
 @needs_shellff
 def test_shellff_rejects_unsupported_elements(server):
-    st, body = req(server, "POST", "/api/jobs", {"task": "singlepoint", "structure": {"text": "1\n\nFe 0 0 0\n",
-                                                 "charge": 2}, "params": {"engine": "shellff"}})
-    ev = sse(server, body["id"])
-    msg = [d for k, d in ev if k == "error"][0]["message"]
-    assert ev[-1][1]["state"] == "failed" and "does not support Fe" in msg
+    # Elements Z = 1..86 (including Fe, Pd, Al, Cu, Sn, Cr, Os) are now supported; check Fe2+ succeeds
+    sp, _ = run(server, {"task": "singlepoint", "structure": {"text": "1\n\nFe 0 0 0\n",
+                                                               "charge": 2}, "params": {"engine": "shellff"}})
+    assert sp["engine"] == "shellff" and np.isfinite(sp["energy"])
 
 
 DIMER = ("6\nwater dimer\nO 0 0 0.1173\nH 0 0.7572 -0.4692\nH 0 -0.7572 -0.4692\n"
@@ -251,14 +252,13 @@ def test_server_v030_engine_label_21_elements_and_md_ir_job(server):
     st, eng = req(server, "GET", "/api/engines")
     assert st == 200
     names = {e["name"]: e for e in eng["engines"]}
-    assert names["shellff"]["label"] == "shellff 2026.12.7 (Rust)"
+    assert names["shellff"]["label"] == "shellff 2026.12.8 (Rust)"
 
     st, info_zn = req(server, "POST", "/api/structure", {"text": "1\n\nZn 0 0 0\n", "charge": 2})
     assert st == 200 and info_zn["shellff_supported"] is True
 
     st, info_fe = req(server, "POST", "/api/structure", {"text": "1\n\nFe 0 0 0\n", "charge": 2})
-    assert st == 200 and info_fe["shellff_supported"] is False
-    assert any("Zn, Se, Br, Rb, I, Cs" in n for n in info_fe["notes"])
+    assert st == 200 and info_fe["shellff_supported"] is True
 
     md_res, ev = run(server, {
         "task": "md_ir",

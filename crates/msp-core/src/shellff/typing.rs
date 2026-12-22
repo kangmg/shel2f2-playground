@@ -13,31 +13,46 @@ use super::topology::neighbour_lists;
 
 /// Version tag of the v2 typing rules (`2026.12.4` .. `2026.12.5`).
 pub const TYPING_VERSION: &str = "shellff-typing-2";
-/// Version tag of the v3 physics + NA-ShellFF typing rules (`2026.12.6+`).
+/// Version tag of the v3 physics + NA-ShellFF typing rules (`2026.12.6` .. `2026.12.7`).
 pub const TYPING_VERSION_V3: &str = "shellff-typing-3";
+/// Version tag of the v4 all-element (`Z = 1..=86`, `H..Rn`) typing rules (`2026.12.8+`).
+pub const TYPING_VERSION_V4: &str = "shellff-typing-4";
 /// Legacy v1 typing tag (58 atom types, tables `2026.12.0` .. `2026.12.3`).
 pub const LEGACY_TYPING_VERSION: &str = "shellff-typing-1";
 /// Number of atom types in `shellff-typing-1` (first 58 entries of [`ATOM_TYPES`]).
 pub const LEGACY_ATOM_TYPE_COUNT: usize = 58;
+/// Number of atom types in `shellff-typing-2` / `shellff-typing-3` (first 68 entries of [`ATOM_TYPES`]).
+pub const V3_ATOM_TYPE_COUNT: usize = 68;
 
-/// Whether `version` is supported by this build (`shellff-typing-1`, `-2`, or `-3`).
+/// Whether `version` is supported by this build (`shellff-typing-1`, `-2`, `-3`, or `-4`).
 pub fn is_supported_typing_version(version: &str) -> bool {
-    version == TYPING_VERSION_V3 || version == TYPING_VERSION || version == LEGACY_TYPING_VERSION
+    version == TYPING_VERSION_V4
+        || version == TYPING_VERSION_V3
+        || version == TYPING_VERSION
+        || version == LEGACY_TYPING_VERSION
 }
 
 /// Whether `version` enables v2+ physics (anharmonic angles/UB, 3-body H-bond softening, v2 torsions).
 pub fn is_v2_or_newer(version: &str) -> bool {
-    version == TYPING_VERSION || version == TYPING_VERSION_V3
+    version == TYPING_VERSION || version == TYPING_VERSION_V3 || version == TYPING_VERSION_V4
 }
 
-/// Whether `version` enables v3 physics (unified 1-4/1-5+ core penetration & 1-5+ Thole polarization,
+/// Whether `version` enables v3+ physics (unified 1-4/1-5+ core penetration & 1-5+ Thole polarization,
 /// local-frame permanent dipoles & traceless quadrupoles, directional sigma-hole CT, run-once 2D-Graph MPNN).
 pub fn is_v3_physics(version: &str) -> bool {
-    version == TYPING_VERSION_V3
+    version == TYPING_VERSION_V3 || version == TYPING_VERSION_V4
+}
+
+/// Whether `version` enables full periodic-table (`Z = 1..=86`) typing.
+pub fn is_v4_all_elements(version: &str) -> bool {
+    version == TYPING_VERSION_V4
 }
 
 /// `(name, atomic number, charge-transfer class)` of every atom type (-1 donor, +1 acceptor).
-pub const ATOM_TYPES: [(&str, i32, i8); 68] = [
+/// Indices `0..68` are preserved verbatim from `shellff-typing-2`/`-3`; indices `68..133` add
+/// all remaining elements `Z = 1..=86` (`H..Rn`, using `"Osm"` for Osmium `Z=76` to avoid
+/// colliding with ether oxygen `"Os"`).
+pub const ATOM_TYPES: [(&str, i32, i8); 133] = [
     ("Hw", 1, 1),
     ("HO", 1, 1),
     ("HN", 1, 1),
@@ -106,7 +121,144 @@ pub const ATOM_TYPES: [(&str, i32, i8); 68] = [
     ("Mg2+", 12, 1),
     ("Ca2+", 20, 1),
     ("Zn2+", 30, 1),
+    ("He", 2, 0),
+    ("Be", 4, 1),
+    ("Ne", 10, 0),
+    ("Al", 13, 1),
+    ("Ar", 18, 0),
+    ("Sc", 21, 1),
+    ("Ti", 22, 1),
+    ("V", 23, 1),
+    ("Cr", 24, 1),
+    ("Mn", 25, 1),
+    ("Fe", 26, 1),
+    ("Co", 27, 1),
+    ("Ni", 28, 1),
+    ("Cu", 29, 1),
+    ("Ga", 31, 1),
+    ("Ge", 32, 0),
+    ("As", 33, 0),
+    ("Kr", 36, 0),
+    ("Sr", 38, 1),
+    ("Y", 39, 1),
+    ("Zr", 40, 1),
+    ("Nb", 41, 1),
+    ("Mo", 42, 1),
+    ("Tc", 43, 1),
+    ("Ru", 44, 1),
+    ("Rh", 45, 1),
+    ("Pd", 46, 1),
+    ("Ag", 47, 1),
+    ("Cd", 48, 1),
+    ("In", 49, 1),
+    ("Sn", 50, 1),
+    ("Sb", 51, 0),
+    ("Te", 52, -1),
+    ("Xe", 54, 0),
+    ("Ba", 56, 1),
+    ("La", 57, 1),
+    ("Ce", 58, 1),
+    ("Pr", 59, 1),
+    ("Nd", 60, 1),
+    ("Pm", 61, 1),
+    ("Sm", 62, 1),
+    ("Eu", 63, 1),
+    ("Gd", 64, 1),
+    ("Tb", 65, 1),
+    ("Dy", 66, 1),
+    ("Ho", 67, 1),
+    ("Er", 68, 1),
+    ("Tm", 69, 1),
+    ("Yb", 70, 1),
+    ("Lu", 71, 1),
+    ("Hf", 72, 1),
+    ("Ta", 73, 1),
+    ("W", 74, 1),
+    ("Re", 75, 1),
+    ("Osm", 76, 1),
+    ("Ir", 77, 1),
+    ("Pt", 78, 1),
+    ("Au", 79, 1),
+    ("Hg", 80, 1),
+    ("Tl", 81, 1),
+    ("Pb", 82, 1),
+    ("Bi", 83, 0),
+    ("Po", 84, -1),
+    ("At", 85, -1),
+    ("Rn", 86, 0),
 ];
+
+/// Element-level atom type for the 65 periodic-table elements added in `shellff-typing-4`.
+pub fn periodic_element_type(z: i32) -> Option<&'static str> {
+    match z {
+        2 => Some("He"),
+        4 => Some("Be"),
+        10 => Some("Ne"),
+        13 => Some("Al"),
+        18 => Some("Ar"),
+        21 => Some("Sc"),
+        22 => Some("Ti"),
+        23 => Some("V"),
+        24 => Some("Cr"),
+        25 => Some("Mn"),
+        26 => Some("Fe"),
+        27 => Some("Co"),
+        28 => Some("Ni"),
+        29 => Some("Cu"),
+        31 => Some("Ga"),
+        32 => Some("Ge"),
+        33 => Some("As"),
+        36 => Some("Kr"),
+        38 => Some("Sr"),
+        39 => Some("Y"),
+        40 => Some("Zr"),
+        41 => Some("Nb"),
+        42 => Some("Mo"),
+        43 => Some("Tc"),
+        44 => Some("Ru"),
+        45 => Some("Rh"),
+        46 => Some("Pd"),
+        47 => Some("Ag"),
+        48 => Some("Cd"),
+        49 => Some("In"),
+        50 => Some("Sn"),
+        51 => Some("Sb"),
+        52 => Some("Te"),
+        54 => Some("Xe"),
+        56 => Some("Ba"),
+        57 => Some("La"),
+        58 => Some("Ce"),
+        59 => Some("Pr"),
+        60 => Some("Nd"),
+        61 => Some("Pm"),
+        62 => Some("Sm"),
+        63 => Some("Eu"),
+        64 => Some("Gd"),
+        65 => Some("Tb"),
+        66 => Some("Dy"),
+        67 => Some("Ho"),
+        68 => Some("Er"),
+        69 => Some("Tm"),
+        70 => Some("Yb"),
+        71 => Some("Lu"),
+        72 => Some("Hf"),
+        73 => Some("Ta"),
+        74 => Some("W"),
+        75 => Some("Re"),
+        76 => Some("Osm"),
+        77 => Some("Ir"),
+        78 => Some("Pt"),
+        79 => Some("Au"),
+        80 => Some("Hg"),
+        81 => Some("Tl"),
+        82 => Some("Pb"),
+        83 => Some("Bi"),
+        84 => Some("Po"),
+        85 => Some("At"),
+        86 => Some("Rn"),
+        _ => None,
+    }
+}
 
 /// Index of a type name in [`ATOM_TYPES`].
 pub fn type_index(name: &str) -> Option<usize> {
@@ -450,9 +602,13 @@ pub fn atom_types(
                 _ => "Sso2",
             },
             other => {
-                return Err(invalid(format!(
-                    "atom {i}: element Z={other} has no shellff atom type"
-                )))
+                if let Some(t) = periodic_element_type(other) {
+                    t
+                } else {
+                    return Err(invalid(format!(
+                        "atom {i}: element Z={other} has no shellff atom type"
+                    )));
+                }
             }
         })
     };
@@ -462,6 +618,10 @@ pub fn atom_types(
             continue;
         }
         if cn(i) == 0 {
+            if let Some(t) = periodic_element_type(z[i]) {
+                out[i] = t;
+                continue;
+            }
             let (name, charge) = match z[i] {
                 3 => ("Li+", 1.0),
                 11 => ("Na+", 1.0),
@@ -475,6 +635,38 @@ pub fn atom_types(
                 17 => ("Cl-", -1.0),
                 35 => ("Br-", -1.0),
                 53 => ("I-", -1.0),
+                5 => {
+                    out[i] = "B3";
+                    continue;
+                }
+                6 => {
+                    out[i] = "C1";
+                    continue;
+                }
+                7 => {
+                    out[i] = "N1";
+                    continue;
+                }
+                8 => {
+                    out[i] = "Ox-";
+                    continue;
+                }
+                14 => {
+                    out[i] = "Si4";
+                    continue;
+                }
+                15 => {
+                    out[i] = "P3";
+                    continue;
+                }
+                16 => {
+                    out[i] = "S1";
+                    continue;
+                }
+                34 => {
+                    out[i] = "Se2";
+                    continue;
+                }
                 other => {
                     return Err(invalid(format!(
                         "atom {i}: an isolated atom of Z={other} has no shellff atom type"
@@ -502,10 +694,8 @@ pub fn atom_types(
             continue;
         }
         if cn(i) != 1 {
-            return Err(invalid(format!(
-                "atom {i}: hydrogen with {} bonds has no shellff atom type",
-                cn(i)
-            )));
+            out[i] = "HX";
+            continue;
         }
         let x = neigh[i][0];
         out[i] = match z[x] {

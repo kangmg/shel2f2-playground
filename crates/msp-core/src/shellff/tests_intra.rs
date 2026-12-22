@@ -940,8 +940,8 @@ fn integer_formal_charges_and_reference_charge_sums_are_enforced() {
     let err = ShellffModel::provisional(&[11], &[[0.0; 3]], &[0], &[0.0], None, opts).unwrap_err();
     assert!(err.to_string().contains("monatomic cation"), "{err}");
     assert_eq!(
-        ShellffModel::provisional(&[79], &[[0.0; 3]], &[0], &[0.0], None, opts).unwrap_err(),
-        ShellffError::UnsupportedElement(79)
+        ShellffModel::provisional(&[92], &[[0.0; 3]], &[0], &[0.0], None, opts).unwrap_err(),
+        ShellffError::UnsupportedElement(92)
     );
     // coincident atoms
     let model =

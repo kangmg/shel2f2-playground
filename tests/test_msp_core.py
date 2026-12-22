@@ -41,7 +41,7 @@ def model_of(table, name):
 
 def test_table_loads(table):
     assert table.table_version == REF["table_version"] == "2026.12.1"
-    assert msp_core.ShellffTable.default().table_version == "2026.12.7"
+    assert msp_core.ShellffTable.default().table_version == "2026.12.8"
     with pytest.raises(ValueError):
         msp_core.ShellffTable.from_json(TABLE_FILE.read_text().replace("shellff-typing-1", "other"))
 

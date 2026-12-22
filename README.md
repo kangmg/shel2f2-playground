@@ -1,8 +1,8 @@
 # ShellFF (`microsolvation-playground`)
 
-**ShellFF `2026.12.7`** is a zero-topology, polarizable, charge-transfer universal force field in pure Rust (`msp_core`) with first-class **ASE `Calculator`**, **native Python**, and **local web playground** interfaces.
+**ShellFF `2026.12.8`** is a zero-topology, polarizable, charge-transfer universal force field in pure Rust (`msp_core`) covering **the entire periodic table (`Z = 1..86`, `H..Rn`)** with first-class **ASE `Calculator`**, **native Python**, and **local web playground** interfaces.
 
-- **21 elements**: `H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs` (68 universal atom types)
+- **All 86 elements (`H..Rn`)**: `Z = 1..86` (133 universal atom types: 68 organic/electrolyte types + all transition metals, main-group metals, lanthanides, and noble gases including `Pd, Al, Cu, Sn, Cr, Os, Fe, Pt, Au, He..Rn`)
 - **Zero-topology**: runs directly from raw `.xyz` coordinates (+ optional total charge and 3×3 triclinic `cell`)
 - **3D PBC & linear scaling**: exact triclinic Direct Ewald & $O(N \log N)$ SPME, non-periodic $O(N)$ FMM & Wolf cutoff, and Kolafa ASPC/TCG MD acceleration
 
@@ -10,11 +10,14 @@
 
 ## Install
 
+Requires a Rust toolchain (`cargo`) and Python ≥ 3.10. Built via `pyproject.toml` (`maturin` mixed Rust/Python package):
+
 ```bash
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python maturin numpy ase pytest
-(cd crates/msp-core && env -u CONDA_PREFIX VIRTUAL_ENV=$PWD/../../.venv \
-  ../../.venv/bin/maturin develop --release --features python,rayon)
+pip install ".[ase]"      # installs `shellff`, `microsolvation_playground`, and Rust `msp_core`
+# or editable dev install:
+pip install -e ".[dev]"
+# or with uv:
+uv pip install -e ".[ase]"
 ```
 
 *(Control CPU threads with `RAYON_NUM_THREADS=4`.)*
@@ -28,7 +31,7 @@ uv pip install --python .venv/bin/python maturin numpy ase pytest
 ```python
 from ase.io import read
 from ase.optimize import BFGS
-from microsolvation_playground import ShellffCalculator
+from shellff import ShellffCalculator  # or: from microsolvation_playground import ShellffCalculator
 
 atoms = read("cluster.xyz")
 atoms.calc = ShellffCalculator(charge=0)
@@ -61,7 +64,7 @@ atoms.calc = ShellffCalculator(charge=0, far_field="fmm", fmm_theta=0.45)
 
 ```python
 import numpy as np
-from microsolvation_playground import ShellffEngine
+from shellff import ShellffEngine  # or: from microsolvation_playground import ShellffEngine
 
 # From .xyz file/string or raw (z, pos) arrays
 eng = ShellffEngine.from_xyz("water.xyz", charge=0)
@@ -79,11 +82,12 @@ See [docs/shellff_guide.md](docs/shellff_guide.md) for the complete option table
 
 Full tables and vector PDFs are in [benchmarks/README.md](benchmarks/README.md).
 
-| Benchmark | ShellFF `2026.12.7` | Context |
+| Benchmark | ShellFF `2026.12.8` | Context |
 |---|---|---|
+| **Element Coverage** | **`86 / 86` (`H..Rn`)** | 100% NCIAtlas (`18,365/18,365` pts, `0` unsupported) |
 | **GMTKN55 WTMAD-2 (16)** | **`22.42`** kcal/mol | GFN-FF `27.22`, GFN2-xTB `16.51` |
 | **Wiggle150 / S66 / IHB100x10** | **`8.35` / `0.96` / `4.55`** kcal/mol | OpenFF Sage `21.24 / 0.99 / 24.93` |
-| **NCIAtlas (6 sets, 15,555 pts)** | **`2.52`** kcal/mol mean MAE | `HB375` `1.18`, `D442` `1.11`, `R739` `1.24` |
+| **NCIAtlas (6 sets, 18,365 pts)** | **`2.75`** kcal/mol mean MAE *(100% cov)* | `D442` `0.92`, `R739` `1.14`, `HB375` `1.18`, `HB300SPX` `1.62` |
 | **3D PBC DMC-ICE13 / X23b** | **`2.69`** (`3.07` opt) / **`13.97`** kJ/mol | Beats GFN2-xTB (`3.46` / `14.1–15.1`) zero-shot |
 | **CPU Speed** | **`0.13 ms`** (33 at) · **`6.4 ms`** (300 at) | PBC SPME `362 ms` (3k at, `4.28×`); Cutoff `1.12 s` (10k at) |
 

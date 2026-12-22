@@ -253,6 +253,11 @@ fn intrinsic_polyatomic_formal(
     Ok((q, types, neigh))
 }
 
+/// Whether `z` is a metal center (alkaline-earth, Al/Ga/In/Tl, Sn/Pb, transition metal, lanthanide).
+fn is_metal_center(z: i32) -> bool {
+    matches!(z, 4 | 13 | 21..=29 | 31 | 38..=50 | 56..=82)
+}
+
 fn distribute_residual_on_fragment(
     qf: &mut [f64],
     frag: &[usize],
@@ -266,9 +271,24 @@ fn distribute_residual_on_fragment(
         return;
     }
     let sign = if delta > 0.0 { '+' } else { '-' };
-    let mut carriers: Vec<usize> = (0..frag.len())
-        .filter(|&k| sub_z[k] > 1 && types[k].ends_with(sign))
-        .collect();
+    let mut carriers: Vec<usize> = if delta > 0.0 {
+        // On organometallic / oxometal fragments (e.g. OsO4, CrO4^2-, Pd complexes), positive
+        // residual formal charge belongs on the metal center(s) first.
+        let metals: Vec<usize> = (0..frag.len())
+            .filter(|&k| is_metal_center(sub_z[k]))
+            .collect();
+        if !metals.is_empty() {
+            metals
+        } else {
+            (0..frag.len())
+                .filter(|&k| sub_z[k] > 1 && types[k].ends_with(sign))
+                .collect()
+        }
+    } else {
+        (0..frag.len())
+            .filter(|&k| sub_z[k] > 1 && types[k].ends_with(sign))
+            .collect()
+    };
     if carriers.is_empty() && delta < 0.0 {
         carriers = (0..frag.len())
             .filter(|&k| matches!(sub_z[k], 7 | 8 | 16 | 34) && neigh[k].len() == 1)
@@ -354,6 +374,27 @@ pub fn assign_formal_charges(
     let remaining = total_charge - current_sum;
     if remaining.abs() < 1e-9 {
         return Ok(qf);
+    }
+
+    // If positive charge remains and there are uncharged monatomic metal fragments (e.g. Fe2+ + 6 H2O),
+    // place the positive charge on those metal centers before touching neutral ligands/solvent.
+    if remaining > 1e-9 {
+        let uncharged_metals: Vec<usize> = atoms
+            .iter()
+            .filter(|a| {
+                a.len() == 1
+                    && monatomic_ion_charge(z[a[0]]).is_none()
+                    && is_metal_center(z[a[0]])
+            })
+            .map(|a| a[0])
+            .collect();
+        if !uncharged_metals.is_empty() {
+            let share = remaining / (uncharged_metals.len() as f64);
+            for a in uncharged_metals {
+                qf[a] += share;
+            }
+            return Ok(qf);
+        }
     }
 
     if poly_list.is_empty() {

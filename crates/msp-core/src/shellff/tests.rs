@@ -901,10 +901,10 @@ fn invalid_inputs_are_reported() {
     let opts = ShellOptions::default();
     let water = WATER_X_ANG;
     let unsupported =
-        ShellffModel::provisional(&[8, 1, 79], &water, &[0; 3], &[0.0; 3], None, opts);
+        ShellffModel::provisional(&[8, 1, 92], &water, &[0; 3], &[0.0; 3], None, opts);
     assert_eq!(
         unsupported.unwrap_err(),
-        ShellffError::UnsupportedElement(79)
+        ShellffError::UnsupportedElement(92)
     );
     let bad_ref = ShellffModel::provisional(
         &[8, 1, 1],

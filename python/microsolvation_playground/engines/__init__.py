@@ -10,7 +10,7 @@ from .base import Engine, EngineUnavailable
 ENGINES = {
     "shellff": {
         "module": "shellff", "class": "ShellffEngine", "requires": ["msp_core"],
-        "label": "shellff 2026.12.7 (Rust)", "devices": ["cpu"],
+        "label": "shellff 2026.12.8 (Rust)", "devices": ["cpu"],
         "charges": "re-solved charges + induced dipoles; dipole = sum q r + sum mu",
     },
     "mena": {
@@ -56,7 +56,8 @@ def unsupported_elements(name: str, z) -> list[str]:
     if name == "shellff":
         from .. import chem
         from .shellff import SUPPORTED_Z
-        return [chem.SYMBOLS[k] for k in sorted({int(x) for x in z} - SUPPORTED_Z)]
+        return [chem.SYMBOLS[k] if 0 <= k < len(chem.SYMBOLS) else f"Z={k}"
+                for k in sorted({int(x) for x in z} - SUPPORTED_Z)]
     return []
 
 

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "microsolvation-playground"
+version = "0.4.0"
+description = "ShellFF — Universal polarizable force field (Z = 1..86) with Rust/PyO3 core, ASE Calculator, 3D PBC, and microsolvation engine"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+ase = ["ase>=3.23"]
+dev = ["pytest>=8.0", "ase>=3.23"]
+
+[tool.maturin]
+manifest-path = "crates/msp-core/Cargo.toml"
+python-source = "python"
+python-packages = ["microsolvation_playground", "shellff", "msp_core"]
+module-name = "msp_core.msp_core"
+features = ["python", "rayon"]
+include = [
+    { path = "python/microsolvation_playground/data/*.json", format = ["sdist", "wheel"] },
+]

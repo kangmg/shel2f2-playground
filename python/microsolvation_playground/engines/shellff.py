@@ -1,4 +1,4 @@
-"""shellff force field through the Rust extension ``msp_core`` (released table 2026.12.7)."""
+"""shellff force field through the Rust extension ``msp_core`` (released table 2026.12.8)."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -9,18 +9,17 @@ import numpy as np
 from .. import chem
 from .base import Engine
 
-TABLE_VERSION = "2026.12.7"
+TABLE_VERSION = "2026.12.8"
 TABLE_PATH = Path(__file__).resolve().parents[1] / "data" / f"shellff_table_{TABLE_VERSION}.json"
-SUPPORTED_Z = {1, 3, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 19, 20, 30, 34, 35, 37, 53, 55}
+SUPPORTED_Z = set(range(1, 87))
 
 
 def check_elements(z) -> None:
     bad = sorted({int(k) for k in z} - SUPPORTED_Z)
     if bad:
-        names = ", ".join(chem.SYMBOLS[k] if k < len(chem.SYMBOLS) else str(k) for k in bad)
+        names = ", ".join(chem.SYMBOLS[k] if k < len(chem.SYMBOLS) else f"Z={k}" for k in bad)
         raise ValueError(
-            f"shellff does not support {names}; supported elements: "
-            "H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs"
+            f"shellff does not support {names}; supported elements: Z = 1..86 (H..Rn)"
         )
 
 
@@ -31,11 +30,7 @@ def load_table():
     return msp_core.ShellffTable.from_json(TABLE_PATH.read_text())
 
 
-_PBC_COV_R = {
-    1: 0.31, 3: 1.28, 5: 0.84, 6: 0.76, 7: 0.71, 8: 0.66, 9: 0.57,
-    11: 1.66, 12: 1.41, 14: 1.11, 15: 1.07, 16: 1.05, 17: 1.02,
-    19: 2.03, 20: 1.76, 30: 1.22, 34: 1.20, 35: 1.20, 37: 2.20, 53: 1.39, 55: 2.44,
-}
+_PBC_COV_R = dict(chem._COV)
 
 
 def _unwrap_fragments_pbc(z, pos, frag, cell):

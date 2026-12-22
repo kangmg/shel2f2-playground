@@ -234,6 +234,13 @@ impl TypedTable {
         t
     }
 
+    /// The UNFITTED `shellff-typing-4` provisional table (v3 physics + full periodic table `Z = 1..=86`).
+    pub fn provisional_v4() -> Self {
+        let mut t = Self::provisional_v3();
+        t.typing_version = typing::TYPING_VERSION_V4.to_string();
+        t
+    }
+
     /// Parameters and `chi` of the atom type `name`.
     pub fn get(&self, name: &str) -> Option<&(TypeParams, f64)> {
         typing::type_index(name).map(|k| &self.types[k])

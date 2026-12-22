@@ -43,7 +43,9 @@ def test_registry_and_colour():
 def test_unsupported_elements_reported_before_loading():
     assert unsupported_elements("aimnet2", [8, 1, 1, 6, 14, 53]) == []
     assert unsupported_elements("aimnet2", [11, 8, 1, 1, 19]) == ["Na", "K"]
-    assert unsupported_elements("shellff", [26, 8]) == ["Fe"]
+    assert unsupported_elements("shellff", [26, 8]) == []
+    assert unsupported_elements("shellff", [46, 76, 24, 50, 13, 29]) == []
+    assert unsupported_elements("shellff", [92, 8]) == ["Z=92"]
     assert unsupported_elements("mena", [92]) == []
     with pytest.raises(ValueError, match="unsupported element Na"):
         check_elements([8, 1, 1, 11])

@@ -385,8 +385,8 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
     })
 }
 
-/// The table shipped with this crate (`data/shellff_tables/2026.12.7.json`).
-pub const DEFAULT_TABLE_JSON: &str = include_str!("../data/shellff_tables/2026.12.7.json");
+/// The table shipped with this crate (`data/shellff_tables/2026.12.8.json`).
+pub const DEFAULT_TABLE_JSON: &str = include_str!("../data/shellff_tables/2026.12.8.json");
 
 #[cfg(test)]
 mod tests {
@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn shipped_table_parses() {
         let t = typed_table_from_json(DEFAULT_TABLE_JSON).unwrap();
-        assert_eq!(t.table_version, "2026.12.7");
+        assert_eq!(t.table_version, "2026.12.8");
         assert!(t.a_thole > 0.0);
         assert!(!t.table.bond_types.is_empty());
         assert!(!t.table.torsion_types.is_empty());

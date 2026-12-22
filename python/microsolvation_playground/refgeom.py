@@ -34,13 +34,20 @@ from . import optim
 
 REF_DATA_PATH = Path(__file__).resolve().parent / "data" / "reference_geometries.json"
 
-# Exact shellff covalent radii (Angstrom) and valence-safe bond rule from provisional.rs (21 elements)
+# Exact shellff covalent radii (Angstrom) and valence-safe bond rule from provisional.rs (Z = 1..86)
 _COV_SHELLFF = {
-    1: 0.31, 3: 1.28, 5: 0.84, 6: 0.76, 7: 0.71, 8: 0.66, 9: 0.57,
-    11: 1.66, 12: 1.41, 14: 1.11, 15: 1.07, 16: 1.05, 17: 1.02, 19: 2.03,
-    20: 1.76, 30: 1.22, 34: 1.20, 35: 1.20, 37: 2.20, 53: 1.39, 55: 2.44,
+    1: 0.31, 2: 0.28, 3: 1.28, 4: 0.96, 5: 0.84, 6: 0.76, 7: 0.71, 8: 0.66, 9: 0.57, 10: 0.58,
+    11: 1.66, 12: 1.41, 13: 1.21, 14: 1.11, 15: 1.07, 16: 1.05, 17: 1.02, 18: 1.06, 19: 2.03, 20: 1.76,
+    21: 1.70, 22: 1.60, 23: 1.53, 24: 1.39, 25: 1.50, 26: 1.42, 27: 1.38, 28: 1.24, 29: 1.32, 30: 1.22,
+    31: 1.22, 32: 1.20, 33: 1.19, 34: 1.20, 35: 1.20, 36: 1.16, 37: 2.20, 38: 1.95, 39: 1.90, 40: 1.75,
+    41: 1.64, 42: 1.54, 43: 1.47, 44: 1.46, 45: 1.42, 46: 1.39, 47: 1.45, 48: 1.44, 49: 1.42, 50: 1.39,
+    51: 1.39, 52: 1.38, 53: 1.39, 54: 1.40, 55: 2.44, 56: 2.15, 57: 2.07, 58: 2.04, 59: 2.03, 60: 2.01,
+    61: 1.99, 62: 1.98, 63: 1.98, 64: 1.96, 65: 1.94, 66: 1.92, 67: 1.92, 68: 1.89, 69: 1.90, 70: 1.87,
+    71: 1.87, 72: 1.75, 73: 1.70, 74: 1.62, 75: 1.51, 76: 1.44, 77: 1.41, 78: 1.36, 79: 1.36, 80: 1.32,
+    81: 1.45, 82: 1.46, 83: 1.48, 84: 1.40, 85: 1.50, 86: 1.50,
 }
 _ALKALI = {3, 11, 12, 19, 20, 30, 37, 55}
+_METAL_CENTERS = {4, 13, 31, 38, 49, 50, 56, 81, 82} | set(range(21, 30)) | set(range(39, 49)) | set(range(57, 81))
 BOND_TOLERANCE = 1.3
 _PLANAR_SP2_TYPES = frozenset({"B3", "C2", "Cco", "Car", "N2", "Nam", "Nar", "Nar+", "Nno2"})
 _AROMATIC_SP2_TYPES = frozenset({"Car", "Nar", "Nar+"})
@@ -129,18 +136,26 @@ def _close_pairs(pos: np.ndarray, cutoff: float) -> tuple[np.ndarray, np.ndarray
 def _max_covalent_valence(zi: int, oxf_close: int) -> int:
     if zi in _ALKALI:
         return 0
+    if zi in (2, 10, 18, 36, 86):
+        return 0
+    if zi == 54:
+        return 6 if oxf_close >= 2 else 0
     if zi in (1, 9):
         return 1
-    if zi in (17, 35, 53):
+    if zi in (17, 35, 53, 85):
         return 6 if oxf_close >= 2 else 1
     if zi == 8:
         return 3
-    if zi in (5, 6, 7):
+    if zi in (4, 5, 6, 7):
         return 4
     if zi == 14:
         return 5
-    if zi in (15, 16, 34):
-        return 6
+    if zi in (38, 56):
+        return 8
+    if (21 <= zi <= 29) or (39 <= zi <= 48) or (72 <= zi <= 80):
+        return 10
+    if 57 <= zi <= 71:
+        return 12
     return 6
 
 
@@ -1046,7 +1061,45 @@ def _canonical_unseen_targets(
                     if th0 is None:
                         th0 = db["theta0_by_center_type"].get(tj)
                 if th0 is None:
-                    if deg == 2 and (tj in _LINEAR_SP_TYPES or int(z_sub[j]) in (6, 7)):
+                    zj = int(z_sub[j])
+                    if zj in _METAL_CENTERS:
+                        u = pos_sub[i] - pos_sub[j]
+                        v = pos_sub[k] - pos_sub[j]
+                        nu = float(np.linalg.norm(u))
+                        nv = float(np.linalg.norm(v))
+                        ang_in = math.acos(max(-1.0, min(1.0, float(np.dot(u, v)) / max(nu * nv, 1.0e-12))))
+                        if deg == 2:
+                            th0 = math.pi if ang_in >= math.radians(150.0) else 1.910633
+                        elif deg == 3:
+                            th0 = 2.0 * math.pi / 3.0
+                        elif deg == 4:
+                            has_trans = False
+                            for a2 in range(deg):
+                                for c2 in range(a2 + 1, deg):
+                                    u2 = pos_sub[nbs[a2]] - pos_sub[j]
+                                    v2 = pos_sub[nbs[c2]] - pos_sub[j]
+                                    c_val = float(np.dot(u2, v2)) / max(
+                                        float(np.linalg.norm(u2) * np.linalg.norm(v2)), 1.0e-12
+                                    )
+                                    if c_val <= math.cos(math.radians(150.0)):
+                                        has_trans = True
+                                        break
+                                if has_trans:
+                                    break
+                            if has_trans:
+                                th0 = math.pi if ang_in >= math.radians(150.0) else 0.5 * math.pi
+                            else:
+                                th0 = 1.910633
+                        elif deg in (5, 6):
+                            if ang_in >= math.radians(150.0):
+                                th0 = math.pi
+                            elif deg == 5 and ang_in >= math.radians(110.0):
+                                th0 = 2.0 * math.pi / 3.0
+                            else:
+                                th0 = 0.5 * math.pi
+                        else:
+                            th0 = max(math.radians(35.0), min(math.pi, ang_in))
+                    elif deg == 2 and (tj in _LINEAR_SP_TYPES or zj in (6, 7)):
                         th0 = math.pi if tj in _LINEAR_SP_TYPES else 1.910633
                     elif deg == 3 and tj in _PLANAR_SP2_TYPES:
                         th0 = 2.0 * math.pi / 3.0

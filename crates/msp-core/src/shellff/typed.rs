@@ -268,6 +268,7 @@ impl TypedTable {
                 || !chi.is_finite()
                 || !t.mu_par.is_finite()
                 || !t.q_zz.is_finite()
+                || !t.q_oo.is_finite()
                 || !t.sigma_c.is_finite()
             {
                 return bad(format!("atom type {name}: non-finite parameter"));
@@ -524,6 +525,7 @@ pub fn system_with_typed_table(
             };
             sys.mu_par.push(mu_p);
             sys.q_zz.push(qz);
+            sys.q_oo.push(t.q_oo);
             sys.sigma_c.push(sc);
         }
     }
@@ -1584,5 +1586,71 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f64, f64::max);
         assert!(max_dq < 1.0e-11, "v3 ref_charges inversion mismatch: max_dq={max_dq}");
+    }
+
+    #[test]
+    fn v3_cn2_q_oo_water_dimer_matches_fd_and_lone_pair_physics() {
+        let z = [8, 1, 1, 8, 1, 1];
+        // Twisted non-planar water dimer so out-of-plane lone-pair quadrupole q_oo torque is active
+        let pos = vec![
+            [0.00, 0.00, 0.00],
+            [0.96, 0.02, 0.04],
+            [-0.24, 0.92, -0.08],
+            [2.85, 0.12, 0.15],
+            [3.22, -0.42, 0.82],
+            [3.35, 0.88, -0.14],
+        ];
+        let frag = [0, 0, 0, 1, 1, 1];
+        let fc = [0.0; 6];
+        let mut table = TypedTable::provisional_v3();
+        let (mut tp_o, chi_o) = *table.get("Ow").unwrap();
+        tp_o.mu_par = -0.12;
+        tp_o.q_zz = -0.15;
+        tp_o.q_oo = -0.85;
+        table.set_type("Ow", tp_o, chi_o).unwrap();
+        let model_d = ShellffModel::build_with_typed_table(
+            &z,
+            &pos,
+            &frag,
+            &fc,
+            None,
+            None,
+            ShellOptions { solver: crate::shellff::Solver::Dense, ..ShellOptions::default() },
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        let model_p = ShellffModel::build_with_typed_table(
+            &z,
+            &pos,
+            &frag,
+            &fc,
+            None,
+            None,
+            ShellOptions { solver: crate::shellff::Solver::Pcg, ..ShellOptions::default() },
+            Some(IntraOptions::default()),
+            &table,
+        )
+        .unwrap();
+        let res_d = model_d.eval(&pos).unwrap();
+        let res_p = model_p.eval(&pos).unwrap();
+        assert!((res_d.energy_ev - res_p.energy_ev).abs() < 1e-10);
+        let h = 1e-5;
+        for atom in 0..6 {
+            for axis in 0..3 {
+                let mut p = pos.clone();
+                p[atom][axis] += h;
+                let ep = model_d.eval(&p).unwrap().energy_ev;
+                p[atom][axis] -= 2.0 * h;
+                let em = model_d.eval(&p).unwrap().energy_ev;
+                let fd = -(ep - em) / (2.0 * h);
+                assert!(
+                    (fd - res_d.forces[atom][axis]).abs() < 1e-5,
+                    "q_oo FD mismatch atom {atom} axis {axis}: fd={fd} vs analytic={}",
+                    res_d.forces[atom][axis]
+                );
+                assert!((res_d.forces[atom][axis] - res_p.forces[atom][axis]).abs() < 1e-8);
+            }
+        }
     }
 }

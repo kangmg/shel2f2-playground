@@ -427,9 +427,10 @@ pub(crate) fn build_local_frames(sys: &ShellSystem, pos: &[[f64; 3]]) -> Result<
             [0.0; 3]
         };
         let qz = sys.q_zz.get(i).copied().unwrap_or(0.0);
-        let has_q = qz != 0.0 && (1..=3).contains(&cn);
+        let qoo = sys.q_oo.get(i).copied().unwrap_or(0.0);
+        let has_q = (qz != 0.0 && (1..=3).contains(&cn)) || (qoo != 0.0 && cn == 2);
         let mut q_tens = [[0.0; 3]; 3];
-        if has_q {
+        if qz != 0.0 && (1..=3).contains(&cn) {
             match cn {
                 1 => {
                     let b = nb[0].1;
@@ -462,6 +463,15 @@ pub(crate) fn build_local_frames(sys: &ShellSystem, pos: &[[f64; 3]]) -> Result<
                     }
                 }
                 _ => {}
+            }
+        }
+        if cn == 2 && qoo != 0.0 {
+            for (a, row) in q_tens.iter_mut().enumerate() {
+                for (c, slot) in row.iter_mut().enumerate() {
+                    let m_ac = nb[0].1[a] * nb[0].1[c] + nb[1].1[a] * nb[1].1[c];
+                    let diag = if a == c { 2.0 / 3.0 } else { 0.0 };
+                    *slot += qoo * (diag - m_ac);
+                }
             }
         }
         frames.push(LocalAtomFrame {
@@ -1691,6 +1701,7 @@ pub(crate) fn apply_frame_torques(
         }
         let mp = sys.mu_par.get(i).copied().unwrap_or(0.0);
         let qz = sys.q_zz.get(i).copied().unwrap_or(0.0);
+        let qoo = sys.q_oo.get(i).copied().unwrap_or(0.0);
         let mut g_u = if mp != 0.0 {
             [
                 mp * g_mu_perm[i][0],
@@ -1752,6 +1763,28 @@ pub(crate) fn apply_frame_torques(
                     }
                 }
                 _ => {}
+            }
+        }
+        if cn == 2 && qoo != 0.0 {
+            let gq = &g_q_tens[i];
+            for (j, bhat, inv_r) in frame.iter_nb() {
+                let gb = mat3_vec(gq, bhat);
+                let w = [-2.0 * qoo * gb[0], -2.0 * qoo * gb[1], -2.0 * qoo * gb[2]];
+                let wb = dot3(w, bhat);
+                let mut fj = [0.0; 3];
+                for ax in 0..3 {
+                    fj[ax] = inv_r * (w[ax] - wb * bhat[ax]);
+                    grad[j][ax] += fj[ax];
+                    grad[i][ax] -= fj[ax];
+                }
+                if let Some(ref mut vir) = virial {
+                    let r_ij = 1.0 / inv_r;
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            vir[a][b] += fj[a] * (bhat[b] * r_ij);
+                        }
+                    }
+                }
             }
         }
         if dot3(g_u, g_u) > 0.0 {
@@ -1946,76 +1979,7 @@ pub fn gradient(sys: &ShellSystem, sol: &SsqeSolution) -> Vec<[f64; 3]> {
 
     // Chain-rule torque forces from local-frame permanent dipoles and traceless quadrupoles.
     if has_mp {
-        for (i, frame) in sol.table.frames.iter().enumerate() {
-            let cn = frame.cn;
-            if cn == 0 {
-                continue;
-            }
-            let mp = sys.mu_par.get(i).copied().unwrap_or(0.0);
-            let qz = sys.q_zz.get(i).copied().unwrap_or(0.0);
-            let mut g_u = if mp != 0.0 {
-                [
-                    mp * g_mu_perm[i][0],
-                    mp * g_mu_perm[i][1],
-                    mp * g_mu_perm[i][2],
-                ]
-            } else {
-                [0.0; 3]
-            };
-            if qz != 0.0 {
-                let gq = &g_q_tens[i];
-                match cn {
-                    1 => {
-                        let (j, bhat, inv_r) = frame.nb[0];
-                        let gb = mat3_vec(gq, bhat);
-                        let w = [3.0 * qz * gb[0], 3.0 * qz * gb[1], 3.0 * qz * gb[2]];
-                        let wb = dot3(w, bhat);
-                        for ax in 0..3 {
-                            let fj = inv_r * (w[ax] - wb * bhat[ax]);
-                            grad[j][ax] += fj;
-                            grad[i][ax] -= fj;
-                        }
-                    }
-                    2 => {
-                        let gu_q = mat3_vec(gq, frame.u);
-                        let tr = gq[0][0] + gq[1][1] + gq[2][2];
-                        for ax in 0..3 {
-                            g_u[ax] += qz * (3.0 * gu_q[ax] - tr * frame.u[ax]);
-                        }
-                    }
-                    3 => {
-                        for (j, bhat, inv_r) in frame.iter_nb() {
-                            let gb = mat3_vec(gq, bhat);
-                            let w = [-2.0 * qz * gb[0], -2.0 * qz * gb[1], -2.0 * qz * gb[2]];
-                            let wb = dot3(w, bhat);
-                            for ax in 0..3 {
-                                let fj = inv_r * (w[ax] - wb * bhat[ax]);
-                                grad[j][ax] += fj;
-                                grad[i][ax] -= fj;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if dot3(g_u, g_u) > 0.0 {
-                // dE/ds = inv_snorm * (g_u - (g_u . u) u), and s = -sum_j bhat_ij
-                let gu_u = dot3(g_u, frame.u);
-                let g_s = [
-                    frame.inv_snorm * (g_u[0] - gu_u * frame.u[0]),
-                    frame.inv_snorm * (g_u[1] - gu_u * frame.u[1]),
-                    frame.inv_snorm * (g_u[2] - gu_u * frame.u[2]),
-                ];
-                for (j, bhat, inv_r) in frame.iter_nb() {
-                    let sb = dot3(g_s, bhat);
-                    for ax in 0..3 {
-                        let fj = -inv_r * (g_s[ax] - sb * bhat[ax]);
-                        grad[j][ax] += fj;
-                        grad[i][ax] -= fj;
-                    }
-                }
-            }
-        }
+        apply_frame_torques(sys, &sol.table.frames, &g_mu_perm, &g_q_tens, &mut grad, None);
     }
 
     for ((e, &gb), &pb) in sol.edges.iter().zip(&sol.g).zip(&sol.p) {
@@ -2254,6 +2218,7 @@ mod large_fast_tests {
             intra_near: Vec::new(),
             mu_par: if v3 { vec![0.0; n] } else { Vec::new() },
             q_zz: if v3 { vec![0.0; n] } else { Vec::new() },
+            q_oo: if v3 { vec![0.0; n] } else { Vec::new() },
             sigma_c: Vec::new(),
             sigma_holes: Vec::new(),
         }

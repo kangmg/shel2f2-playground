@@ -283,6 +283,9 @@ pub struct TypeParams {
     pub q_zz: f64,
     /// Directional halogen sigma-hole CT acceptor softness amplitude (v3, 0.0 in v1/v2).
     pub sigma_c: f64,
+    /// Local-frame out-of-plane / lone-pair traceless quadrupole amplitude `q_oo` for 2-coordinate
+    /// atoms `Q_oo = q_oo * ((2/3) I - b1 b1^T - b2 b2^T)` (e bohr^2; v3 optional, default 0.0).
+    pub q_oo: f64,
 }
 
 impl TypeParams {
@@ -300,6 +303,7 @@ impl TypeParams {
             mu_par: 0.0,
             q_zz: 0.0,
             sigma_c: 0.0,
+            q_oo: 0.0,
         }
     }
 
@@ -317,6 +321,25 @@ impl TypeParams {
             mu_par: v[8],
             q_zz: v[9],
             sigma_c: v[10],
+            q_oo: 0.0,
+        }
+    }
+
+    /// `[z_val, slater_a, eta_extra, alpha, rep_k, c6, sqrt_q, ct_c, mu_par, q_zz, sigma_c, q_oo]`.
+    pub fn from_row_v3_full(v: [f64; 12]) -> Self {
+        Self {
+            z_val: v[0],
+            slater_a: v[1],
+            eta_extra: v[2],
+            alpha: v[3],
+            rep_k: v[4],
+            c6: v[5],
+            sqrt_q: v[6],
+            ct_c: v[7],
+            mu_par: v[8],
+            q_zz: v[9],
+            sigma_c: v[10],
+            q_oo: v[11],
         }
     }
 

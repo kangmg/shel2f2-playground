@@ -3,7 +3,7 @@
 A local web playground: one command starts a small Python server on `127.0.0.1`, the browser
 page talks to it, and every calculation runs on your own machine.
 
-- **Microsolvation** with the shellff force field (released table `2026.12.6` **"NA-ShellFF"**, `shellff-typing-3`, 68 atom types across 21 elements, 190-solvent catalog) and the Rust
+- **Microsolvation** with the shellff force field (released table `2026.12.7` **"NA-ShellFF"**, `shellff-typing-3` + `cn=2` lone-pair quadrupole `q_oo`, 68 atom types across 21 elements, 190-solvent catalog) and the Rust
   placement / iterative growth from multi-step-reactions-harness (`msp_core`, no PyTorch).
 - **Geometry optimisation** with shellff (Rust L-BFGS, charges re-solved every step).
 - **IR spectra** by finite differences with one of four engines: `shellff`, Mena-LAM
@@ -105,22 +105,23 @@ takes the server down; **Cancel** kills the worker.
 
 A cluster from microsolvation carries its reference geometry (`ref_pos`); downstream jobs on it rebuild the `shellff` model from that reference so energies stay consistent. Python MD and dynamic DACF IR helpers (`nve_velocity_verlet`, `langevin_md`, `dacf_ir_spectrum`) live in `microsolvation_playground.md`.
 
-## ShellFF `2026.12.6` ("NA-ShellFF")
+## ShellFF `2026.12.7` ("NA-ShellFF")
 
 Zero-topology, polarizable, charge-transfer universal force field in pure Rust (`msp_core`) covering **21 elements** (`H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs`), with **3D Periodic Boundary Conditions** (triclinic Direct Ewald & $O(N \log N)$ SPME), opt-in **$O(N)$ FMM / Wolf Cutoff**, and **Kolafa ASPC / TCG MD acceleration**.
 
 - **User Guide & API Reference**: [docs/shellff_guide.md](docs/shellff_guide.md) *(zero-topology `.xyz`, ASE `Calculator`, 3D PBC SPME, FMM/Cutoff, MD ASPC, option tables)*
-- **Full Benchmarks & Figures**: [benchmarks/README.md](benchmarks/README.md) *(10-potential comparison, scaling & MD acceleration, 3D PBC X23b/DMC-ICE13/bulk water, 6-set NCIAtlas, dipole/polarizability/IR)*
+- **Full Benchmarks & Figures**: [benchmarks/README.md](benchmarks/README.md) *(10-potential comparison, scaling & MD acceleration, 3D PBC X23b/DMC-ICE13/bulk water, 6-set NCIAtlas, dipole/polarizability/IR/microsolvation)*
 
-| Metric | ShellFF `2026.12.6` | Reference Context |
+| Metric | ShellFF `2026.12.7` | Reference Context |
 |---|---|---|
-| **GMTKN55 WTMAD-2 (16)** | **`23.11`** kcal/mol | GFN-FF `27.22`, GFN2-xTB `16.51` |
-| **Wiggle150 / S66 / IHB100x10** | **`8.15` / `0.96` / `4.72`** kcal/mol | OpenFF Sage `21.24 / 0.99 / 24.93` |
-| **NCIAtlas (6-set, 15,555 pts)** | **`2.85`** kcal/mol mean MAE | HB375 `1.30`, D442 `1.28`, R739 `1.31` |
-| **3D PBC X23b (zero-shot)** | **`13.63`** kJ/mol (`3.26` kcal/mol) | GFN2-xTB `14.1–15.1`, AIMNet2 `39.5` kJ/mol |
-| **Speed (CPU)** | **`0.12 ms`** (33 at) · **`6.2 ms`** (300 at) | PBC SPME `362 ms` (3k at, `4.28×`); Cutoff `1.12 s` (10k at) |
+| **GMTKN55 WTMAD-2 (16)** | **`22.42`** kcal/mol | Beats `12.6` (`23.11`) & GFN-FF (`27.22`); GFN2-xTB `16.51` |
+| **Wiggle150 / S66 / IHB100x10** | **`8.35` / `0.96` / `4.55`** kcal/mol | OpenFF Sage `21.24 / 0.99 / 24.93`; `12.6` IHB `4.72` |
+| **NCIAtlas (6-set, 15,555 pts)** | **`2.52`** kcal/mol mean MAE | 6/6 sweep vs `12.6` (`2.85`); HB375 `1.18`, D442 `1.11` |
+| **3D PBC DMC-ICE13 / X23b** | **`2.69`** (`3.07` opt) / **`13.97`** kJ/mol | Beats GFN2-xTB (`3.46` / `14.1–15.1`) & PBE-D3 (`3.43`); bulk H₂O $\rho=1.10\ \text{g/cm}^3$ |
+| **Microsolvation `clusters73` / `(H₂O)₂`** | **`0.646` / `0.147` Å** RMSD | `12.6`: `0.714 / 0.203 Å`; `(H₂O)₂` $r_{\text{OO}} = 2.916\ \text{Å}$; WATER27 neu `1.74` |
+| **Speed (CPU)** | **`0.13 ms`** (33 at) · **`6.4 ms`** (300 at, 4t) | PBC SPME `362 ms` (3k at, `4.28×`); Cutoff `1.12 s` (10k at) |
 
-![ShellFF 2026.12.6 Fair 10-Potential Accuracy and Speed](benchmarks/figures/fig1_accuracy_and_speed.png)
+![ShellFF 2026.12.7 Fair 10-Potential Accuracy and Speed](benchmarks/figures/fig1_accuracy_and_speed.png)
 
 ## API (JSON, 127.0.0.1 only)
 

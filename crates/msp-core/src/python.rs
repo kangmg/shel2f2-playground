@@ -66,7 +66,7 @@ impl PyShellffTable {
         })
     }
 
-    /// The table shipped inside the extension (2026.12.6).
+    /// The table shipped inside the extension (2026.12.7).
     #[staticmethod]
     fn default() -> PyResult<Self> {
         Self::from_json(DEFAULT_TABLE_JSON)

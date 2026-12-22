@@ -22,9 +22,9 @@ use crate::shellff::{
 pub const TYPED_FIELDS: [&str; 9] = [
     "z_val", "slater_a", "eta_extra", "alpha", "rep_k", "c6", "sqrt_q", "ct_c", "chi",
 ];
-pub const TYPED_FIELDS_V3: [&str; 12] = [
+pub const TYPED_FIELDS_V3: [&str; 13] = [
     "z_val", "slater_a", "eta_extra", "alpha", "rep_k", "c6", "sqrt_q", "ct_c", "chi",
-    "mu_par", "q_zz", "sigma_c",
+    "mu_par", "q_zz", "sigma_c", "q_oo",
 ];
 const GLOBAL_FIELDS: [&str; 5] = ["bond_sigma", "ct_gap", "a_thole", "s6", "s8"];
 const GLOBAL_FIELDS_V3: [&str; 8] = [
@@ -194,7 +194,7 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
                             ));
                         }
                     }
-                    let mut v = Vec::with_capacity(12);
+                    let mut v = Vec::with_capacity(13);
                     for k in TYPED_FIELDS {
                         let x = m
                             .get(k)
@@ -225,18 +225,23 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
                         .collect::<Result<_, _>>()?
                 }
             }
-            Value::Array(a) if a.len() == 9 || (v3 && a.len() == 12) => a
+            Value::Array(a) if a.len() == 9 || (v3 && (a.len() == 12 || a.len() == 13)) => a
                 .iter()
                 .map(|v| num(v, &format!("atom_types[{name:?}]")))
                 .collect::<Result<_, _>>()?,
             _ => {
                 return Err(format!(
                     "atom_types[{name:?}]: expected {} values",
-                    if v3 { "9 or 12" } else { "9" }
+                    if v3 { "9, 12 or 13" } else { "9" }
                 ))
             }
         };
-        let tp = if vals.len() == 12 {
+        let tp = if vals.len() == 13 {
+            TypeParams::from_row_v3_full([
+                vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[9],
+                vals[10], vals[11], vals[12],
+            ])
+        } else if vals.len() == 12 {
             TypeParams::from_row_v3([
                 vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[9],
                 vals[10], vals[11],
@@ -380,8 +385,8 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
     })
 }
 
-/// The table shipped with this crate (`data/shellff_tables/2026.12.6.json`).
-pub const DEFAULT_TABLE_JSON: &str = include_str!("../data/shellff_tables/2026.12.6.json");
+/// The table shipped with this crate (`data/shellff_tables/2026.12.7.json`).
+pub const DEFAULT_TABLE_JSON: &str = include_str!("../data/shellff_tables/2026.12.7.json");
 
 #[cfg(test)]
 mod tests {
@@ -390,7 +395,7 @@ mod tests {
     #[test]
     fn shipped_table_parses() {
         let t = typed_table_from_json(DEFAULT_TABLE_JSON).unwrap();
-        assert_eq!(t.table_version, "2026.12.6");
+        assert_eq!(t.table_version, "2026.12.7");
         assert!(t.a_thole > 0.0);
         assert!(!t.table.bond_types.is_empty());
         assert!(!t.table.torsion_types.is_empty());

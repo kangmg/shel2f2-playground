@@ -161,6 +161,9 @@ pub struct ShellSystem {
     pub mu_par: Vec<f64>,
     /// Local-frame traceless quadrupole amplitude `q_zz` (e bohr^2); empty or zeros in v1/v2.
     pub q_zz: Vec<f64>,
+    /// Local-frame out-of-plane / lone-pair traceless quadrupole amplitude `q_oo` for 2-coordinate
+    /// atoms (e bohr^2); empty or zeros in v1/v2/pre-2026.12.7.
+    pub q_oo: Vec<f64>,
     /// Directional halogen sigma-hole CT acceptor softness amplitude `c_sigma` (>= 0); empty in v1/v2.
     pub sigma_c: Vec<f64>,
     /// 1-coordinate halogen sigma-hole bonds `(parent_r, halogen_x)` eligible for directional CT.
@@ -249,7 +252,9 @@ impl ShellSystem {
     /// Whether any atom carries a non-zero local-frame permanent dipole or traceless quadrupole.
     pub fn has_multipoles(&self) -> bool {
         self.v3_physics
-            && (self.mu_par.iter().any(|&x| x != 0.0) || self.q_zz.iter().any(|&x| x != 0.0))
+            && (self.mu_par.iter().any(|&x| x != 0.0)
+                || self.q_zz.iter().any(|&x| x != 0.0)
+                || self.q_oo.iter().any(|&x| x != 0.0))
     }
 
     /// Whether this system has intramolecular 1-5+ pairs (so dipoles/multipoles couple within a fragment).
@@ -389,6 +394,7 @@ impl ShellSystem {
             intra_near: Vec::new(),
             mu_par: pick_opt(&self.mu_par),
             q_zz: pick_opt(&self.q_zz),
+            q_oo: pick_opt(&self.q_oo),
             sigma_c: pick_opt(&self.sigma_c),
             sigma_holes: sub_sigma_holes,
         };
@@ -486,6 +492,7 @@ impl ShellSystem {
                     intra_near: Vec::new(),
                     mu_par: pick_opt(&self.mu_par),
                     q_zz: pick_opt(&self.q_zz),
+                    q_oo: pick_opt(&self.q_oo),
                     sigma_c: pick_opt(&self.sigma_c),
                     sigma_holes,
                 };
@@ -522,7 +529,12 @@ impl ShellSystem {
                 return invalid(format!("{name} contains non-finite values"));
             }
         }
-        for (name, v) in [("mu_par", &self.mu_par), ("q_zz", &self.q_zz), ("sigma_c", &self.sigma_c)] {
+        for (name, v) in [
+            ("mu_par", &self.mu_par),
+            ("q_zz", &self.q_zz),
+            ("q_oo", &self.q_oo),
+            ("sigma_c", &self.sigma_c),
+        ] {
             if !v.is_empty() {
                 if v.len() != n {
                     return invalid(format!("{name} has length {}, expected {n}", v.len()));

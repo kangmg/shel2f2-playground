@@ -1,16 +1,16 @@
-# ShellFF `2026.12.6` ("NA-ShellFF") — User Guide & Feature Reference
+# ShellFF `2026.12.7` ("NA-ShellFF") — User Guide & Feature Reference
 
 ShellFF is a **zero-topology, polarizable, charge-transfer universal force field** implemented in pure Rust (`msp_core` / `microsolv_core`, zero external numerical crates) with Python and ASE bindings. It runs directly from raw atomic numbers and Cartesian coordinates (`.xyz` + optional total charge and optional 3×3 triclinic periodic `cell`) without requiring user-supplied bond tables, atom-type files, or topology setup.
 
 ---
 
-## 1. Key Capabilities & Physics (`2026.12.6`, `shellff-typing-3`)
+## 1. Key Capabilities & Physics (`2026.12.7`, `shellff-typing-3`)
 
 | Feature | Details |
 |---|---|
 | **Supported elements (21)** | `H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs` (68 universal atom types) |
 | **Zero-topology setup** | Automatic covalent fragment perception, valence-safe bond typing, formal charge assignment (including zwitterions, oxoanions, salts, divalent cations), and conformer-invariant `GraphReference` equilibria |
-| **Electrostatics & Polarization** | Split-charge equilibration (SSQE) with geometry-dependent charge flux + Thole-damped induced dipoles + local-frame permanent dipoles ($\mu_\parallel$) and traceless quadrupoles ($Q_{zz}$) with exact analytical torques |
+| **Electrostatics & Polarization** | Split-charge equilibration (SSQE) with geometry-dependent charge flux + Thole-damped induced dipoles + local-frame permanent dipoles ($\mu_\parallel$), axial traceless quadrupoles ($Q_{zz}$), and `cn == 2` out-of-plane / lone-pair quadrupoles ($Q_{\text{oo}}$) with exact analytical torques |
 | **Intramolecular & Non-Bonded** | Unified 1–4 (`0.5`) / 1–5+ (`1.0`) Slater core penetration and 1–5+ Thole polarization; Morse bonds, Urey–Bradley/stretch-bend angles, Fourier torsions, out-of-plane wags; directional $\cos^4(\psi)$ halogen $\sigma$-hole CT (`Clc`/`Brc`/`Ic`); dispersion + exchange repulsion |
 | **Run-Once 2D-Graph MPNN** | 3-layer $d=32$ 2D-Graph MPNN (`gnn.rs`, 22,704 weights) runs **once** at `setup()` (`< 0.2 ms`) to refine local chemical-environment parameters (`0.0 ms` overhead per `eval()`) |
 | **3D Periodic Boundary Conditions** | Arbitrary triclinic cells, periodic fragment unwrapping, exact analytical forces & Voigt-6 stress tensor (`eV/Å³`); default **Direct Ewald** + opt-in **$O(N \log N)$ SPME** |

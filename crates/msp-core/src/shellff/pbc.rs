@@ -3131,17 +3131,18 @@ mod tests {
 
     fn make_v3_table_with_multipoles() -> TypedTable {
         let mut tbl = TypedTable::provisional_v3();
-        let mut set_mp = |name: &str, mu_par: f64, q_zz: f64, sigma_c: f64| {
+        let mut set_mp = |name: &str, mu_par: f64, q_zz: f64, q_oo: f64, sigma_c: f64| {
             let (mut tp, chi) = *tbl.get(name).unwrap();
             tp.mu_par = mu_par;
             tp.q_zz = q_zz;
+            tp.q_oo = q_oo;
             tp.sigma_c = sigma_c;
             tbl.set_type(name, tp, chi).unwrap();
         };
-        set_mp("Ow", 0.08, -0.18, 0.0);
-        set_mp("Hw", -0.02, 0.0, 0.0);
-        set_mp("Oco", 0.14, -0.25, 0.0);
-        set_mp("Brc", 0.05, 0.35, 0.40);
+        set_mp("Ow", 0.08, -0.18, -0.22, 0.0);
+        set_mp("Hw", -0.02, 0.0, 0.0, 0.0);
+        set_mp("Oco", 0.14, -0.25, 0.0, 0.0);
+        set_mp("Brc", 0.05, 0.35, 0.0, 0.40);
         tbl
     }
 

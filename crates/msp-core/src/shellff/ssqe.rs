@@ -974,12 +974,18 @@ fn build_edges(
             let uhat = [u[0] / r_rx, u[1] / r_rx, u[2] / r_rx];
             let fx = sys.frag[x_hal];
             let ax = sys.slater_a[x_hal];
-            // Acceptor bias for X: mirror donor ct_delta sign (-ct_delta[x_hal] = +0.5 * ct_gap)
-            let delta_acc_x = sys.ct_delta[x_hal].abs();
+            // Acceptor bias for X: mirror donor ct_delta sign (+0.5 * ct_gap); for neutral-class
+            // pnictogen/tetrel sigma-hole donors (ct_delta == 0), use |ct_delta[b_don]| = 0.5 * ct_gap.
+            let delta_x_abs = sys.ct_delta[x_hal].abs();
             for b_don in 0..n {
                 if sys.frag[b_don] == fx || sys.ct_class[b_don] != -1 || sys.ct_c[b_don] <= 0.0 {
                     continue;
                 }
+                let delta_acc_x = if delta_x_abs > 0.0 {
+                    delta_x_abs
+                } else {
+                    sys.ct_delta[b_don].abs()
+                };
                 let v = sub(pos[b_don], pos[x_hal]);
                 let r_xb2 = dot3(v, v);
                 if r_xb2 >= opts.r_off * opts.r_off || r_xb2 <= 1.0e-12 {

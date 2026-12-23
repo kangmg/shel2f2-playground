@@ -385,8 +385,8 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
     })
 }
 
-/// The table shipped with this crate (`data/shellff_tables/2026.12.8.json`).
-pub const DEFAULT_TABLE_JSON: &str = include_str!("../data/shellff_tables/2026.12.8.json");
+/// The table shipped with this crate (`data/shellff_tables/2026.12.9.json`).
+pub const DEFAULT_TABLE_JSON: &str = include_str!("../data/shellff_tables/2026.12.9.json");
 
 #[cfg(test)]
 mod tests {
@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn shipped_table_parses() {
         let t = typed_table_from_json(DEFAULT_TABLE_JSON).unwrap();
-        assert_eq!(t.table_version, "2026.12.8");
+        assert_eq!(t.table_version, "2026.12.9");
         assert!(t.a_thole > 0.0);
         assert!(!t.table.bond_types.is_empty());
         assert!(!t.table.torsion_types.is_empty());
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn wrong_typing_version_is_refused() {
-        let bad = DEFAULT_TABLE_JSON.replace("shellff-typing-3", "shellff-typing-0");
+        let bad = DEFAULT_TABLE_JSON.replace("shellff-typing-4", "shellff-typing-0");
         assert!(typed_table_from_json(&bad).is_err());
     }
 }

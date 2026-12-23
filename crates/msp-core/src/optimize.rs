@@ -1,7 +1,7 @@
-//! Small generic L-BFGS over Cartesian coordinates (Angstrom, eV), ASE-style: two-loop
-//! recursion, initial inverse Hessian `1/alpha` (alpha = 70 eV/A^2), the step scaled so that no
-//! atom moves more than `max_step`, and an energy safeguard (step halving and memory reset when
-//! the energy rises).
+//! ASE-style L-BFGS with Moré-Thuente Strong Wolfe line search (`LBFGSLineSearch`) over Cartesian
+//! coordinates (Angstrom, eV): two-loop recursion with fixed initial inverse Hessian `H0 = 1/alpha`
+//! (`alpha = 70 eV/A^2`), `memory = 100`, per-atom displacement cap `max_step = 0.2 A`, and Strong
+//! Wolfe line search (`c1 = 0.23`, `c2 = 0.46`) with safe backtracking fallback.
 
 use std::collections::VecDeque;
 
@@ -19,16 +19,28 @@ pub fn fmax_of(forces: &[[f64; 3]]) -> f64 {
         .fold(0.0, f64::max)
 }
 
+fn max_atom_norm(v: &[f64]) -> f64 {
+    v.chunks(3)
+        .map(|c| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt())
+        .fold(0.0, f64::max)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LbfgsOptions {
     pub memory: usize,
     /// Largest displacement of one atom per step (Angstrom).
     pub max_step: f64,
-    /// Initial Hessian guess (eV/A^2).
+    /// Initial Hessian guess (eV/A^2); fixed `H0 = 1 / alpha` as in ASE `LBFGS`.
     pub alpha: f64,
-    /// Energy rise (eV) tolerated before a step is halved.
+    /// Use ASE-style Moré-Thuente Strong Wolfe line search (default `true`, `LBFGSLineSearch`).
+    pub use_line_search: bool,
+    /// Strong Wolfe Armijo sufficient-decrease constant (ASE default `0.23`).
+    pub c1: f64,
+    /// Strong Wolfe curvature constant (ASE default `0.46`).
+    pub c2: f64,
+    /// Energy rise (eV) tolerated during fallback backtracking when line search is disabled or stalls.
     pub energy_tol: f64,
-    /// Step halvings tried before an uphill step is accepted anyway.
+    /// Step halvings tried during fallback backtracking before an uphill step is accepted.
     pub max_backtrack: usize,
     /// Probe internal Hessian curvature at stationary points to escape symmetry-trapped saddles.
     pub escape_saddles: bool,
@@ -37,11 +49,14 @@ pub struct LbfgsOptions {
 impl Default for LbfgsOptions {
     fn default() -> Self {
         Self {
-            memory: 20,
+            memory: 100,
             max_step: 0.2,
             alpha: 70.0,
-            energy_tol: 1e-4,
-            max_backtrack: 4,
+            use_line_search: true,
+            c1: 0.23,
+            c2: 0.46,
+            energy_tol: 1e-6,
+            max_backtrack: 10,
             escape_saddles: true,
         }
     }
@@ -102,7 +117,7 @@ where
         self.rho_hist.clear();
     }
 
-    /// Search direction `-H g` (g = -forces).
+    /// Search direction `-H g` (g = -forces) using ASE's fixed `H0 = 1/alpha` two-loop recursion.
     fn direction(&self) -> Vec<f64> {
         let mut q: Vec<f64> = flat(&self.forces).iter().map(|x| -x).collect();
         let m = self.s_hist.len();
@@ -113,13 +128,7 @@ where
                 *qk -= a[i] * yk;
             }
         }
-        let h0 = if m > 0 {
-            let y = &self.y_hist[m - 1];
-            let s = &self.s_hist[m - 1];
-            (dot(s, y) / dot(y, y)).clamp(0.1 / self.opts.alpha, 10.0 / self.opts.alpha)
-        } else {
-            1.0 / self.opts.alpha
-        };
+        let h0 = 1.0 / self.opts.alpha;
         for qk in q.iter_mut() {
             *qk *= h0;
         }
@@ -132,37 +141,19 @@ where
         q.iter().map(|x| -x).collect()
     }
 
-    /// One iteration. Errors of the energy function propagate.
-    pub fn step(&mut self) -> Result<(), String> {
-        let g: Vec<f64> = flat(&self.forces).iter().map(|x| -x).collect();
-        let mut d = self.direction();
-        if dot(&d, &g) >= 0.0 {
-            self.reset();
-            d = g.iter().map(|x| -x / self.opts.alpha).collect();
-        }
-        let longest = d
-            .chunks(3)
-            .map(|c| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt())
-            .fold(0.0, f64::max);
-        if longest > self.opts.max_step {
+    /// Fallback Armijo backtracking step halving (used when `use_line_search == false` or if
+    /// the Strong Wolfe line search fails to find a lower-energy trial).
+    fn backtrack_step(&mut self, dir: &[f64]) -> Result<(Vec<[f64; 3]>, Eval), String> {
+        let mut d = dir.to_vec();
+        let longest = max_atom_norm(&d);
+        if longest > self.opts.max_step && longest > 0.0 {
             let s = self.opts.max_step / longest;
             d.iter_mut().for_each(|x| *x *= s);
         }
         let mut scale = 1.0;
-        let mut tries = 0;
-        let (new_pos, new_eval) = loop {
-            let trial: Vec<[f64; 3]> = self
-                .pos
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    [
-                        p[0] + scale * d[3 * i],
-                        p[1] + scale * d[3 * i + 1],
-                        p[2] + scale * d[3 * i + 2],
-                    ]
-                })
-                .collect();
+        let mut tries = 0usize;
+        loop {
+            let trial = displace(&self.pos, &d, scale);
             let e = (self.f)(&trial);
             self.n_evals += 1;
             match e {
@@ -171,7 +162,7 @@ where
                         && (ev.energy <= self.energy + self.opts.energy_tol
                             || tries >= self.opts.max_backtrack) =>
                 {
-                    break (trial, ev)
+                    return Ok((trial, ev));
                 }
                 Err(err) if tries >= self.opts.max_backtrack => return Err(err),
                 _ => {
@@ -180,27 +171,343 @@ where
                     self.reset();
                 }
             }
-        };
-        let s: Vec<f64> = flat(&new_pos)
-            .iter()
-            .zip(flat(&self.pos))
-            .map(|(a, b)| a - b)
-            .collect();
-        let y: Vec<f64> = flat(&new_eval.forces)
-            .iter()
-            .zip(flat(&self.forces))
-            .map(|(fnew, fold)| -(fnew - fold))
-            .collect();
-        let sy = dot(&s, &y);
-        if sy > 1e-12 {
-            if self.s_hist.len() == self.opts.memory {
-                self.s_hist.pop_front();
-                self.y_hist.pop_front();
-                self.rho_hist.pop_front();
+        }
+    }
+
+    /// ASE-style Moré-Thuente Strong Wolfe line search (`ase.utils.linesearch.LineSearch`,
+    /// `c1 = 0.23`, `c2 = 0.46`, `maxstep = opts.max_step`). Returns `(new_pos, new_eval, reset_hist)`.
+    fn wolfe_line_search(
+        &mut self,
+        pk: &[f64],
+        g0: &[f64],
+    ) -> Result<(Vec<[f64; 3]>, Eval, bool), String> {
+        const XTRAPL: f64 = 1.1;
+        const XTRAPU: f64 = 4.0;
+        const STPMIN: f64 = 1.0e-8;
+        const STPMAX: f64 = 50.0;
+        const XTOL: f64 = 1.0e-14;
+        const MAX_LS_EVALS: usize = 25;
+
+        let c1 = self.opts.c1;
+        let c2 = self.opts.c2;
+        let maxstep = self.opts.max_step;
+        let finit = self.energy;
+        let ginit = dot(g0, pk);
+        if !ginit.is_finite() || ginit >= 0.0 {
+            self.reset();
+            let sd: Vec<f64> = g0.iter().map(|x| -x / self.opts.alpha).collect();
+            let (p, ev) = self.backtrack_step(&sd)?;
+            return Ok((p, ev, true));
+        }
+        let gtest = c1 * ginit;
+
+        let determine_step = |old_stp: f64, raw_stp: f64| -> f64 {
+            let mut dr = raw_stp - old_stp;
+            let max_disp = max_atom_norm(pk) * dr.abs();
+            if max_disp >= maxstep && max_disp > 0.0 {
+                dr *= maxstep / max_disp;
             }
-            self.s_hist.push_back(s);
-            self.y_hist.push_back(y);
-            self.rho_hist.push_back(1.0 / sy);
+            old_stp + dr
+        };
+
+        let mut bracket = false;
+        let mut stx = 0.0_f64;
+        let mut fx = finit;
+        let mut gx = ginit;
+        let mut sty = 0.0_f64;
+        let mut fy = finit;
+        let mut gy = ginit;
+        let mut stmin = 0.0_f64;
+        let mut stmax = 1.0 + XTRAPU;
+        let mut width = STPMAX - STPMIN;
+        let mut width1 = width / 0.5;
+        let mut stp = determine_step(0.0, 1.0).clamp(STPMIN, STPMAX);
+        let mut best_x: Option<(Vec<[f64; 3]>, Eval)> = None;
+
+        for _ in 0..MAX_LS_EVALS {
+            let trial = displace(&self.pos, pk, stp);
+            let ev = match (self.f)(&trial) {
+                Ok(ev) if ev.energy.is_finite() => ev,
+                _ => {
+                    // Evaluation failed or non-finite: accept best lower-energy point or backtrack.
+                    if let Some((bp, bev)) = best_x.take() {
+                        return Ok((bp, bev, false));
+                    }
+                    self.reset();
+                    let (p, ev) = self.backtrack_step(pk)?;
+                    return Ok((p, ev, true));
+                }
+            };
+            self.n_evals += 1;
+            let fp = ev.energy;
+            let gp: f64 = ev
+                .forces
+                .iter()
+                .flatten()
+                .zip(pk.iter())
+                .map(|(&fi, &pi)| -fi * pi)
+                .sum();
+            let old_stp = stp;
+
+            let ftest = finit + stp * gtest;
+            // Strong Wolfe convergence
+            if fp <= ftest && gp.abs() <= c2 * (-ginit) {
+                return Ok((trial, ev, false));
+            }
+
+            let warn = (bracket && (stp <= stmin || stp >= stmax || (stmax - stmin) <= XTOL * stmax))
+                || (stp >= STPMAX && fp <= ftest && gp <= gtest)
+                || (stp <= STPMIN && (fp > ftest || gp >= gtest));
+            if warn {
+                if fp <= finit && (best_x.is_none() || fp <= fx) {
+                    return Ok((trial, ev, false));
+                }
+                if let Some((bp, bev)) = best_x.take() {
+                    return Ok((bp, bev, false));
+                }
+                break;
+            }
+
+            // Moré-Thuente safeguarded cubic/quadratic interpolation (Cases 1..4)
+            let sign = if gx.abs() > 0.0 {
+                gp * (gx / gx.abs())
+            } else {
+                0.0
+            };
+            let stpf = if fp > fx {
+                // Case 1: higher function value -> minimum bracketed
+                bracket = true;
+                let denom_d = (stp - stx).abs().max(1.0e-30).copysign(stp - stx);
+                let theta = 3.0 * (fx - fp) / denom_d + gx + gp;
+                let s = theta.abs().max(gx.abs()).max(gp.abs()).max(1.0e-30);
+                let mut gamma = s * ((theta / s).powi(2) - (gx / s) * (gp / s)).max(0.0).sqrt();
+                if stp < stx {
+                    gamma = -gamma;
+                }
+                let p = (gamma - gx) + theta;
+                let q = ((gamma - gx) + gamma) + gp;
+                let stpc = if q.abs() > 1.0e-30 {
+                    stx + (p / q) * (stp - stx)
+                } else {
+                    0.5 * (stx + stp)
+                };
+                let dq = (fx - fp) / denom_d + gx;
+                let stpq = if dq.abs() > 1.0e-30 {
+                    stx + ((gx / dq) * 0.5) * (stp - stx)
+                } else {
+                    0.5 * (stx + stp)
+                };
+                if (stpc - stx).abs() < (stpq - stx).abs() {
+                    stpc
+                } else {
+                    stpc + 0.5 * (stpq - stpc)
+                }
+            } else if sign < 0.0 {
+                // Case 2: lower function value & opposite derivative sign -> minimum bracketed
+                bracket = true;
+                let denom_d = (stp - stx).abs().max(1.0e-30).copysign(stp - stx);
+                let theta = 3.0 * (fx - fp) / denom_d + gx + gp;
+                let s = theta.abs().max(gx.abs()).max(gp.abs()).max(1.0e-30);
+                let mut gamma = s * ((theta / s).powi(2) - (gx / s) * (gp / s)).max(0.0).sqrt();
+                if stp > stx {
+                    gamma = -gamma;
+                }
+                let p = (gamma - gp) + theta;
+                let q = ((gamma - gp) + gamma) + gx;
+                let stpc = if q.abs() > 1.0e-30 {
+                    stp + (p / q) * (stx - stp)
+                } else {
+                    0.5 * (stx + stp)
+                };
+                let dg = gp - gx;
+                let stpq = if dg.abs() > 1.0e-30 {
+                    stp + (gp / dg) * (stx - stp)
+                } else {
+                    0.5 * (stx + stp)
+                };
+                if (stpc - stp).abs() > (stpq - stp).abs() {
+                    stpc
+                } else {
+                    stpq
+                }
+            } else if gp.abs() < gx.abs() {
+                // Case 3: lower function value, same derivative sign, smaller |g|
+                let denom_d = (stp - stx).abs().max(1.0e-30).copysign(stp - stx);
+                let theta = 3.0 * (fx - fp) / denom_d + gx + gp;
+                let s = theta.abs().max(gx.abs()).max(gp.abs()).max(1.0e-30);
+                let mut gamma = s * ((theta / s).powi(2) - (gx / s) * (gp / s)).max(0.0).sqrt();
+                if stp > stx {
+                    gamma = -gamma;
+                }
+                let p = (gamma - gp) + theta;
+                let q = (gamma + (gx - gp)) + gamma;
+                let stpc = if q.abs() > 1.0e-30 && (p / q) < 0.0 && gamma != 0.0 {
+                    stp + (p / q) * (stx - stp)
+                } else if stp > stx {
+                    stmax
+                } else {
+                    stmin
+                };
+                let dg = gp - gx;
+                let stpq = if dg.abs() > 1.0e-30 {
+                    stp + (gp / dg) * (stx - stp)
+                } else if stp > stx {
+                    stmax
+                } else {
+                    stmin
+                };
+                if bracket {
+                    let mut cand = if (stpc - stp).abs() < (stpq - stp).abs() {
+                        stpc
+                    } else {
+                        stpq
+                    };
+                    if stp > stx {
+                        cand = cand.min(stp + 0.66 * (sty - stp));
+                    } else {
+                        cand = cand.max(stp + 0.66 * (sty - stp));
+                    }
+                    cand
+                } else {
+                    let cand = if (stpc - stp).abs() > (stpq - stp).abs() {
+                        stpc
+                    } else {
+                        stpq
+                    };
+                    cand.clamp(stmin, stmax)
+                }
+            } else {
+                // Case 4: lower function value, same sign, |g| did not decrease
+                if bracket {
+                    let denom_d = (sty - stp).abs().max(1.0e-30).copysign(sty - stp);
+                    let theta = 3.0 * (fp - fy) / denom_d + gy + gp;
+                    let s = theta.abs().max(gy.abs()).max(gp.abs()).max(1.0e-30);
+                    let mut gamma = s * ((theta / s).powi(2) - (gy / s) * (gp / s)).max(0.0).sqrt();
+                    if stp > sty {
+                        gamma = -gamma;
+                    }
+                    let p = (gamma - gp) + theta;
+                    let q = ((gamma - gp) + gamma) + gy;
+                    if q.abs() > 1.0e-30 {
+                        stp + (p / q) * (sty - stp)
+                    } else {
+                        0.5 * (stp + sty)
+                    }
+                } else if stp > stx {
+                    stmax
+                } else {
+                    stmin
+                }
+            };
+
+            // Update interval endpoints and cache best lower-energy trial
+            if fp > fx {
+                sty = stp;
+                fy = fp;
+                gy = gp;
+            } else {
+                if sign < 0.0 {
+                    sty = stx;
+                    fy = fx;
+                    gy = gx;
+                }
+                stx = stp;
+                fx = fp;
+                gx = gp;
+                best_x = Some((trial, ev));
+            }
+
+            let mut next_stp = determine_step(old_stp, stpf);
+            if bracket {
+                if (sty - stx).abs() >= 0.66 * width1 {
+                    next_stp = stx + 0.5 * (sty - stx);
+                }
+                width1 = width;
+                width = (sty - stx).abs();
+                stmin = stx.min(sty);
+                stmax = stx.max(sty);
+            } else {
+                stmin = next_stp + XTRAPL * (next_stp - stx);
+                stmax = next_stp + XTRAPU * (next_stp - stx);
+            }
+            next_stp = next_stp.clamp(STPMIN, STPMAX);
+
+            let no_update = stx == next_stp && next_stp >= STPMAX && stmin > STPMAX;
+            if no_update {
+                if let Some((bp, bev)) = best_x.take() {
+                    return Ok((bp, bev, false));
+                }
+                break;
+            }
+            if bracket && (next_stp <= stmin || next_stp >= stmax || (stmax - stmin) < XTOL * stmax) {
+                if let Some((bp, bev)) = best_x.take() {
+                    return Ok((bp, bev, false));
+                }
+                next_stp = stx.max(STPMIN);
+            }
+            if !next_stp.is_finite() || (next_stp - old_stp).abs() < 1.0e-15 {
+                if let Some((bp, bev)) = best_x.take() {
+                    return Ok((bp, bev, false));
+                }
+                break;
+            }
+            stp = next_stp;
+        }
+
+        if let Some((bp, bev)) = best_x.take() {
+            if bev.energy <= finit {
+                return Ok((bp, bev, false));
+            }
+        }
+        // Safe fallback: reset L-BFGS history and take a safeguarded steepest-descent / backtracking step.
+        self.reset();
+        let sd: Vec<f64> = g0.iter().map(|x| -x / self.opts.alpha).collect();
+        let (p, ev) = self.backtrack_step(&sd)?;
+        Ok((p, ev, true))
+    }
+
+    /// One iteration. Errors of the energy function propagate.
+    pub fn step(&mut self) -> Result<(), String> {
+        let g: Vec<f64> = flat(&self.forces).iter().map(|x| -x).collect();
+        let mut d = self.direction();
+        if dot(&d, &g) >= 0.0 {
+            self.reset();
+            d = g.iter().map(|x| -x / self.opts.alpha).collect();
+        }
+        let (new_pos, new_eval, reset_hist) = if self.opts.use_line_search {
+            let p_size = dot(&d, &d).sqrt();
+            let min_p = (self.pos.len() as f64 * 1.0e-10).sqrt();
+            if p_size > 0.0 && p_size <= min_p {
+                let s = min_p / p_size;
+                d.iter_mut().for_each(|x| *x *= s);
+            }
+            self.wolfe_line_search(&d, &g)?
+        } else {
+            let (p, ev) = self.backtrack_step(&d)?;
+            (p, ev, false)
+        };
+        if !reset_hist {
+            let s: Vec<f64> = flat(&new_pos)
+                .iter()
+                .zip(flat(&self.pos))
+                .map(|(a, b)| a - b)
+                .collect();
+            let y: Vec<f64> = flat(&new_eval.forces)
+                .iter()
+                .zip(flat(&self.forces))
+                .map(|(fnew, fold)| -(fnew - fold))
+                .collect();
+            let sy = dot(&s, &y);
+            if sy > 1e-12 {
+                if self.s_hist.len() == self.opts.memory {
+                    self.s_hist.pop_front();
+                    self.y_hist.pop_front();
+                    self.rho_hist.pop_front();
+                }
+                self.s_hist.push_back(s);
+                self.y_hist.push_back(y);
+                self.rho_hist.push_back(1.0 / sy);
+            }
         }
         self.pos = new_pos;
         self.energy = new_eval.energy;
@@ -1051,5 +1358,59 @@ mod tests {
             "expected both double-well saddles escaped (E_min = -0.0040625), got E={}",
             r.energy
         );
+    }
+
+    /// Stiff intramolecular bonds (k = 60 eV/A^2) coupled to ultra-soft intermolecular orientation
+    /// (condition number ~ 3000): ASE-style LBFGSLineSearch must descend strictly monotonically.
+    #[test]
+    fn monotonic_on_stiff_bond_soft_libration_dimer() {
+        let f = |p: &[[f64; 3]]| -> Result<Eval, String> {
+            let mut e = 0.0;
+            let mut forces = vec![[0.0; 3]; p.len()];
+            for &(i, j) in &[(0usize, 1usize), (2, 3)] {
+                let d = [p[j][0] - p[i][0], p[j][1] - p[i][1], p[j][2] - p[i][2]];
+                let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+                let dr = r - 1.0;
+                e += 30.0 * dr * dr;
+                let g = 60.0 * dr / r;
+                for c in 0..3 {
+                    forces[j][c] -= g * d[c];
+                    forces[i][c] += g * d[c];
+                }
+            }
+            for &(i, j, r0, k) in &[(0usize, 2usize, 2.9, 0.2), (1, 3, 3.9, 0.03)] {
+                let d = [p[j][0] - p[i][0], p[j][1] - p[i][1], p[j][2] - p[i][2]];
+                let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+                let dr = r - r0;
+                e += 0.5 * k * dr * dr;
+                let g = k * dr / r;
+                for c in 0..3 {
+                    forces[j][c] -= g * d[c];
+                    forces[i][c] += g * d[c];
+                }
+            }
+            Ok(Eval { energy: e, forces })
+        };
+        let start = vec![
+            [0.0, 0.0, 0.0],
+            [0.98, 0.20, 0.05],
+            [3.05, 0.15, -0.10],
+            [3.45, 0.95, 0.35],
+        ];
+        let mut opt = Lbfgs::new(f, start, LbfgsOptions::default()).unwrap();
+        let mut prev_e = opt.energy;
+        while opt.fmax() > 1e-4 && opt.steps < 200 {
+            opt.step().unwrap();
+            assert!(
+                opt.energy <= prev_e + 1e-11,
+                "non-monotonic step {}: prev={} now={}",
+                opt.steps,
+                prev_e,
+                opt.energy
+            );
+            prev_e = opt.energy;
+        }
+        assert!(opt.fmax() <= 1e-4, "failed to converge: fmax={}", opt.fmax());
+        assert!(opt.steps < 100, "too many steps: {}", opt.steps);
     }
 }

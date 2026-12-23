@@ -252,7 +252,7 @@ def test_server_v030_engine_label_21_elements_and_md_ir_job(server):
     st, eng = req(server, "GET", "/api/engines")
     assert st == 200
     names = {e["name"]: e for e in eng["engines"]}
-    assert names["shellff"]["label"] == "shellff 2026.12.8 (Rust)"
+    assert names["shellff"]["label"] == "shellff 2026.12.9 (Rust)"
 
     st, info_zn = req(server, "POST", "/api/structure", {"text": "1\n\nZn 0 0 0\n", "charge": 2})
     assert st == 200 and info_zn["shellff_supported"] is True

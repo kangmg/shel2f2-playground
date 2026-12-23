@@ -30,7 +30,7 @@ uv pip install -e ".[ase]"
 
 ```python
 from ase.io import read
-from ase.optimize import BFGS
+from ase.optimize import LBFGSLineSearch
 from shellff import ShellffCalculator  # or: from microsolvation_playground import ShellffCalculator
 
 atoms = read("cluster.xyz")
@@ -41,7 +41,7 @@ forces = atoms.get_forces()             # eV/A
 charges = atoms.get_charges()           # e
 dipole = atoms.get_dipole_moment()      # e*A (0D)
 
-BFGS(atoms, logfile=None).run(fmax=0.01)
+LBFGSLineSearch(atoms, logfile=None).run(fmax=0.01)
 ```
 
 For **3D periodic cells** (`atoms.pbc = True`), `ShellffCalculator` automatically computes exact analytical Voigt-6 stress (`atoms.get_stress()` in `eV/Å³`). Opt-in scaling and MD options pass straight through:
@@ -71,7 +71,7 @@ eng = ShellffEngine.from_xyz("water.xyz", charge=0)
 # eng = ShellffEngine.from_atoms(z, pos, charge=0, cell=cell)
 
 res = eng.compute(eng.pos)              # energy, forces, charges, dipole, pcg_iters
-opt = eng.optimize(eng.pos, fmax=0.01)  # native Rust L-BFGS
+opt = eng.optimize(eng.pos, fmax=0.01)  # native Rust LBFGSLineSearch
 ```
 
 See [docs/shellff_guide.md](docs/shellff_guide.md) for the complete option table, NVE/Langevin MD, DACF IR spectra, and scope/limitations.
@@ -82,12 +82,12 @@ See [docs/shellff_guide.md](docs/shellff_guide.md) for the complete option table
 
 Full tables and vector PDFs are in [benchmarks/README.md](benchmarks/README.md).
 
-| Benchmark | ShellFF `2026.12.8` | Context |
+| Benchmark | ShellFF `2026.12.9` | Context |
 |---|---|---|
 | **Element Coverage** | **`86 / 86` (`H..Rn`)** | 100% NCIAtlas (`18,365/18,365` pts, `0` unsupported) |
 | **GMTKN55 WTMAD-2 (16)** | **`22.42`** kcal/mol | GFN-FF `27.22`, GFN2-xTB `16.51` |
 | **Wiggle150 / S66 / IHB100x10** | **`8.35` / `0.96` / `4.55`** kcal/mol | OpenFF Sage `21.24 / 0.99 / 24.93` |
-| **NCIAtlas (6 sets, 18,365 pts)** | **`2.75`** kcal/mol mean MAE *(100% cov)* | `D442` `0.92`, `R739` `1.14`, `HB375` `1.18`, `HB300SPX` `1.62` |
+| **NCIAtlas (6 sets, 18,365 pts)** | **`2.41`** kcal/mol mean MAE *(100% cov)* | `D442` `0.92`, `R739` `1.14`, `HB375` `1.18`, `HB300SPX` `1.62`, `SH250` `5.02` |
 | **3D PBC DMC-ICE13 / X23b** | **`2.69`** (`3.07` opt) / **`13.97`** kJ/mol | Beats GFN2-xTB (`3.46` / `14.1–15.1`) zero-shot |
 | **CPU Speed** | **`0.13 ms`** (33 at) · **`6.4 ms`** (300 at) | PBC SPME `362 ms` (3k at, `4.28×`); Cutoff `1.12 s` (10k at) |
 

@@ -111,24 +111,24 @@ def _(shellff_commit):
     import altair as alt
     import numpy as np
     from ase import Atoms
-    from ase.optimize import BFGS
+    from ase.optimize import LBFGSLineSearch
     from aseview import MolecularViewer
     from microsolvation_playground import ShellffCalculator, ShellffEngine, md
 
     # Keep this cell downstream of dependency bootstrap.
     _ = shellff_commit
-    return Atoms, BFGS, MolecularViewer, ShellffCalculator, ShellffEngine, alt, md, np
+    return Atoms, LBFGSLineSearch, MolecularViewer, ShellffCalculator, ShellffEngine, alt, md, np
 
 
 @app.cell
-def _(Atoms, BFGS, ShellffCalculator, np):
+def _(Atoms, LBFGSLineSearch, ShellffCalculator, np):
     # Order: donor OHH, acceptor OHH. Starting coordinates in Å.
     dimer = Atoms("OHHOHH", positions=[
         [0.000, 0.000, 0.000], [0.960, 0.000, 0.000], [-0.240, 0.930, 0.000],
         [2.900, 0.000, 0.000], [3.200, 0.890, 0.200], [3.200, -0.480, 0.770],
     ])
     dimer.calc = ShellffCalculator(charge=0)
-    opt_converged = bool(BFGS(dimer, logfile=None).run(fmax=0.015, steps=150))
+    opt_converged = bool(LBFGSLineSearch(dimer, logfile=None).run(fmax=0.015, steps=150))
     fmax = float(np.linalg.norm(dimer.get_forces(), axis=1).max())
     oo = dimer.get_distance(0, 3)
     return dimer, fmax, oo, opt_converged
@@ -136,7 +136,7 @@ def _(Atoms, BFGS, ShellffCalculator, np):
 
 @app.cell(hide_code=True)
 def _(fmax, mo, oo, opt_converged):
-    status = mo.md(f"## 1. Relax the gas-phase dimer\nBFGS {'converged' if opt_converged else 'hit the step limit'} · O···O: **{oo:.3f} Å** · max force: **{fmax:.3f} eV/Å**")
+    status = mo.md(f"## 1. Relax the gas-phase dimer\nLBFGSLineSearch {'converged' if opt_converged else 'hit the step limit'} · O···O: **{oo:.3f} Å** · max force: **{fmax:.3f} eV/Å**")
     mo.stop(not opt_converged, mo.vstack([status, mo.callout("Relaxation did not converge; NVE was not started.", kind="warn")]))
     status
     return

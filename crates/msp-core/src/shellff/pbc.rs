@@ -1798,11 +1798,16 @@ fn build_pbc_edges(
             let uhat = [u[0] / r_rx, u[1] / r_rx, u[2] / r_rx];
             let fx = sys.frag[x_hal];
             let ax = sys.slater_a[x_hal];
-            let delta_acc_x = sys.ct_delta[x_hal].abs();
+            let delta_x_abs = sys.ct_delta[x_hal].abs();
             for b_don in 0..n {
                 if sys.ct_class[b_don] != -1 || sys.ct_c[b_don] <= 0.0 {
                     continue;
                 }
+                let delta_acc_x = if delta_x_abs > 0.0 {
+                    delta_x_abs
+                } else {
+                    sys.ct_delta[b_don].abs()
+                };
                 let same_frag = sys.frag[b_don] == fx;
                 let same_mol_shift = [
                     shifts[b_don][0] - shifts[x_hal][0],

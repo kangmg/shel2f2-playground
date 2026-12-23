@@ -27,7 +27,7 @@ ShellFF is a **zero-topology, polarizable, charge-transfer universal force field
 
 ```python
 from ase import Atoms
-from ase.optimize import BFGS
+from ase.optimize import LBFGSLineSearch
 from microsolvation_playground import ShellffCalculator
 
 atoms = Atoms("OH2", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
@@ -38,7 +38,7 @@ print("F (eV/A):", atoms.get_forces())
 print("Charges (e):", atoms.get_charges())
 print("Dipole (e*A):", atoms.get_dipole_moment())
 
-BFGS(atoms, logfile=None).run(fmax=0.01)
+LBFGSLineSearch(atoms, logfile=None).run(fmax=0.01)
 ```
 
 ### 2.2 Native Python (`ShellffEngine`, No ASE Required)

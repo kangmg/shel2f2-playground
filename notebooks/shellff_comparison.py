@@ -1,6 +1,6 @@
 # %% [markdown]
 # # ShellFF water dimer: optimization, Hessian and MD
-# One isolated, neutral water dimer, three ways to look at it. Follow the BFGS
+# One isolated, neutral water dimer, three ways to look at it. Follow the LBFGSLineSearch
 # relaxation and partial charges, calculate harmonic IR from a projected Hessian,
 # then compare it with IR from three 20 ps classical NVE trajectories on the same potential.
 # All three animations are exported by **aseview**, not generated from the plots.
@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
-from ase.optimize import BFGS
+from ase.optimize import LBFGSLineSearch
 from aseview import MolecularViewer, NormalViewer
 from IPython.display import Image, display
 from PIL import Image as PILImage
@@ -49,9 +49,9 @@ def show_gif(viewer, filename, n=None, fps=12):
 
 
 # %% [markdown]
-# ## 1. BFGS relaxation: energy, fmax and partial charge
+# ## 1. LBFGSLineSearch relaxation: energy, fmax and partial charge
 # `fmax` is the largest Cartesian force norm on a single atom. Save a snapshot
-# at every accepted BFGS step, including the starting geometry. The intentionally
+# at every accepted LBFGSLineSearch step, including the starting geometry. The intentionally
 # perturbed initial dimer is the same starting geometry as the introductory demo.
 
 # %%
@@ -74,24 +74,24 @@ def record():
 
 
 limit = 0.002
-optimizer = BFGS(atoms, logfile=None, maxstep=0.12)
+optimizer = LBFGSLineSearch(atoms, logfile=None, maxstep=0.12)
 optimizer.attach(record, interval=1)
-assert optimizer.run(fmax=limit, steps=400), 'BFGS did not converge'
+assert optimizer.run(fmax=limit, steps=400), 'LBFGSLineSearch did not converge'
 opt_q = np.asarray(opt_q)
 assert len(opt_frames) == optimizer.nsteps + 1 and opt_f[-1] <= limit
-print(f'BFGS: {optimizer.nsteps} steps; fmax {opt_f[0]:.5f} → {opt_f[-1]:.5f} eV/Å; '
+print(f'LBFGSLineSearch: {optimizer.nsteps} steps; fmax {opt_f[0]:.5f} → {opt_f[-1]:.5f} eV/Å; '
       f'energy change {(opt_e[-1]-opt_e[0])*1000:.2f} meV; O···O {atoms.get_distance(0, 3):.4f} Å')
 fig, axs = plt.subplots(1, 3, figsize=(10, 2.9), layout='constrained')
 axs[0].plot((np.asarray(opt_e) - opt_e[-1]) * 1000, color='#4058bc')
 axs[0].set(ylabel='E − E(final) (meV)')
 axs[1].semilogy(np.maximum(opt_f, 1e-12), color='#9a4b30', label='max atomic norm')
-axs[1].axhline(limit, ls='--', color='gray', label='BFGS target')
+axs[1].axhline(limit, ls='--', color='gray', label='LBFGS target')
 axs[1].set(ylabel='fmax (eV/Å)'); axs[1].legend(fontsize=8)
 for j, label in enumerate(LABELS):
     axs[2].plot((opt_q[:, j] - opt_q[0, j]) * 1000, label=label)
 axs[2].set(ylabel='Atomic charge shift (milli-e)'); axs[2].legend(ncols=2, fontsize=7)
 for ax in axs:
-    ax.set_xlabel('BFGS step')
+    ax.set_xlabel('LBFGS step')
 show_plot(fig, 'optimization_history.png')
 idx_opt = np.unique(np.rint(np.linspace(0, len(opt_frames)-1, min(28, len(opt_frames)))).astype(int))
 opt_view = MolecularViewer([opt_frames[j] for j in idx_opt], showCell=False, showHBond=True)

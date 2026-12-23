@@ -524,7 +524,9 @@ pub fn system_with_typed_table(
         if v3_physics {
             let mu_p = t.mu_par + g.map_or(0.0, |v| v[7]);
             let qz = t.q_zz + g.map_or(0.0, |v| v[8]);
-            let is_sig_hal = matches!(*name, "Clc" | "Brc" | "Ic");
+            let is_sig_hal = (matches!(*name, "Clc" | "Brc" | "Ic") && neigh[i].len() == 1)
+                || (matches!(*name, "Se2" | "Se4" | "Te" | "As" | "Sb" | "Bi" | "Ge")
+                    && !neigh[i].is_empty());
             let sc = if is_sig_hal {
                 (t.sigma_c + g.map_or(0.0, |v| v[9])).max(0.0)
             } else {
@@ -553,8 +555,16 @@ pub fn system_with_typed_table(
     }
     if v3_physics {
         for (i, name) in atom_types.iter().enumerate() {
-            if matches!(*name, "Clc" | "Brc" | "Ic") && neigh[i].len() == 1 && sys.sigma_c[i] > 0.0 {
-                sys.sigma_holes.push((neigh[i][0], i));
+            if sys.sigma_c[i] > 0.0 {
+                if matches!(*name, "Clc" | "Brc" | "Ic") && neigh[i].len() == 1 {
+                    sys.sigma_holes.push((neigh[i][0], i));
+                } else if matches!(*name, "Se2" | "Se4" | "Te" | "As" | "Sb" | "Bi" | "Ge")
+                    && !neigh[i].is_empty()
+                {
+                    for &nb in &neigh[i] {
+                        sys.sigma_holes.push((nb, i));
+                    }
+                }
             }
         }
     }

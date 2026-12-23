@@ -1015,13 +1015,26 @@ def _canonical_unseen_targets(
 
     bond_targets: list[tuple[int, int, float]] = []
     for i, j in bonds_sub:
+        zi, zj = int(z_sub[i]), int(z_sub[j])
         r0 = None
-        if types is not None:
+        # Metal-coordinated carbonyl (M-C#O) and cyanide (M-C#N) triple bonds
+        if {zi, zj} == {6, 8}:
+            c_idx, o_idx = (i, j) if zi == 6 else (j, i)
+            if len(adj[o_idx]) == 1 and len(adj[c_idx]) == 2 and any(
+                int(z_sub[nb]) in _METAL_CENTERS for nb in adj[c_idx] if nb != o_idx
+            ):
+                r0 = 1.145
+        elif {zi, zj} == {6, 7}:
+            c_idx, n_idx = (i, j) if zi == 6 else (j, i)
+            if len(adj[n_idx]) == 1 and len(adj[c_idx]) == 2 and any(
+                int(z_sub[nb]) in _METAL_CENTERS for nb in adj[c_idx] if nb != n_idx
+            ):
+                r0 = 1.160
+        if r0 is None and types is not None:
             ti, tj = types[i], types[j]
             bk = f"{ti}-{tj}" if ti <= tj else f"{tj}-{ti}"
             r0 = db["r0_by_bond_type"].get(bk)
             if r0 is None and ti in _UNSAT_TYPES and tj in _UNSAT_TYPES:
-                zi, zj = int(z_sub[i]), int(z_sub[j])
                 is_triple = (
                     (len(adj[i]) == 1 and len(adj[j]) == 1)
                     or (ti in _LINEAR_SP_TYPES and len(adj[i]) == 1 and len(adj[j]) <= 2)
@@ -1032,11 +1045,20 @@ def _canonical_unseen_targets(
                 elif zi in _R_COV2 and zj in _R_COV2:
                     r0 = _R_COV2[zi] + _R_COV2[zj]
         if r0 is None:
-            zi, zj = int(z_sub[i]), int(z_sub[j])
+            # Terminal metal-oxo (M=O) and polar metal-fluoride (M-F) multiple-bond / ionic contraction
+            if (zi in _METAL_CENTERS and zj == 8 and len(adj[j]) == 1) or (
+                zj in _METAL_CENTERS and zi == 8 and len(adj[i]) == 1
+            ):
+                r0 = 0.81 * (_COV_SHELLFF.get(zi, 1.45) + _COV_SHELLFF.get(zj, 0.66))
+            elif (zi in _METAL_CENTERS and zj == 9 and len(adj[j]) == 1) or (
+                zj in _METAL_CENTERS and zi == 9 and len(adj[i]) == 1
+            ):
+                r0 = 0.86 * (_COV_SHELLFF.get(zi, 1.45) + _COV_SHELLFF.get(zj, 0.57))
+        if r0 is None:
             ek = f"{min(zi, zj)}-{max(zi, zj)}"
             r0 = db["r0_by_elements"].get(ek)
         if r0 is None:
-            r0 = 0.97 * (_COV_SHELLFF.get(int(z_sub[i]), 0.76) + _COV_SHELLFF.get(int(z_sub[j]), 0.76))
+            r0 = 0.97 * (_COV_SHELLFF.get(zi, 0.76) + _COV_SHELLFF.get(zj, 0.76))
         bond_targets.append((i, j, float(r0)))
 
     angle_targets: list[tuple[int, int, int, float, float, bool]] = []
@@ -1054,14 +1076,14 @@ def _canonical_unseen_targets(
             for c_idx in range(a_idx + 1, deg):
                 i, k = nbs[a_idx], nbs[c_idx]
                 th0 = None
-                if types is not None:
+                zj = int(z_sub[j])
+                if types is not None and zj not in _METAL_CENTERS:
                     ti, tk = types[i], types[k]
                     ak = f"{ti}-{tj}-{tk}" if ti <= tk else f"{tk}-{tj}-{ti}"
                     th0 = db["theta0_by_angle_type"].get(ak)
                     if th0 is None:
                         th0 = db["theta0_by_center_type"].get(tj)
                 if th0 is None:
-                    zj = int(z_sub[j])
                     if zj in _METAL_CENTERS:
                         u = pos_sub[i] - pos_sub[j]
                         v = pos_sub[k] - pos_sub[j]

@@ -1,6 +1,6 @@
-# ShellFF `2026.12.8` Benchmarks
+# ShellFF `2026.12.9` Benchmarks
 
-Zero-shot evaluations on identical structures, charges, and reference energies across all methods. Zero structures or labels from `Wiggle150`, `TorsionNet500`, `GMTKN55`, `NCIAtlas`, `X23b`, `DMC-ICE13`, or `CCCBDB` appear in training. ShellFF `2026.12.8` extends element coverage to the full periodic table (`Z = 1..86`, `H..Rn`, 133 atom types) while remaining bit-identical (`|dE| = 0`) to `2026.12.7` on all 21-element organic/electrolyte benchmarks.
+Zero-shot evaluations on identical structures, charges, and reference energies across all methods. Zero structures or labels from `Wiggle150`, `TorsionNet500`, `GMTKN55`, `NCIAtlas`, `X23b`, `DMC-ICE13`, or `CCCBDB` appear in training. ShellFF `2026.12.9` covers the full periodic table (`Z = 1..86`, `H..Rn`, 133 atom types) with multi-bond pnictogen/chalcogen σ-hole support and metal-complex reference geometry resolution, while remaining bit-identical (`|dE| = 0`) to `2026.12.7` on all 21-element organic/electrolyte benchmarks.
 
 ## 1. Accuracy & Speed vs Existing Potentials
 
@@ -11,7 +11,7 @@ Zero-shot evaluations on identical structures, charges, and reference energies a
 | MMFF94 | Classical FF | 12.59 | 2.08 | — | 2.15 | 17.04 | 10.49* | — | — |
 | OpenFF Sage 2.2 | Classical FF | 21.24 | 1.46 | — | 0.99 | 16.88 | 24.93 | 4.8 | 3.7 |
 | GFN-FF | General FF | 37.94 | 1.38 | 27.22 | 0.82 | 58.58 | 74.24 | 111.0 | >60,000 |
-| **ShellFF `2026.12.8`** | **Polarizable FF (CPU, `Z=1..86`)** | **8.35** | **1.57** | **22.42** | **0.96** | **15.65†** | **4.55** | **6.4** | **397** *(4t)* |
+| **ShellFF `2026.12.9`** | **Polarizable FF (CPU, `Z=1..86`)** | **8.35** | **1.57** | **22.42** | **0.96** | **15.65†** | **4.55** | **6.4** | **397** *(4t)* |
 | GFN2-xTB | Semi-Empirical QM | 14.60 | 0.77 | 16.51 | 0.73 | 3.15 | 3.14* | 457.0 | N/A |
 | AIMNet2 wB97M-D3 | MLIP (CPU / RTX 3080) | 2.13 | — | — | 0.63 | 8.65 | 1.20 | 390 / 72 | 10,179 / 152 |
 | OrbMol v2 | MLIP (RTX 3080) | 0.88 | — | 3.53 | 0.11 | 1.67 | 0.66 | 76.9 | N/A |
@@ -40,12 +40,12 @@ Zero-shot evaluations on identical structures, charges, and reference energies a
 
 ## 3. Zero-Shot 3D PBC & Full 6-Set NCIAtlas
 
-| Benchmark | Protocol | ShellFF `2026.12.8` | Reference Context |
+| Benchmark | Protocol | ShellFF `2026.12.9` | Reference Context |
 |---|---|---:|---|
 | **X23b** (23 organic crystals) | Full cell + pos opt | **13.97 kJ/mol** (`3.34 kcal/mol`) · Vol MAE **6.83%** | GFN2-xTB `14.1–15.1 kJ/mol`, AIMNet2 `39.5 kJ/mol` |
 | **DMC-ICE13** (13 ice phases) | SP / full opt vs FN-DMC | **2.69 / 3.07 kJ/mol** | Beats GFN2-xTB (`3.46`) & PBE-D3(BJ) (`3.43`) |
 | **Bulk Water NPT** (64 H₂O) | 6 ps @ 300 K, 1 atm | **$\rho = 1.10 \pm 0.04\ \text{g/cm}^3$**, $r_1 = 2.79\ \text{Å}$ ($g_1 = 2.60$) | Exp. `0.997 g/cm³`, `2.80 Å` (`2.57`); zero PBC training |
-| **NCIAtlas** (6 sets, **18,365 / 18,365 pts, 100%**) | Dissociation curves | **2.75 kcal/mol** mean MAE (`0` unsupp, `0` err) | `D442` `0.92`, `R739` `1.14`, `HB375` `1.18`, `HB300SPX` `1.62`, `IHB100` `4.55`, `SH250` `7.07` |
+| **NCIAtlas** (6 sets, **18,365 / 18,365 pts, 100%**) | Dissociation curves | **2.41 kcal/mol** mean MAE (`0` unsupp, `0` err) | `D442` `0.92`, `R739` `1.14`, `HB375` `1.18`, `HB300SPX` `1.62`, `IHB100` `4.55`, `SH250` `5.02` |
 | **Gas-Phase Properties** | CCCBDB / IR196 / `clusters73` | Dipole **`0.143 D`**, $\alpha$ **`0.375 Å³`**, IR **`21.1 cm⁻¹`**, RMSD **`0.65 Å`** | `(H₂O)₂` $r_{\text{OO}} = 2.916\ \text{Å}$ (CCSD(T) `2.912 Å`) |
 
 ![3D PBC and NCIAtlas Benchmarks](figures/fig3_pbc_and_nciatlas.png)

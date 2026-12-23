@@ -1,4 +1,4 @@
-"""shellff force field through the Rust extension ``msp_core`` (released table 2026.12.9)."""
+"""shellff force field through the Rust extension ``msp_core`` (released table 2026.12.10)."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -9,7 +9,7 @@ import numpy as np
 from .. import chem
 from .base import Engine
 
-TABLE_VERSION = "2026.12.9"
+TABLE_VERSION = "2026.12.10"
 TABLE_PATH = Path(__file__).resolve().parents[1] / "data" / f"shellff_table_{TABLE_VERSION}.json"
 SUPPORTED_Z = set(range(1, 87))
 

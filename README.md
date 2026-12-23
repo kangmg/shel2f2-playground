@@ -82,12 +82,13 @@ See [docs/shellff_guide.md](docs/shellff_guide.md) for the complete option table
 
 Full tables and vector PDFs are in [benchmarks/README.md](benchmarks/README.md).
 
-| Benchmark | ShellFF `2026.12.9` | Context |
+| Benchmark | ShellFF `2026.12.10` | Context |
 |---|---|---|
 | **Element Coverage** | **`86 / 86` (`H..Rn`)** | 100% NCIAtlas (`18,365/18,365` pts, `0` unsupported) |
 | **GMTKN55 WTMAD-2 (16)** | **`22.42`** kcal/mol | GFN-FF `27.22`, GFN2-xTB `16.51` |
 | **Wiggle150 / S66 / IHB100x10** | **`8.35` / `0.96` / `4.55`** kcal/mol | OpenFF Sage `21.24 / 0.99 / 24.93` |
-| **NCIAtlas (6 sets, 18,365 pts)** | **`2.41`** kcal/mol mean MAE *(100% cov)* | `D442` `0.92`, `R739` `1.14`, `HB375` `1.18`, `HB300SPX` `1.62`, `SH250` `5.02` |
+| **NCIAtlas (6 sets, 18,365 pts)** | **`2.41`** kcal/mol mean MAE *(100% cov)* | `D442` `0.92`, `R739` `1.14`, `HB375` `1.18`, `HB300SPX` `1.62`, `SH250` `5.01` |
+| **tmQM Holdout (56 CSD TM, 29 metals)** | **`0.357` eV** intra E · **`0.039` eV/Å** vib F · **`0.44` Å** med RMSD | Zero-shot vs OrbMol v2 (`2026.12.9`: `0.503 eV / 0.045 eV/Å / 0.53 Å`) |
 | **3D PBC DMC-ICE13 / X23b** | **`2.69`** (`3.07` opt) / **`13.97`** kJ/mol | Beats GFN2-xTB (`3.46` / `14.1–15.1`) zero-shot |
 | **CPU Speed** | **`0.13 ms`** (33 at) · **`6.4 ms`** (300 at) | PBC SPME `362 ms` (3k at, `4.28×`); Cutoff `1.12 s` (10k at) |
 

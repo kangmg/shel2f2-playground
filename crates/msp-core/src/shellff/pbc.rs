@@ -228,7 +228,7 @@ pub enum PbcRecipMethod {
 }
 
 /// Configuration for periodic ShellFF evaluation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PbcOptions {
     /// Real-space cutoff for Ewald + Slater core penetration + Thole damping (bohr).
     /// Default: `18.0` bohr (~9.53 A).
@@ -335,6 +335,7 @@ pub struct ChargePrediction {
 pub enum PredictionMode {
     Warmup,
     Accepted,
+    Propagated,
     Refresh,
     Fallback,
 }
@@ -344,6 +345,7 @@ impl PredictionMode {
         match self {
             Self::Warmup => "warmup",
             Self::Accepted => "accepted",
+            Self::Propagated => "propagated",
             Self::Refresh => "refresh",
             Self::Fallback => "fallback",
         }
@@ -2640,15 +2642,21 @@ pub fn eval_model_pbc_in_field(
     backend: PbcBackend,
     field_v_per_ang: [f64; 3],
 ) -> Result<ShellffPbcResult, ShellffError> {
-    eval_model_pbc_with_predictor(
+    eval_model_pbc_with_dynamics(
         model, pos_ang, cell_ang, pbc_opts, shell_opts, backend, field_v_per_ang, None,
     )
 }
 
-/// Optional periodic MD predictor with a residual-checked adaptive corrector.
+#[derive(Clone, Copy, Debug)]
+pub enum ChargeDynamics {
+    Predictor { tolerance: f64 },
+    Extended { tolerance: f64, kappa: f64 },
+}
+
+/// Optional periodic MD predictor or guarded extended dynamics.
 /// Strict PCG is used during startup, on rejected predictions and for refreshes.
 #[allow(clippy::too_many_arguments)]
-pub fn eval_model_pbc_with_predictor(
+pub fn eval_model_pbc_with_dynamics(
     model: &ShellffModel,
     pos_ang: &[[f64; 3]],
     cell_ang: &[[f64; 3]; 3],
@@ -2656,17 +2664,36 @@ pub fn eval_model_pbc_with_predictor(
     shell_opts: ShellOptions,
     backend: PbcBackend,
     field_v_per_ang: [f64; 3],
-    charge_predict_tol: Option<f64>,
+    dynamics: Option<ChargeDynamics>,
 ) -> Result<ShellffPbcResult, ShellffError> {
-    if let Some(tol) = charge_predict_tol {
+    let (residual_limit, xl) = match dynamics {
+        None => (None, None),
+        Some(ChargeDynamics::Predictor { tolerance }) => (Some(tolerance), None),
+        Some(ChargeDynamics::Extended { tolerance, kappa }) => {
+            if !(0.0 < kappa && kappa < 4.0) {
+                return Err(ShellffError::InvalidInput("xl_kappa must be in (0, 4)".into()));
+            }
+            let context = super::xl::Context {
+                cell: *cell_ang,
+                field: field_v_per_ang,
+                kappa,
+                dipoles: shell_opts.dipoles,
+                backend,
+                options: pbc_opts,
+            };
+            (Some(tolerance), Some(context))
+        }
+    };
+    if let Some(tol) = residual_limit {
+        let name = if xl.is_some() { "xl_charge_tol" } else { "charge_predict_tol" };
         if !(shell_opts.pcg_tol > 0.0 && shell_opts.pcg_tol <= tol && tol < 1.0) {
             return Err(ShellffError::InvalidInput(
-                "charge_predict_tol must satisfy 0 < pcg_tol <= charge_predict_tol < 1".into(),
+                format!("{name} must satisfy 0 < pcg_tol <= {name} < 1"),
             ));
         }
         if shell_opts.tcg_steps != 0 {
             return Err(ShellffError::InvalidInput(
-                "charge_predict_tol cannot be combined with tcg_steps".into(),
+                format!("{name} cannot be combined with tcg_steps"),
             ));
         }
     }
@@ -2783,30 +2810,38 @@ pub fn eval_model_pbc_with_predictor(
         }
     };
 
-    let mut inv_diag = vec![0.0; ne + nd];
-    for (b, pe) in pbc_edges.iter().enumerate() {
-        let j_approx = shielded_coulomb(sys, opts, pe.edge.i, pe.edge.j, pe.r).0;
-        let d_val = 1.0 + pe.edge.sigma * (sys.eta[pe.edge.i] + sys.eta[pe.edge.j] - 2.0 * j_approx);
-        inv_diag[b] = 1.0 / d_val.max(0.1);
-    }
-    for k in 0..nd {
-        inv_diag[ne + k] = sys.alpha[k / 3];
-    }
-
+    // An XL state is advanced exactly once per successful force evaluation.
+    // Unlike an ordinary warm start it cannot be shared between trajectories.
+    let mut xl_slot = if xl.is_some() {
+        Some(model.warm.try_lock().map_err(|_| {
+            ShellffError::InvalidInput("use one model per extended MD trajectory".into())
+        })?)
+    } else {
+        None
+    };
     let mut x = vec![0.0; ne + nd];
     let mut mode = PredictionMode::Warmup;
-    if charge_predict_tol.is_some() {
+    let seed_atomic = |prev: &super::ssqe::AtomicGuess, x: &mut [f64]| {
+        // Reconstruct transfers on the current contacts and periodic images.
+        for (b, pe) in pbc_edges.iter().enumerate() {
+            let e = &pe.edge;
+            x[b] = -root[b] * (prev.potential[e.i] - prev.potential[e.j] + e.bias);
+        }
+        for (k, slot) in x[ne..].iter_mut().enumerate() {
+            *slot = prev.mu[k / 3][k % 3];
+        }
+    };
+    if let Some(context) = xl {
+        if let Some(prev) = xl_slot.as_ref().and_then(|slot| slot.xl.as_ref())
+            .and_then(|history| history.candidate(context))
+        {
+            seed_atomic(prev, &mut x);
+            mode = PredictionMode::Propagated;
+        }
+    } else if residual_limit.is_some() {
         if let Ok(guard) = model.warm.try_lock() {
             if let Some(prev) = guard.predict_atomic(n, opts.warm_start_order.clamp(1, 6)) {
-                // Reconstruct u = p/sqrt(sigma) on today's edges, including
-                // newly formed contacts and each distinct periodic image.
-                for (b, pe) in pbc_edges.iter().enumerate() {
-                    let e = &pe.edge;
-                    x[b] = -root[b] * (prev.potential[e.i] - prev.potential[e.j] + e.bias);
-                }
-                for (k, slot) in x[ne..].iter_mut().enumerate() {
-                    *slot = prev.mu[k / 3][k % 3];
-                }
+                seed_atomic(&prev, &mut x);
                 mode = if guard.predicted_steps >= 15 {
                     PredictionMode::Refresh
                 } else {
@@ -2850,6 +2885,24 @@ pub fn eval_model_pbc_with_predictor(
             }
         }
     }
+
+    let preconditioner = || {
+        let mut inv_diag = vec![0.0; ne + nd];
+        for (b, pe) in pbc_edges.iter().enumerate() {
+            let j_approx = shielded_coulomb(sys, opts, pe.edge.i, pe.edge.j, pe.r).0;
+            let d_val = 1.0 + pe.edge.sigma * (sys.eta[pe.edge.i] + sys.eta[pe.edge.j] - 2.0 * j_approx);
+            inv_diag[b] = 1.0 / d_val.max(0.1);
+        }
+        for k in 0..nd {
+            inv_diag[ne + k] = sys.alpha[k / 3];
+        }
+        inv_diag
+    };
+    let mut inv_diag = if mode == PredictionMode::Propagated {
+        Vec::new()
+    } else {
+        preconditioner()
+    };
 
     let (pairs, phi_core, e_core, phi_q, phi_mu_perm, mut field_mu_perm) = match &mut recip {
         Electrostatics::Cpu(table) => {
@@ -2983,7 +3036,7 @@ pub fn eval_model_pbc_with_predictor(
     } else {
         opts.pcg_max_iter.max(500)
     };
-    let solve_cpu = |recip: &RecipBackend, x: &mut [f64], max_it: usize, tol: f64| {
+    let solve_cpu = |recip: &RecipBackend, x: &mut [f64], inv_diag: &[f64], max_it: usize, tol: f64| {
         let mut q_tmp = vec![0.0; n];
         let mut w_tmp = vec![0.0; n];
         pcg(
@@ -3005,7 +3058,7 @@ pub fn eval_model_pbc_with_predictor(
                     out_u[b] = u[b] + root[b] * (w_tmp[pe.edge.i] - w_tmp[pe.edge.j]);
                 }
             },
-            &inv_diag,
+            inv_diag,
             &rhs,
             x,
             tol,
@@ -3016,12 +3069,20 @@ pub fn eval_model_pbc_with_predictor(
     let (q, mu_flat, mut v, out_mu, prediction) = loop {
         // A rejected prediction retries once with the original tolerance
         // and iteration limit, starting from the corrected state.
-        let (corrector, max_it, tol) = match (mode, charge_predict_tol) {
+        let (corrector, max_it, tol) = match (mode, residual_limit) {
+            (PredictionMode::Propagated, Some(tol)) => (false, 0, tol),
             (PredictionMode::Accepted, Some(tol)) => (true, 6, tol),
             _ => (false, max_it, opts.pcg_tol),
         };
         let (outcome, stationary) = match &recip {
-            Electrostatics::Cpu(table) => (solve_cpu(table, &mut x, max_it, tol), Stationary::Evaluate(table)),
+            Electrostatics::Cpu(table) => {
+                let result = if max_it == 0 {
+                    super::linalg::PcgOutcome { iterations: 0, converged: false }
+                } else {
+                    solve_cpu(table, &mut x, &inv_diag, max_it, tol)
+                };
+                (result, Stationary::Evaluate(table))
+            }
             #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
             Electrostatics::Cuda(ewald) => {
                 use super::pbc_cuda_solve::{self, Operator, Solve, SplitEdge};
@@ -3071,7 +3132,7 @@ pub fn eval_model_pbc_with_predictor(
                 (outcome, Stationary::Computed(stationary.potential, stationary.dipoles))
             }
         };
-        if !outcome.converged && !corrector && opts.tcg_steps == 0 {
+        if !outcome.converged && !corrector && max_it > 0 && opts.tcg_steps == 0 {
             return Err(ShellffError::SingularSystem(
                 "periodic Ewald PCG solver did not converge (non-positive-definite Hessian or iteration cap hit)".into(),
             ));
@@ -3101,7 +3162,7 @@ pub fn eval_model_pbc_with_predictor(
         };
 
         iterations += outcome.iterations;
-        let prediction = if let Some(tol) = charge_predict_tol {
+        let prediction = if let Some(tol) = residual_limit {
             // Check both blocks of Hx-b. The returned fields already include
             // q_formal, so only permanent and external fields remain to subtract.
             let mut r2 = 0.0;
@@ -3117,7 +3178,12 @@ pub fn eval_model_pbc_with_predictor(
             let b2 = rhs.iter().map(|v| v * v).sum::<f64>();
             let relative_residual = if b2 == 0.0 { r2.sqrt() } else { (r2 / b2).sqrt() };
             let breakdown = !outcome.converged && outcome.iterations < max_it;
-            if corrector && (breakdown || !relative_residual.is_finite() || relative_residual > tol) {
+            if (corrector || mode == PredictionMode::Propagated)
+                && (breakdown || !relative_residual.is_finite() || relative_residual > tol)
+            {
+                if mode == PredictionMode::Propagated {
+                    inv_diag = preconditioner();
+                }
                 if breakdown || !relative_residual.is_finite() {
                     x.fill(0.0);
                 }
@@ -3126,7 +3192,7 @@ pub fn eval_model_pbc_with_predictor(
             }
             if !relative_residual.is_finite() || relative_residual > tol {
                 return Err(ShellffError::SingularSystem(
-                    "periodic charge residual exceeds charge_predict_tol after full PCG".into(),
+                    "periodic charge residual exceeds the requested limit after full PCG".into(),
                 ));
             }
             Some(ChargePrediction { mode, relative_residual })
@@ -3154,7 +3220,8 @@ pub fn eval_model_pbc_with_predictor(
         }
     }
 
-    let mut g_edge = Vec::with_capacity(ne);
+    let propagated = mode == PredictionMode::Propagated;
+    let mut sigma_deriv = Vec::with_capacity(ne);
     let mut p_edge = Vec::with_capacity(ne);
     let mut inter_edges = 0usize;
     let mut ct_sign_violations = 0usize;
@@ -3177,8 +3244,15 @@ pub fn eval_model_pbc_with_predictor(
                 ct_sign_violations += 1;
             }
         }
-        g_edge.push(gi);
-        p_edge.push(pi_val);
+        // At fixed auxiliary a, p = -sigma * h with h = a_i-a_j+bias.
+        // Include dp/dR in the derivative of the nonstationary functional.
+        if propagated {
+            sigma_deriv.push(gi * (0.5 * gi - drive));
+            p_edge.push(-e.sigma * drive);
+        } else {
+            sigma_deriv.push(-0.5 * gi * gi);
+            p_edge.push(pi_val);
+        }
     }
 
     let mu_ind: Vec<[f64; 3]> = (0..n)
@@ -3388,8 +3462,12 @@ pub fn eval_model_pbc_with_predictor(
             }
         }
         for (b, pe) in pbc_edges.iter().enumerate() {
-            let split = root[b] * x[b];
+            let actual = root[b] * x[b];
+            let split = if propagated { p_edge[b] } else { actual };
             for a in 0..3 {
+                let correction = (split - actual) * field[a];
+                grad[pe.edge.i][a] -= correction;
+                grad[pe.edge.j][a] += correction;
                 charge_moment[a] += split * pe.d[a];
             }
         }
@@ -3414,12 +3492,12 @@ pub fn eval_model_pbc_with_predictor(
     }
 
     // 3. Edge dsigma & dbias gradients + virial
-    for ((pe, &gb), &pb) in pbc_edges.iter().zip(&g_edge).zip(&p_edge) {
+    for ((pe, &ds), &pb) in pbc_edges.iter().zip(&sigma_deriv).zip(&p_edge) {
         let e = &pe.edge;
         if e.dsigma == 0.0 && e.dbias == 0.0 {
             continue;
         }
-        let scale = (-0.5 * gb * gb * e.dsigma + pb * e.dbias) / pe.r;
+        let scale = (ds * e.dsigma + pb * e.dbias) / pe.r;
         let gd = [scale * pe.d[0], scale * pe.d[1], scale * pe.d[2]];
         for ax in 0..3 {
             grad[e.i][ax] += gd[ax];
@@ -3434,8 +3512,7 @@ pub fn eval_model_pbc_with_predictor(
 
     // 4. Sigma-hole CT angular + radial gradients + virial
     for sg in &sigma_grads {
-        let gb = g_edge[sg.edge_idx];
-        let coeff = -0.5 * gb * gb;
+        let coeff = sigma_deriv[sg.edge_idx];
         let c3 = sg.cpsi * sg.cpsi * sg.cpsi;
         let c4 = c3 * sg.cpsi;
         let rad = coeff * sg.dt_dr * c4;
@@ -3581,8 +3658,25 @@ pub fn eval_model_pbc_with_predictor(
     }
 
     let force_scale = -HARTREE_TO_EV * ANGSTROM_TO_BOHR;
-    // Publish the next ASPC guess only after all force components succeeded.
-    if let Ok(mut slot) = model.warm.try_lock() {
+    // Publish the next state only after all force components succeeded.
+    if let (Some(context), Some(slot)) = (xl, xl_slot.as_mut()) {
+        if slot.xl.is_none() {
+            slot.clear();
+        }
+        let history = slot.xl.get_or_insert_with(|| super::xl::History::new(context));
+        let mut mu_gradient = out_mu;
+        for (k, value) in mu_gradient.iter_mut().enumerate() {
+            let perm = if has_mp { field_mu_perm[k] } else { 0.0 };
+            *value -= perm + field[k % 3];
+        }
+        history.commit(
+            context,
+            mode == PredictionMode::Fallback,
+            super::ssqe::AtomicGuess { potential: v, mu: mu_ind },
+            &sys.alpha,
+            &mu_gradient,
+        );
+    } else if let Ok(mut slot) = model.warm.try_lock() {
         if let Some(info) = prediction {
             slot.push_atomic(
                 super::ssqe::AtomicGuess { potential: v, mu: mu_ind },

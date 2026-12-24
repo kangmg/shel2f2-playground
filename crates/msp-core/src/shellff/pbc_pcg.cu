@@ -130,7 +130,7 @@ int prepare_fft(DeviceMesh& w, const int* d) {
 }
 
 int allocate(Work& w, const SolveInput& v, int n, const double* guess) {
-    const std::size_t a = v.atoms, p = v.real_pairs, e = v.edges;
+    const std::size_t a = v.atoms, p = v.max_steps ? v.real_pairs : 0, e = v.edges;
     const auto bytes = e * sizeof(SplitEdge) +
         (a + 1) * 2 * sizeof(int) + p * 2 * (sizeof(Radial) + sizeof(Polar)) +
         (a * (v.corrector ? 8 : 4) + n * std::size_t(7)) * sizeof(double) +
@@ -163,6 +163,12 @@ int allocate(Work& w, const SolveInput& v, int n, const double* guess) {
     w.dots = w.slice<Dots>(1);
     w.state = w.slice<PcgState>(1);
 
+    CUDA_OK(w.upload(w.edges, v.split, e));
+    CUDA_OK(w.upload(w.diag_q, v.diag_q, a));
+    if (v.dipoles) CUDA_OK(w.upload(w.diag_mu, v.diag_mu, a));
+    CUDA_OK(w.upload(w.x, guess, n));
+    if (!v.max_steps) return 0;
+
     std::size_t scan_bytes = 0, dot_bytes = 0;
     DotIterator terms(cub::CountingInputIterator<int>(0), DotTerms{w.r, w.r, w.z});
     CUDA_OK(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, w.degree, w.offsets, a + 1, w.stream));
@@ -170,12 +176,8 @@ int allocate(Work& w, const SolveInput& v, int n, const double* guess) {
     const auto cub_bytes = scan_bytes > dot_bytes ? scan_bytes : dot_bytes;
     if (int rc = reserve(w.cub_storage, w.cub_bytes, cub_bytes ? cub_bytes : 1)) return rc;
 
-    CUDA_OK(w.upload(w.edges, v.split, e));
-    CUDA_OK(w.upload(w.diag_q, v.diag_q, a));
-    if (v.dipoles) CUDA_OK(w.upload(w.diag_mu, v.diag_mu, a));
     CUDA_OK(w.upload(w.b, v.rhs, n));
     CUDA_OK(w.upload(w.inv_diag, v.inv_diag, n));
-    CUDA_OK(w.upload(w.x, guess, n));
 
     CUDA_OK(cudaMemsetAsync(w.degree, 0, (a + 1) * sizeof(int), w.stream));
     if (p) count_rows<<<blocks(v.real_pairs), threads, 0, w.stream>>>(w.pairs, v.real_pairs, w.degree);
@@ -189,8 +191,15 @@ int allocate(Work& w, const SolveInput& v, int n, const double* guess) {
 int apply_atoms(Work& w, const SolveInput& v, const double* mu, int nr, int nf) {
     double* out_mu = w.h + v.edges;
     const int atom_blocks = warp_blocks(v.atoms);
-    real_matvec<<<atom_blocks, threads, 0, w.stream>>>(w.radial, w.polar, w.offsets,
-        w.diag_q, w.diag_mu, w.q, mu, v.atoms, v.dipoles, w.potential, out_mu);
+    if (v.max_steps == 0) {
+        field_diagonal<<<blocks(v.atoms), threads, 0, w.stream>>>(
+            w.diag_q, w.diag_mu, w.q, mu, v.atoms, v.dipoles, w.potential, out_mu);
+        if (v.real_pairs) field_pairs<<<blocks(v.real_pairs), threads, 0, w.stream>>>(
+            w.pairs, v.real_pairs, w.q, mu, v.dipoles, w.potential, out_mu);
+    } else {
+        real_matvec<<<atom_blocks, threads, 0, w.stream>>>(w.radial, w.polar, w.offsets,
+            w.diag_q, w.diag_mu, w.q, mu, v.atoms, v.dipoles, w.potential, out_mu);
+    }
     CUDA_OK(cudaMemsetAsync(w.grid, 0, nr * sizeof(double), w.stream));
     if (w.mesh.order == 4) {
         spread_mesh<4><<<atom_blocks, threads, 0, w.stream>>>(w.splines, w.q, mu, w.mesh, v.atoms, v.dipoles, w.grid);
@@ -233,13 +242,18 @@ int prepare_direction(Work& w, int n, double target, int max_steps) {
 
 int solve(const SolveInput& v, double* x, SolveOutput& out, double* potential, double* out_mu) {
     const int n = v.edges + (v.dipoles ? 3 * v.atoms : 0);
+    // An extended-dynamics frame only needs the fields at the supplied state.
+    // Keep its input intact even for a vanishing right-hand side.
+    const bool fields_only = v.max_steps == 0;
     double b2 = 0.0;
-    for (int i = 0; i < n; ++i) b2 += v.rhs[i] * v.rhs[i];
+    if (!fields_only) {
+        for (int i = 0; i < n; ++i) b2 += v.rhs[i] * v.rhs[i];
+    }
     if (v.atoms == 0) {
         out = {0, 1};
         return 0;
     }
-    if (b2 == 0.0) {
+    if (!fields_only && b2 == 0.0) {
         for (int i = 0; i < n; ++i) x[i] = 0.0;
         if (v.corrector) {
             for (int i = 0; i < v.atoms; ++i) potential[i] = 0.0;
@@ -266,7 +280,7 @@ int solve(const SolveInput& v, double* x, SolveOutput& out, double* potential, d
     // Complete transfers before Rust releases its slices, including on errors.
     const StreamGuard guard{w.stream};
     if (int rc = allocate(w, v, n, x)) return rc;
-    out = {0, 1};
+    out = {0, int(!fields_only)};
     if (b2 != 0.0) {
         if (int rc = apply(w, v, w.x, nr, nf)) return rc;
         if (v.corrector) {
@@ -302,7 +316,7 @@ int solve(const SolveInput& v, double* x, SolveOutput& out, double* potential, d
         if (v.edges) spread_split<<<blocks(v.edges), threads, 0, w.stream>>>(w.edges, w.x, v.edges, w.q);
         if (int rc = apply_atoms(w, v, w.x + v.edges, nr, nf)) return rc;
     }
-    if (n) CUDA_OK(cudaMemcpyAsync(x, w.x, n * sizeof(double), cudaMemcpyDeviceToHost, w.stream));
+    if (n && !fields_only) CUDA_OK(cudaMemcpyAsync(x, w.x, n * sizeof(double), cudaMemcpyDeviceToHost, w.stream));
     CUDA_OK(cudaMemcpyAsync(potential, v.corrector ? w.saved_phi : w.potential, v.atoms * sizeof(double), cudaMemcpyDeviceToHost, w.stream));
     if (v.dipoles) CUDA_OK(cudaMemcpyAsync(out_mu, v.corrector ? w.saved_mu : w.h + v.edges, 3 * v.atoms * sizeof(double), cudaMemcpyDeviceToHost, w.stream));
     CUDA_OK(cudaStreamSynchronize(w.stream));

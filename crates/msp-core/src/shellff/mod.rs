@@ -28,6 +28,7 @@ mod pbc_cuda_solve;
 pub mod provisional;
 pub mod reference;
 mod spme;
+mod xl;
 pub mod ssqe;
 pub mod topo;
 pub mod topology;

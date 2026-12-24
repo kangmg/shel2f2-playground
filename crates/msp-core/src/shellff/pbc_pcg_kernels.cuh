@@ -79,6 +79,47 @@ __global__ void gather_split(
     }
 }
 
+// A propagated state needs just one real-space pass. Start with the
+// diagonal and use the Ewald pair table directly, without building CSR.
+__global__ void field_diagonal(
+    const double* diag_q, const double* diag_mu, const double* q, const double* mu,
+    int atoms, bool dipoles, double* phi, double* out_mu
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= atoms) return;
+    phi[i] = diag_q[i] * q[i];
+    if (dipoles) {
+        for (int k = 0; k < 3; ++k) out_mu[3*i+k] = diag_mu[i] * mu[3*i+k];
+    }
+}
+
+__global__ void field_pairs(
+    const RealPair* pairs, int count, const double* q, const double* mu,
+    bool dipoles, double* phi, double* out_mu
+) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= count) return;
+    const auto& pair = pairs[k];
+    const int i = pair.i, j = pair.j;
+    const double qi = q[i], qj = q[j];
+    double left = pair.coul * qj, right = pair.coul * qi;
+    if (dipoles) {
+        const double* mi = mu + 3*i;
+        const double* mj = mu + 3*j;
+        const double di = ewald_dot(mi, pair.d), dj = ewald_dot(mj, pair.d);
+        // For a self image, the two even terms add and the odd terms cancel.
+        const double t = i == j ? 0.0 : pair.t3_pol;
+        left += t * dj;
+        right -= t * di;
+        for (int a = 0; a < 3; ++a) {
+            atomicAdd(out_mu + 3*i+a, pair.t3_mm * mj[a] - (pair.t5_mm * dj + t * qj) * pair.d[a]);
+            atomicAdd(out_mu + 3*j+a, pair.t3_mm * mi[a] - (pair.t5_mm * di - t * qi) * pair.d[a]);
+        }
+    }
+    atomicAdd(phi + i, left);
+    atomicAdd(phi + j, right);
+}
+
 __global__ void real_matvec(
     const Radial* radial, const Polar* polar, const int* offsets,
     const double* diag_q, const double* diag_mu, const double* q, const double* mu,

@@ -117,7 +117,8 @@ pub(super) fn solve(
         || (dipoles && diag_mu.len() != diag_q.len())
         || formal.len() != diag_q.len()
         || x.len() != edges.len() + dipole_size
-        || solve.inv_diag.len() != x.len()
+        || (solve.max_steps != 0 && solve.inv_diag.len() != x.len())
+        || (solve.max_steps == 0 && solve.corrector)
         || solve.rhs.len() != x.len()
     {
         return Err(ShellffError::InvalidInput(

@@ -221,6 +221,7 @@ pub(crate) struct AspcHistory {
     // dipoles. No contact indices or periodic image matching are required.
     atomic: std::collections::VecDeque<AtomicGuess>,
     pub(super) predicted_steps: usize,
+    pub(super) xl: Option<super::xl::History>,
 }
 
 #[derive(Clone, Debug)]
@@ -242,12 +243,14 @@ fn extrapolation_coefficients(k: usize) -> &'static [f64] {
 
 impl AspcHistory {
     pub(crate) fn clear(&mut self) {
+        self.xl = None;
         self.frames.clear();
         self.atomic.clear();
         self.predicted_steps = 0;
     }
 
     pub(super) fn push_atomic(&mut self, guess: AtomicGuess, accepted: bool) {
+        self.xl = None;
         self.frames.clear();
         self.predicted_steps = if accepted { self.predicted_steps + 1 } else { 0 };
         self.atomic.push_front(guess);
@@ -277,6 +280,7 @@ impl AspcHistory {
     }
 
     pub(crate) fn push(&mut self, guess: WarmGuess) {
+        self.xl = None;
         self.atomic.clear();
         self.predicted_steps = 0;
         if self.frames.front().is_some_and(|f| f.n_atoms != guess.n_atoms) {

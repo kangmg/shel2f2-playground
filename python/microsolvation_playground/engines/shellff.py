@@ -277,7 +277,7 @@ class ShellffEngine(Engine):
         )
 
     def reset_warm_start(self) -> None:
-        """Clear cached ASPC/PCG warm-start history (call between independent trajectories)."""
+        """Clear PCG and auxiliary dynamics history between independent trajectories."""
         if getattr(self, "model", None) is not None and hasattr(self.model, "reset_warm_start"):
             self.model.reset_warm_start()
 
@@ -348,9 +348,11 @@ class ShellffCalculator(_ASECalculator):
         self._atoms_ref = None
 
     def reset_warm_start(self) -> None:
-        """Clear cached ASPC/PCG warm-start history."""
+        """Clear solver history and invalidate any cached extended-dynamics frame."""
         if self._engine is not None:
             self._engine.reset_warm_start()
+        if self._eval_kwargs.get("xl_charge_tol") is not None:
+            self.results.clear()
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=_ase_all_changes):
         import weakref

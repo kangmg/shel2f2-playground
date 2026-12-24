@@ -455,6 +455,30 @@ impl PyShellffModel {
         self.inner.atom_types.clone()
     }
 
+    /// Drift and inner force updates between two full ShellFF half kicks.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn _respa_inner<'py>(
+        &self,
+        py: Python<'py>,
+        pos: PyArrayLike2<'py, f64, AllowTypeChange>,
+        momenta: PyArrayLike2<'py, f64, AllowTypeChange>,
+        masses: Vec<f64>,
+        cell: &Bound<'py, PyAny>,
+        timestep: f64,
+        steps: usize,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
+        let mut pos = points(&pos, Some(self.z.len()), "pos")?;
+        let mut momenta = points(&momenta, Some(self.z.len()), "momenta")?;
+        let cell = parse_cell(Some(cell))?.ok_or_else(|| verr("r-RESPA requires a cell"))?;
+        let model = &self.inner;
+        py.allow_threads(|| {
+            crate::shellff::respa::inner_steps(
+                model, &mut pos, &mut momenta, &masses, cell, timestep, steps,
+            )
+        }).map_err(verr)?;
+        Ok((rows(py, &pos)?, rows(py, &momenta)?))
+    }
+
     /// Energy (eV), forces (eV/A), charges (e), induced dipoles (e A), total dipole
     /// `sum q r + sum mu` (e A), `pcg_iters`, and energy terms (eV) at `pos` (A).
     /// When `cell` (3x3 lattice vectors in A, rows = a, b, c) is given, evaluates under 3D

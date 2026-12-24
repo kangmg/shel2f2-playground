@@ -19,6 +19,8 @@ pub mod linalg;
 pub mod pairwise;
 pub mod params;
 pub mod pbc;
+#[cfg(feature = "python")]
+pub(crate) mod respa;
 #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
 mod pbc_cuda;
 #[cfg(all(feature = "cuda-skip-miri", not(miri)))]

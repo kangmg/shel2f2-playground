@@ -401,6 +401,32 @@ fn parse_graph_reference(
     Ok((!g.is_empty()).then_some(g))
 }
 
+#[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+#[pyclass(module = "msp_core", name = "_WaterMD")]
+struct PyWaterMd(crate::shellff::water_md::Runner);
+
+#[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+#[pymethods]
+impl PyWaterMd {
+    fn advance<'py>(&mut self, py: Python<'py>, steps: u64) -> PyResult<Bound<'py, PyDict>> {
+        let md = &mut self.0;
+        py.allow_threads(|| md.advance(steps)).map_err(verr)?;
+        let d = PyDict::new_bound(py);
+        let frame = &md.frame;
+        d.set_item("positions", rows(py, &frame.iter().map(|a| a.r).collect::<Vec<_>>())?)?;
+        d.set_item("velocities", rows(py, &frame.iter().map(|a| a.v).collect::<Vec<_>>())?)?;
+        d.set_item("forces", rows(py, &frame.iter().map(|a| a.f).collect::<Vec<_>>())?)?;
+        d.set_item("charges", vec1(py, &frame.iter().map(|a| a.q).collect::<Vec<_>>()))?;
+        d.set_item("step", md.status.step)?;
+        d.set_item("charge_residual", md.status.last)?;
+        d.set_item("max_residual", md.status.maximum)?;
+        d.set_item("fallbacks", md.fallbacks)?;
+        d.set_item("propagated", md.propagated)?;
+        d.set_item("force_evaluations", md.force_evaluations)?;
+        Ok(d)
+    }
+}
+
 #[pymethods]
 impl PyShellffModel {
     #[new]
@@ -453,6 +479,29 @@ impl PyShellffModel {
     #[getter]
     fn atom_types(&self) -> Option<Vec<&'static str>> {
         self.inner.atom_types.clone()
+    }
+
+    #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+    #[allow(clippy::too_many_arguments)]
+    fn _water_md(
+        &self, py: Python<'_>, pos: PyArrayLike2<'_, f64, AllowTypeChange>,
+        velocities: PyArrayLike2<'_, f64, AllowTypeChange>, masses: Vec<f64>,
+        cell: &Bound<'_, PyAny>, dt: f64, field: [f64; 3], mixed: bool,
+        spacing: f64, pcg_tol: f64, tolerance: f64, xl: f64,
+        decay: f64, noise: f64, seed: u64, inner_steps: i32, water_predictor: bool,
+    ) -> PyResult<PyWaterMd> {
+        use crate::shellff::water_md::{Runner, Settings};
+        let pos = points(&pos, Some(self.z.len()), "positions")?;
+        let vel = points(&velocities, Some(self.z.len()), "velocities")?;
+        let cell = parse_cell(Some(cell))?.ok_or_else(|| verr("CUDA water MD requires a cell"))?;
+        let pbc = parse_pbc_options(None, None, None, Some("spme"), Some(spacing), Some(6))?;
+        let backend = if mixed { PbcBackend::CudaMixed } else { PbcBackend::Cuda };
+        let settings = Settings { cell, pbc, backend, field, dt, tolerance, xl, decay, noise, seed, inner_steps, water_predictor };
+        py.allow_threads(|| {
+            let mut model = self.inner.as_ref().clone();
+            model.options.pcg_tol = pcg_tol;
+            Runner::new(model, &self.z, pos, vel, masses, settings)
+        }).map(PyWaterMd).map_err(verr)
     }
 
     /// Drift and inner force updates between two full ShellFF half kicks.

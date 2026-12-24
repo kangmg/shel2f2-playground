@@ -14,7 +14,7 @@ struct Buffers {
     Buffer<unsigned char> scan;
     Buffer<RealPair> pairs;
     Buffer<EwaldSummary> summaries;
-    Buffer<double> charge;
+    Buffer<double> charge, trial, fields;
     Buffer<Vector> induced, total;
     Buffer<EwaldDerivatives> derivatives;
     Buffer<EwaldVirial> virial;
@@ -52,9 +52,10 @@ thread_local WorkPtr cached;
 int build(
     Work& w, const EwaldGeometry& geo, const MeshInput& mesh, const double* moduli,
     const EwaldAtom* atoms, int n,
-    const int* near_offsets, const NearPair* near, int near_count
+    const int* near_offsets, const NearPair* near, int near_count, const double* trial
 ) {
     w.n = n;
+    w.mesh.trial_fields = nullptr;
     w.polarize = geo.polarize;
     w.pair_count = 0;
     if (!n) return 0;
@@ -66,18 +67,13 @@ int build(
     if (int rc = b.near_offsets.reserve(n + 1)) return rc;
     if (int rc = b.near.reserve(near_count)) return rc;
     if (int rc = b.invalid.reserve(1)) return rc;
-    if (int rc = b.counts.reserve(n + 1)) return rc;
-    if (int rc = b.starts.reserve(n + 1)) return rc;
-    if (int rc = b.thread_counts.reserve(std::size_t(n) * ewald_threads)) return rc;
     if (int rc = b.summaries.reserve(n)) return rc;
-    std::size_t scan_size = 0;
-    CUDA_OK(cub::DeviceScan::ExclusiveSum(nullptr, scan_size, b.counts.data, b.starts.data, n + 1, stream));
-    if (int rc = b.scan.reserve(scan_size ? scan_size : 1)) return rc;
-
     const auto* dims = mesh.shape.dims;
     const int moduli_count = dims[0] + dims[1] + dims[2];
-    if (int rc = w.mesh.moduli.reserve(moduli_count)) return rc;
-    CUDA_OK(w.mesh.moduli.upload(moduli, moduli_count, stream));
+    if (!w.mesh.same_influence(mesh)) {
+        if (int rc = w.mesh.moduli.reserve(moduli_count)) return rc;
+        CUDA_OK(w.mesh.moduli.upload(moduli, moduli_count, stream));
+    }
     CUDA_OK(b.atoms.upload(atoms, n, stream));
     CandidateRows candidates{};
     if (geo.v3 || !geo.polarize) {
@@ -86,6 +82,38 @@ int build(
     CUDA_OK(b.near_offsets.upload(near_offsets, n + 1, stream));
     CUDA_OK(b.near.upload(near, near_count, stream));
     CUDA_OK(cudaMemsetAsync(b.invalid.data, 0, sizeof(int), stream));
+    w.mesh.stream = stream;
+    if (trial) {
+        // q, induced dipoles and total dipoles are known before evaluating an
+        // XL candidate. No pair count readback, global pair table or CSR pass.
+        if (int rc = b.trial.reserve(7*n)) return rc;
+        if (int rc = b.fields.reserve(4*n)) return rc;
+        if (int rc = b.derivatives.reserve(n)) return rc;
+        if (int rc = b.virial.reserve(1)) return rc;
+        CUDA_OK(b.trial.upload(trial, 7*n, stream));
+        CUDA_OK(cudaMemsetAsync(b.fields.data, 0, 4*n*sizeof(double), stream));
+        CUDA_OK(cudaMemsetAsync(b.derivatives.data, 0, n*sizeof(EwaldDerivatives), stream));
+        CUDA_OK(cudaMemsetAsync(b.virial.data, 0, sizeof(EwaldVirial), stream));
+        CUDA_OK(cudaMemsetAsync(b.summaries.data, 0, n*sizeof(EwaldSummary), stream));
+        Trial state{b.atoms.data, b.trial.data, reinterpret_cast<const Vector*>(b.trial.data + n),
+                    reinterpret_cast<const Vector*>(b.trial.data + 4*n), b.fields.data,
+                    b.fields.data + n, b.derivatives.data, b.virial.data};
+        prepare_pairs<true, true><<<n, ewald_threads, 0, stream>>>(
+            b.atoms.data, geo, n, b.near_offsets.data, b.near.data, nullptr,
+            nullptr, nullptr, nullptr, b.summaries.data, b.invalid.data, candidates, state);
+        CUDA_OK(cudaGetLastError());
+        w.mesh.trial_fields = b.fields.data;
+        if (int rc = w.mesh.prepare(mesh, b.atoms.data, n, b.summaries.data)) return rc;
+        return w.mesh.gradients(b.atoms.data, n, state.q, state.total, true,
+                                state.derivatives, state.virial);
+    }
+    if (int rc = b.counts.reserve(n + 1)) return rc;
+    if (int rc = b.starts.reserve(n + 1)) return rc;
+    if (int rc = b.thread_counts.reserve(std::size_t(n) * ewald_threads)) return rc;
+    std::size_t scan_size = 0;
+    CUDA_OK(cub::DeviceScan::ExclusiveSum(nullptr, scan_size, b.counts.data, b.starts.data, n + 1, stream));
+    if (int rc = b.scan.reserve(scan_size ? scan_size : 1)) return rc;
+
     CUDA_OK(cudaMemsetAsync(b.counts.data + n, 0, sizeof(int64_t), stream));
     prepare_pairs<false><<<n, ewald_threads, 0, stream>>>(
         b.atoms.data, geo, n, b.near_offsets.data, b.near.data, b.counts.data,
@@ -109,7 +137,6 @@ int build(
         b.atoms.data, geo, n, b.near_offsets.data, b.near.data, nullptr,
         b.thread_counts.data, b.starts.data, b.pairs.data, b.summaries.data, nullptr, candidates);
     CUDA_OK(cudaGetLastError());
-    w.mesh.stream = stream;
     // All borrowed inputs completed at the pair-count fence. Leave the GPU
     // evaluating the fields while the host builds the split-charge graph.
     return w.mesh.prepare(mesh, b.atoms.data, n, b.summaries.data);
@@ -123,6 +150,12 @@ int differentiate(
     const auto stream = w.stream;
     const StreamGuard sync{stream};
     auto& b = w.buffers;
+    if (w.mesh.trial_fields) {
+        // A rejected trial is rebuilt through the ordinary solver before this call.
+        CUDA_OK(b.derivatives.download(derivatives, w.n, stream));
+        CUDA_OK(b.virial.download(virial, 1, stream));
+        return cudaStreamSynchronize(stream);
+    }
     if (int rc = b.charge.reserve(w.n)) return rc;
     if (int rc = b.derivatives.reserve(w.n)) return rc;
     if (int rc = b.virial.reserve(1)) return rc;
@@ -151,23 +184,32 @@ int differentiate(
 extern "C" int shellff_cuda_ewald_build(
     const EwaldGeometry* geo, const MeshInput* mesh, const double* moduli,
     const EwaldAtom* atoms, int n, const int* near_offsets,
-    const NearPair* near, int near_count, void** handle, int* count
+    const NearPair* near, int near_count, const double* trial, void** handle, int* count
 ) {
     int device;
     CUDA_OK(cudaGetDevice(&device));
     WorkPtr work = cached && cached->device == device ? std::move(cached) : WorkPtr(new (std::nothrow) Work(device));
     if (!work) return int(cudaErrorMemoryAllocation);
-    if (int rc = build(*work, *geo, *mesh, moduli, atoms, n, near_offsets, near, near_count)) return rc;
+    if (int rc = build(*work, *geo, *mesh, moduli, atoms, n, near_offsets, near, near_count, trial)) return rc;
     *count = work->pair_count;
     *handle = work.release();
     return 0;
 }
 
-extern "C" int shellff_cuda_ewald_finish(void* handle, EwaldSummary* summary) {
+extern "C" int shellff_cuda_ewald_finish(void* handle, EwaldSummary* summary, double* fields) {
     auto& w = *static_cast<Work*>(handle);
     if (!w.n) return 0;
+    int invalid = 0;
+    StreamGuard sync{w.stream};
     CUDA_OK(w.buffers.summaries.download(summary, w.n, w.stream));
-    return cudaStreamSynchronize(w.stream);
+    if (w.mesh.trial_fields) {
+        if (!fields) return cudaErrorInvalidValue;
+        CUDA_OK(w.buffers.fields.download(fields, 4*w.n, w.stream));
+        CUDA_OK(w.buffers.invalid.download(&invalid, 1, w.stream));
+    }
+    CUDA_OK(cudaStreamSynchronize(w.stream));
+    sync.stream = nullptr;
+    return invalid ? -1 : 0;
 }
 
 const DeviceMesh& shellff_cuda_ewald_mesh(const void* handle) {
@@ -189,3 +231,5 @@ extern "C" void shellff_cuda_ewald_release(void* handle) {
     WorkPtr job(static_cast<Work*>(handle));
     if (!job->stream || cudaStreamSynchronize(job->stream) == cudaSuccess) cached = std::move(job);
 }
+
+#include "water_md.cuh"

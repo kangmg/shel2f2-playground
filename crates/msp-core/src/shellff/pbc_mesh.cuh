@@ -81,9 +81,33 @@ struct HigherSpline {
     double m2[3][6], m3[3][6];
 };
 
+// Orthorhombic mixed water path. Each axis stores its linear grid offset
+// and the value and first three Cartesian derivatives at each knot.
+struct WaterSpline {
+    float4 coeff[3][6];
+    int offset[3][6];
+};
+
 // One stream and plan pair cover setup, every PCG iteration and both force passes.
 struct DeviceMesh {
     MeshInput input{};
+    bool influence_ready = false;
+    // The mesh influence depends on the lattice, damping and B-spline
+    // discretization. Reuse across positions and charge configurations.
+    bool same_influence(const MeshInput& next) const {
+        if (!influence_ready || input.shape.order != next.shape.order ||
+            input.prefactor != next.prefactor || input.inv_4k2 != next.inv_4k2) return false;
+        for (int a = 0; a < 3; ++a) {
+            if (input.shape.dims[a] != next.shape.dims[a]) return false;
+            for (int b = 0; b < 3; ++b)
+                if (input.recip[a][b] != next.recip[a][b]) return false;
+        }
+        return true;
+    }
+    // Optional packed [potential(n), dipole gradient(3n)] for an XL trial.
+    double* trial_fields = nullptr;
+    // Force-only XL uses the sum of formal-charge and permanent-dipole fields.
+    bool merge_reference = false;
     cudaStream_t stream = nullptr;
     cufftHandle forward = 0, inverse = 0;
     int fft_dims[3] = {};
@@ -92,6 +116,11 @@ struct DeviceMesh {
     Buffer<HigherSpline> higher;
     Buffer<double> moduli, influence, grid, quad_grid;
     Buffer<cufftDoubleComplex> frequency, quad_frequency;
+    Buffer<WaterSpline> water_splines;
+    Buffer<float> water_grid;
+    Buffer<cufftComplex> water_spectrum;
+    int water_forces(const MeshInput& mesh, const EwaldAtom* atoms, int n, const double* q,
+                     const Vector* total, EwaldSummary* output, EwaldDerivatives* deriv);
 
     ~DeviceMesh() {
         if (forward) cufftDestroy(forward);

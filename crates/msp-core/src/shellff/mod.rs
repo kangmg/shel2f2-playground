@@ -25,6 +25,8 @@ pub(crate) mod respa;
 mod pbc_cuda;
 #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
 mod pbc_cuda_ewald;
+#[cfg(all(feature = "python", feature = "cuda-skip-miri", not(miri)))]
+pub(crate) mod water_md;
 #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
 mod pbc_cuda_solve;
 pub mod provisional;

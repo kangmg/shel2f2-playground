@@ -21,8 +21,8 @@ pub(super) struct Context {
 #[derive(Clone, Debug)]
 pub(super) struct History {
     context: Context,
-    recent: VecDeque<AtomicGuess>,
-    next: Option<AtomicGuess>,
+    pub(super) recent: VecDeque<AtomicGuess>,
+    pub(super) next: Option<AtomicGuess>,
 }
 
 // Position Verlet. The half-step velocity in units of one MD step is y - previous.

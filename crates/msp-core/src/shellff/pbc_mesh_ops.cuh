@@ -27,16 +27,7 @@ __global__ void make_influence(MeshInput mesh, const double* moduli, int nf, dou
 }
 
 template <int P>
-__global__ void make_splines(
-    const EwaldAtom* atoms, int n, MeshShape mesh, Spline* splines, HigherSpline* high
-) {
-    const int axis = blockIdx.x * blockDim.x + threadIdx.x;
-    if (axis >= 3 * n) return;
-    const int i = axis / 3, a = axis % 3, dim = mesh.dims[a];
-    const double s = atoms[i].fractional[a];
-    const double u = (s - floor(s)) * dim;
-    const int base = int(floor(u));
-    const double w = u - base;
+__device__ __forceinline__ void spline_derivatives(double w, double (&m)[4][P]) {
     double weights[P] = {1.0};
     // Each lower order supplies the finite differences for one derivative.
     #pragma unroll
@@ -55,15 +46,35 @@ __global__ void make_splines(
             const double prev = j ? weights[j - 1] : 0.0;
             const double prev2 = j >= 2 ? weights[j - 2] : 0.0;
             const double prev3 = j >= 3 ? weights[j - 3] : 0.0;
-            if (order == P - 3) high[i].m3[a][j] = weights[j] - 3 * prev + 3 * prev2 - prev3;
-            if (order == P - 2) high[i].m2[a][j] = weights[j] - 2 * prev + prev2;
-            if (order == P - 1) splines[i].m1[a][j] = weights[j] - prev;
-            if (order == P) {
-                const int k = base - j;
-                splines[i].idx[a][j] = k < 0 ? k + dim : (k == dim ? 0 : k);
-                splines[i].m0[a][j] = weights[j];
-            }
+            if (order == P - 3) m[3][j] = weights[j] - 3 * prev + 3 * prev2 - prev3;
+            if (order == P - 2) m[2][j] = weights[j] - 2 * prev + prev2;
+            if (order == P - 1) m[1][j] = weights[j] - prev;
+            if (order == P) m[0][j] = weights[j];
         }
+    }
+}
+
+template <int P>
+__global__ void make_splines(
+    const EwaldAtom* atoms, int n, MeshShape mesh, Spline* splines, HigherSpline* high
+) {
+    const int axis = blockIdx.x * blockDim.x + threadIdx.x;
+    if (axis >= 3 * n) return;
+    const int i = axis / 3, a = axis % 3, dim = mesh.dims[a];
+    const double s = atoms[i].fractional[a];
+    const double u = (s - floor(s)) * dim;
+    const int base = int(floor(u));
+    const double w = u - base;
+    double m[4][P];
+    spline_derivatives<P>(w, m);
+    #pragma unroll
+    for (int j = 0; j < P; ++j) {
+        const int k = base - j;
+        splines[i].idx[a][j] = k < 0 ? k + dim : (k == dim ? 0 : k);
+        splines[i].m0[a][j] = m[0][j];
+        splines[i].m1[a][j] = m[1][j];
+        high[i].m2[a][j] = m[2][j];
+        high[i].m3[a][j] = m[3][j];
     }
 }
 
@@ -107,7 +118,7 @@ struct Stencil {
     }
 };
 
-enum class Source { permanent, quadrupole, formal };
+enum class Source { permanent, quadrupole, formal, reference };
 
 template <int P, Source Kind>
 __global__ void spread_source(
@@ -118,8 +129,8 @@ __global__ void spread_source(
     if (i >= n) return;
     const auto& atom = atoms[i];
     double mu[3], q[3][3];
-    if constexpr (Kind == Source::permanent) {
-        if (!atom.has_mu) return;
+    if constexpr (Kind == Source::permanent || Kind == Source::reference) {
+        if (!atom.has_mu && (Kind != Source::reference || atom.formal == 0.0)) return;
         to_mesh(mesh, atom.permanent, mu);
     } else if constexpr (Kind == Source::quadrupole) {
         if (!atom.has_q) return;
@@ -134,6 +145,8 @@ __global__ void spread_source(
         else if constexpr (Kind == Source::formal) value = atom.formal * s.m[0] * s.m[1] * s.m[2];
         else value = mu[0] * s.d[0] * s.m[1] * s.m[2] + mu[1] * s.m[0] * s.d[1] * s.m[2]
                    + mu[2] * s.m[0] * s.m[1] * s.d[2];
+        if constexpr (Kind == Source::reference)
+            value += atom.formal * s.m[0] * s.m[1] * s.m[2];
         atomicAdd(grid + s.index, value);
     }
 }
@@ -141,7 +154,7 @@ __global__ void spread_source(
 template <int P, Source Kind>
 __global__ void gather_source(
     int n, const Spline* splines, const HigherSpline* high, MeshShape mesh,
-    const double* grid, EwaldSummary* out
+    const double* grid, EwaldSummary* out, double* trial_fields
 ) {
     const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (i >= n) return;
@@ -158,9 +171,17 @@ __global__ void gather_source(
     if constexpr (Kind != Source::quadrupole)
         for (double& v : gu) v = warp_sum(v);
     if (threadIdx.x % 32) return;
-    if constexpr (Kind == Source::permanent) {
+    if constexpr (Kind == Source::permanent || Kind == Source::reference) {
         out[i].dipole_phi += value;
-        for (int a = 0; a < 3; ++a) out[i].dipole_field[a] -= ewald_dot(mesh.k_hinv[a], gu);
+        // Subtract the same source from the trial field. Adding the
+        // reference back in response() leaves the total force grid and
+        // separately gives the formal-state residual normalization.
+        if (trial_fields) trial_fields[i] -= value;
+        for (int a = 0; a < 3; ++a) {
+            const double grad = ewald_dot(mesh.k_hinv[a], gu);
+            out[i].dipole_field[a] -= grad;
+            if (trial_fields) trial_fields[n + 3*i + a] -= grad;
+        }
     } else if constexpr (Kind == Source::formal) {
         out[i].formal_phi += value;
         for (int a = 0; a < 3; ++a) out[i].formal_gradient[a] += ewald_dot(mesh.k_hinv[a], gu);
@@ -178,13 +199,13 @@ int add_source(DeviceMesh& w, const EwaldAtom* atoms, int n, EwaldSummary* outpu
     FFT_OK(cufftExecD2Z(w.forward, grid, w.frequency.data));
     // Retain both the raw spectrum and the potential for the q-Q cross derivatives.
     if constexpr (Kind == Source::quadrupole) {
-        CUDA_OK(cudaMemcpyAsync(w.quad_frequency.data, w.frequency.data,
+        if (!w.merge_reference) CUDA_OK(cudaMemcpyAsync(w.quad_frequency.data, w.frequency.data,
             w.nf * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToDevice, stream));
     }
     apply_influence<<<blocks(w.nf), threads, 0, stream>>>(w.frequency.data, w.influence.data, w.nf);
     FFT_OK(cufftExecZ2D(w.inverse, w.frequency.data, grid));
     gather_source<P, Kind><<<warp_blocks(n), threads, 0, stream>>>(
-        n, w.splines.data, w.higher.data, w.input.shape, grid, output);
+        n, w.splines.data, w.higher.data, w.input.shape, grid, output, w.trial_fields);
     return cudaGetLastError();
 }
 
@@ -193,13 +214,15 @@ int prepare_sources(DeviceMesh& w, const EwaldAtom* atoms, int n, EwaldSummary* 
     make_splines<P><<<blocks(3*n), threads, 0, w.stream>>>(
         atoms, n, w.input.shape, w.splines.data, w.higher.data);
     CUDA_OK(cudaGetLastError());
-    if (w.input.has_mu) {
+    if (w.merge_reference) {
+        if (int rc = add_source<P, Source::reference>(w, atoms, n, output)) return rc;
+    } else if (w.input.has_mu) {
         if (int rc = add_source<P, Source::permanent>(w, atoms, n, output)) return rc;
     }
     if (w.input.has_quad) {
         if (int rc = add_source<P, Source::quadrupole>(w, atoms, n, output)) return rc;
     }
-    if (w.input.has_formal) return add_source<P, Source::formal>(w, atoms, n, output);
+    if (!w.merge_reference && w.input.has_formal) return add_source<P, Source::formal>(w, atoms, n, output);
     return 0;
 }
 
@@ -209,6 +232,7 @@ int DeviceMesh::prepare(
     const MeshInput& mesh, const EwaldAtom* atoms,
     int n, EwaldSummary* output
 ) {
+    const bool reuse = same_influence(mesh);
     input = mesh;
     const auto* d = input.shape.dims;
     nr = d[0] * d[1] * d[2];
@@ -221,10 +245,15 @@ int DeviceMesh::prepare(
     if (int rc = frequency.reserve(nf)) return rc;
     if (input.has_quad) {
         if (int rc = quad_grid.reserve(nr)) return rc;
-        if (int rc = quad_frequency.reserve(nf)) return rc;
+        if (!merge_reference) {
+            if (int rc = quad_frequency.reserve(nf)) return rc;
+        }
     }
-    make_influence<<<blocks(nf), threads, 0, stream>>>(input, moduli.data, nf, influence.data);
-    CUDA_OK(cudaGetLastError());
+    if (!reuse) {
+        make_influence<<<blocks(nf), threads, 0, stream>>>(input, moduli.data, nf, influence.data);
+        CUDA_OK(cudaGetLastError());
+        influence_ready = true;
+    }
     return mesh.shape.order == 4 ? prepare_sources<4>(*this, atoms, n, output)
                                  : prepare_sources<6>(*this, atoms, n, output);
 }
@@ -237,11 +266,13 @@ template <int P, bool Cross>
 __global__ void gather_force(
     const EwaldAtom* atoms, int n, const double* charge, const Vector* total, bool polarize,
     const Spline* splines, const HigherSpline* high, MeshShape mesh,
-    const double* grid, const double* quad_grid, EwaldDerivatives* out, EwaldVirial* virial
+    const double* grid, const double* quad_grid, EwaldDerivatives* out, EwaldVirial* virial,
+    double* trial_fields
 ) {
     const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (i >= n) return;
     const auto& atom = atoms[i];
+    double value = 0.0;
     double gu[3] = {}, fu[3] = {}, hu[3][3] = {}, mu[3] = {}, q[3][3] = {};
     if constexpr (Cross) {
         if (atom.has_q) tensor_to_mesh(mesh, atom, q);
@@ -252,6 +283,7 @@ __global__ void gather_force(
         s.load<P, Cross ? 3 : 2>(splines[i], high[i], mesh, point);
         const double phi = grid[s.index];
         const double at_charge = Cross ? quad_grid[s.index] : phi;
+        if (!Cross && trial_fields) value += phi * s.m[0] * s.m[1] * s.m[2];
         #pragma unroll
         for (int a = 0; a < 3; ++a) {
             const int b = (a+1)%3, c = (a+2)%3;
@@ -284,7 +316,9 @@ __global__ void gather_force(
             hu[b][a] = hu[a][b] = warp_sum(hu[a][b]);
         } else gu[a] = warp_sum(gu[a]);
     }
+    if (!Cross && trial_fields) value = warp_sum(value);
     if (threadIdx.x % 32) return;
+    if (!Cross && trial_fields) trial_fields[i] += value;
     for (int a = 0; a < 3; ++a) {
         out[i].gradient[a] += ewald_dot(mesh.k_hinv[a], fu);
         if constexpr (Cross) {
@@ -295,13 +329,14 @@ __global__ void gather_force(
                     gq[b] = ewald_dot(tmp, mesh.k_hinv[b]) / 3.0;
                     out[i].quadrupole[a][b] += gq[b];
                 }
-                for (int b = 0; b < 3; ++b)
+                if (virial) for (int b = 0; b < 3; ++b)
                     atomicAdd(&virial->value[a][b], -2.0 * ewald_dot(gq, atom.quadrupole[b]));
             }
         } else if (polarize) {
             const double gm = ewald_dot(mesh.k_hinv[a], gu);
+            if (trial_fields) trial_fields[n + 3*i + a] += gm;
             if (atom.has_mu) out[i].dipole[a] += gm;
-            for (int b = 0; b < 3; ++b) atomicAdd(&virial->value[a][b], -gm * total[i][b]);
+            if (virial) for (int b = 0; b < 3; ++b) atomicAdd(&virial->value[a][b], -gm * total[i][b]);
         }
     }
 }
@@ -318,14 +353,19 @@ int mesh_derivatives(
         w.input.shape, n, polarize && !Cross, w.grid.data);
     CUDA_OK(cudaGetLastError());
     FFT_OK(cufftExecD2Z(w.forward, w.grid.data, w.frequency.data));
-    spectral_virial<threads><<<blocks(w.nf), threads, 0, stream>>>(
-        w.frequency.data, Cross ? w.quad_frequency.data : nullptr,
-        w.influence.data, w.nf, w.input, virial);
+    if (virial) {
+        spectral_virial<threads><<<blocks(w.nf), threads, 0, stream>>>(
+            w.frequency.data, Cross ? w.quad_frequency.data : nullptr,
+            w.influence.data, w.nf, w.input, virial);
+    } else {
+        apply_influence<<<blocks(w.nf), threads, 0, stream>>>(
+            w.frequency.data, w.influence.data, w.nf);
+    }
     CUDA_OK(cudaGetLastError());
     FFT_OK(cufftExecZ2D(w.inverse, w.frequency.data, w.grid.data));
     gather_force<P, Cross><<<warp_blocks(n), threads, 0, stream>>>(
         atoms, n, q, total, polarize, w.splines.data, w.higher.data, w.input.shape,
-        w.grid.data, w.quad_grid.data, out, virial);
+        w.grid.data, w.quad_grid.data, out, virial, w.trial_fields);
     return cudaGetLastError();
 }
 
@@ -350,3 +390,4 @@ int DeviceMesh::gradients(
         return add_mesh_derivatives<4>(*this, atoms, n, charge, total, polarize, out, virial);
     return add_mesh_derivatives<6>(*this, atoms, n, charge, total, polarize, out, virial);
 }
+#include "water_mesh.cuh"

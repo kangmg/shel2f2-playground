@@ -395,10 +395,22 @@ pub(crate) fn unwrap_fragments(
     cell: &Cell,
 ) -> Result<UnwrappedFragments, ShellffError> {
     let n = sys.n_atoms();
-    let mut adj = vec![Vec::<usize>::new(); n];
+    // Compact adjacency avoids one allocation per atom on every force call.
+    // Fill backwards to keep the bond traversal order of the original graph.
+    let mut offsets = vec![0usize; n + 1];
     for b in &sys.bonds {
-        adj[b.i].push(b.j);
-        adj[b.j].push(b.i);
+        offsets[b.i] += 1;
+        offsets[b.j] += 1;
+    }
+    for i in 1..=n {
+        offsets[i] += offsets[i - 1];
+    }
+    let mut neighbors = vec![0; offsets[n]];
+    for b in sys.bonds.iter().rev() {
+        offsets[b.i] -= 1;
+        neighbors[offsets[b.i]] = b.j;
+        offsets[b.j] -= 1;
+        neighbors[offsets[b.j]] = b.i;
     }
     let mut unwrapped = pos.to_vec();
     let mut visited = vec![false; n];
@@ -414,7 +426,7 @@ pub(crate) fn unwrap_fragments(
             unwrapped[start] = p0;
             queue.push_back(start);
             while let Some(u) = queue.pop_front() {
-                for &v in &adj[u] {
+                for &v in &neighbors[offsets[u]..offsets[u + 1]] {
                     if !visited[v] {
                         visited[v] = true;
                         let d = cell.min_image(sub3(pos[v], pos[u]));
@@ -1173,7 +1185,7 @@ fn shielded_coulomb(sys: &ShellSystem, opts: &ShellOptions, i: usize, j: usize, 
 }
 
 /// Choose optimal Ewald splitting `kappa` and reciprocal cutoff `k_cut` for target `tol`.
-fn choose_ewald_params(r_cut: f64, tol: f64) -> (f64, f64) {
+pub(super) fn choose_ewald_params(r_cut: f64, tol: f64) -> (f64, f64) {
     // erfc(kappa * r_cut) ~ exp(-(kappa * r_cut)^2) <= tol  =>  kappa * r_cut = sqrt(-ln(tol))
     let p = (-tol.clamp(1.0e-14, 1.0e-5).ln()).sqrt();
     let kappa = p / r_cut;
@@ -2756,36 +2768,54 @@ pub fn eval_model_pbc_with_dynamics(
     let has_mp = !frames.is_empty();
 
     let (kappa, k_cut) = choose_ewald_params(pbc_opts.r_cut_ewald, pbc_opts.ewald_tol);
-    let mut recip = match pbc_opts.recip_method {
-        PbcRecipMethod::Direct => Electrostatics::Cpu(RecipBackend::Direct(
-            RecipTable::build(&cell, &p_box, kappa, k_cut),
-        )),
-        #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
-        PbcRecipMethod::Spme { grid_spacing, spline_order }
-            if matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed) =>
-        {
-            use super::pbc_cuda_ewald::{Frame, Prepared};
-            Electrostatics::Cuda(Prepared::build(Frame {
-                sys,
-                positions: &p_box,
-                shifts: &shifts,
-                cell: &cell,
-                options: opts,
-                kappa,
-                cutoff: pbc_opts.r_cut_ewald,
-                polarize: need_thole,
-                multipoles: &frames,
-                grid_spacing,
-                spline_order,
-            })?)
-        }
-        PbcRecipMethod::Spme { grid_spacing, spline_order } => {
-            Electrostatics::Cpu(RecipBackend::Spme {
-                kappa,
-                table: SpmeTable::build(&cell, &p_box, kappa, grid_spacing, spline_order),
-            })
-        }
+    // An XL state is advanced exactly once per successful force evaluation.
+    // Unlike an ordinary warm start it cannot be shared between trajectories.
+    let mut xl_slot = if xl.is_some() {
+        Some(model.warm.try_lock().map_err(|_| {
+            ShellffError::InvalidInput("use one model per extended MD trajectory".into())
+        })?)
+    } else {
+        None
     };
+    let candidate = xl.and_then(|context| xl_slot.as_ref()?.xl.as_ref()?.candidate(context));
+    // An XL candidate needs only one application of the electrostatic
+    // operator. Reconstruct q first so CUDA can consume each pair immediately.
+    let cuda_spme = matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed)
+        && matches!(pbc_opts.recip_method, PbcRecipMethod::Spme { .. });
+    let fused = cuda_spme && candidate.is_some() && opts.dipoles && n != 0;
+    let build_recip = |_trial: Option<Vec<f64>>| -> Result<Electrostatics, ShellffError> {
+        Ok(match pbc_opts.recip_method {
+            PbcRecipMethod::Direct => Electrostatics::Cpu(RecipBackend::Direct(
+                RecipTable::build(&cell, &p_box, kappa, k_cut),
+            )),
+            #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+            PbcRecipMethod::Spme { grid_spacing, spline_order }
+                if matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed) =>
+            {
+                use super::pbc_cuda_ewald::{Frame, Prepared};
+                Electrostatics::Cuda(Prepared::build(Frame {
+                    sys,
+                    positions: &p_box,
+                    shifts: &shifts,
+                    cell: &cell,
+                    options: opts,
+                    kappa,
+                    cutoff: pbc_opts.r_cut_ewald,
+                    polarize: need_thole,
+                    multipoles: &frames,
+                    grid_spacing,
+                    spline_order,
+                }, _trial)?)
+            }
+            PbcRecipMethod::Spme { grid_spacing, spline_order } => {
+                Electrostatics::Cpu(RecipBackend::Spme {
+                    kappa,
+                    table: SpmeTable::build(&cell, &p_box, kappa, grid_spacing, spline_order),
+                })
+            }
+        })
+    };
+    let prepared = if fused { None } else { Some(build_recip(None)?) };
     // This geometry-only work can overlap the CUDA Ewald and SPME kernels.
     let contacts = ContactList::for_frame(model, &cell, &p_box, opts);
     let (mut pbc_edges, angle_grads, sigma_grads) =
@@ -2810,15 +2840,6 @@ pub fn eval_model_pbc_with_dynamics(
         }
     };
 
-    // An XL state is advanced exactly once per successful force evaluation.
-    // Unlike an ordinary warm start it cannot be shared between trajectories.
-    let mut xl_slot = if xl.is_some() {
-        Some(model.warm.try_lock().map_err(|_| {
-            ShellffError::InvalidInput("use one model per extended MD trajectory".into())
-        })?)
-    } else {
-        None
-    };
     let mut x = vec![0.0; ne + nd];
     let mut mode = PredictionMode::Warmup;
     let seed_atomic = |prev: &super::ssqe::AtomicGuess, x: &mut [f64]| {
@@ -2831,10 +2852,8 @@ pub fn eval_model_pbc_with_dynamics(
             *slot = prev.mu[k / 3][k % 3];
         }
     };
-    if let Some(context) = xl {
-        if let Some(prev) = xl_slot.as_ref().and_then(|slot| slot.xl.as_ref())
-            .and_then(|history| history.candidate(context))
-        {
+    if xl.is_some() {
+        if let Some(prev) = candidate {
             seed_atomic(prev, &mut x);
             mode = PredictionMode::Propagated;
         }
@@ -2902,6 +2921,99 @@ pub fn eval_model_pbc_with_dynamics(
         Vec::new()
     } else {
         preconditioner()
+    };
+
+    let mut recip = match prepared {
+        Some(backend) => backend,
+        None => {
+            let mut trial = Vec::with_capacity(7 * n);
+            trial.resize(n, 0.0);
+            spread(&x[..ne], &mut trial);
+            for (q, formal) in trial.iter_mut().zip(&sys.q_formal) {
+                *q += formal;
+            }
+            trial.extend_from_slice(&x[ne..]);
+            build_recip(Some(trial))?
+        }
+    };
+
+    // Overlap independent terms with CUDA mesh preparation or the complete
+    // XL trial. Keep their gradients even if the residual forces a PCG retry.
+    let mut grad = vec![[0.0; 3]; n];
+    let mut virial = [[0.0; 3]; 3];
+    let geometry = |grad: &mut [[f64; 3]], virial: &mut [[f64; 3]; 3]| {
+        // Periodic short-range pairwise terms (XR, C6/C8 dispersion, inter-HB softening)
+        let (e_xr, e_disp) = pairwise_pbc(
+            sys,
+            &unwrapped,
+            &p_box,
+            &shifts,
+            &cell,
+            opts,
+            pbc_opts.r_cut_disp,
+            grad,
+            virial,
+            short_range,
+            contacts.as_ref(),
+        )?;
+
+        // Isolated fragment reference (for inter/intra energy split) & intramolecular bonded terms
+        let need_iso_grad = model.intra.is_none();
+        let iso = isolated_reference_cached(sys, &model.cached_frags, &unwrapped, opts, None, need_iso_grad)?;
+        if need_iso_grad {
+            for f_frag in &model.cached_frags {
+                let anchor = unwrapped[f_frag.atoms[0]];
+                for &a in &f_frag.atoms {
+                    let gi = iso.gradient[a];
+                    for ax in 0..3 {
+                        grad[a][ax] -= gi[ax];
+                    }
+                    let rel = sub3(unwrapped[a], anchor);
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            virial[r][c] -= gi[r] * rel[c];
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut terms = EnergyTerms {
+            charge_functional: -iso.energy,
+            exchange_repulsion: e_xr,
+            dispersion: e_disp,
+            intra: IntraEnergies::default(),
+        };
+        if let Some(params) = &model.intra {
+            let mut g_intra = vec![[0.0; 3]; n];
+            let mut e_intra = params.evaluate(sys, &unwrapped, opts, &mut g_intra);
+            e_intra.electrostatic += iso.energy - params.es_offset;
+            for f_frag in &model.cached_frags {
+                let anchor = unwrapped[f_frag.atoms[0]];
+                for &a in &f_frag.atoms {
+                    let gi = g_intra[a];
+                    for ax in 0..3 {
+                        grad[a][ax] += gi[ax];
+                    }
+                    let rel = sub3(unwrapped[a], anchor);
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            virial[r][c] += gi[r] * rel[c];
+                        }
+                    }
+                }
+            }
+            terms.intra = e_intra;
+        }
+
+        Ok::<_, ShellffError>(terms)
+    };
+    let mut terms = EnergyTerms::default();
+    let late_geometry = if cuda_spme {
+        terms = geometry(&mut grad, &mut virial)?;
+        None
+    } else {
+        Some(geometry)
     };
 
     let (pairs, phi_core, e_core, phi_q, phi_mu_perm, mut field_mu_perm) = match &mut recip {
@@ -3074,7 +3186,7 @@ pub fn eval_model_pbc_with_dynamics(
             (PredictionMode::Accepted, Some(tol)) => (true, 6, tol),
             _ => (false, max_it, opts.pcg_tol),
         };
-        let (outcome, stationary) = match &recip {
+        let (outcome, stationary) = match &mut recip {
             Electrostatics::Cpu(table) => {
                 let result = if max_it == 0 {
                     super::linalg::PcgOutcome { iterations: 0, converged: false }
@@ -3082,6 +3194,16 @@ pub fn eval_model_pbc_with_dynamics(
                     solve_cpu(table, &mut x, &inv_diag, max_it, tol)
                 };
                 (result, Stationary::Evaluate(table))
+            }
+            #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+            Electrostatics::Cuda(ewald) if fused && mode == PredictionMode::Propagated => {
+                let (potential, dipoles) = ewald
+                    .take_trial_fields(sys, TWO_OVER_SQRT_PI * kappa, self_mu)
+                    .ok_or_else(|| ShellffError::Backend("missing CUDA XL fields".into()))?;
+                (
+                    super::linalg::PcgOutcome { iterations: 0, converged: false },
+                    Stationary::Computed(potential, dipoles),
+                )
             }
             #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
             Electrostatics::Cuda(ewald) => {
@@ -3183,6 +3305,16 @@ pub fn eval_model_pbc_with_dynamics(
             {
                 if mode == PredictionMode::Propagated {
                     inv_diag = preconditioner();
+                    #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+                    if fused {
+                        // Discard speculative forces. Full PCG needs a reusable
+                        // pair table, built only when the residual guard fails.
+                        drop(recip);
+                        recip = build_recip(None)?;
+                        if let Electrostatics::Cuda(ewald) = &mut recip {
+                            ewald.finish()?;
+                        }
+                    }
                 }
                 if breakdown || !relative_residual.is_finite() {
                     x.fill(0.0);
@@ -3269,8 +3401,6 @@ pub fn eval_model_pbc_with_dynamics(
     };
 
     // ---------------- Variational Gradients & Exact Virial Tensor ----------------
-    let mut grad = vec![[0.0; 3]; n];
-    let mut virial = [[0.0; 3]; 3];
     // Background energy virial: d(-c / V)/depsilon_ab = +c / V * delta_ab = -e_bg * delta_ab
     if e_bg != 0.0 {
         for (a, vrow) in virial.iter_mut().enumerate() {
@@ -3433,7 +3563,9 @@ pub fn eval_model_pbc_with_dynamics(
         Electrostatics::Cuda(ewald) => {
             let (derivatives, w) = ewald.gradient(&q, &mu_ind, &mu_tot)?;
             for (g, d) in grad.iter_mut().zip(&derivatives) {
-                *g = d.gradient;
+                for a in 0..3 {
+                    g[a] += d.gradient[a];
+                }
             }
             for ((mu, quad), d) in g_mu_perm.iter_mut().zip(&mut g_q_tens).zip(&derivatives) {
                 *mu = d.dipole;
@@ -3580,69 +3712,10 @@ pub fn eval_model_pbc_with_dynamics(
         }
     }
 
-    // 6. Periodic short-range pairwise terms (XR, C6/C8 dispersion, inter-HB softening)
-    let (e_xr, e_disp) = pairwise_pbc(
-        sys,
-        &unwrapped,
-        &p_box,
-        &shifts,
-        &cell,
-        opts,
-        pbc_opts.r_cut_disp,
-        &mut grad,
-        &mut virial,
-        short_range,
-        contacts.as_ref(),
-    )?;
-
-    // 7. Isolated fragment reference (for inter/intra energy split) & intramolecular bonded terms
-    let need_iso_grad = model.intra.is_none();
-    let iso = isolated_reference_cached(sys, &model.cached_frags, &unwrapped, opts, None, need_iso_grad)?;
-    if need_iso_grad {
-        for f_frag in &model.cached_frags {
-            let anchor = unwrapped[f_frag.atoms[0]];
-            for &a in &f_frag.atoms {
-                let gi = iso.gradient[a];
-                for ax in 0..3 {
-                    grad[a][ax] -= gi[ax];
-                }
-                let rel = sub3(unwrapped[a], anchor);
-                for r in 0..3 {
-                    for c in 0..3 {
-                        virial[r][c] -= gi[r] * rel[c];
-                    }
-                }
-            }
-        }
+    if let Some(geometry) = late_geometry {
+        terms = geometry(&mut grad, &mut virial)?;
     }
-
-    let mut terms = EnergyTerms {
-        charge_functional: e_full - iso.energy,
-        exchange_repulsion: e_xr,
-        dispersion: e_disp,
-        intra: IntraEnergies::default(),
-    };
-    if let Some(params) = &model.intra {
-        let mut g_intra = vec![[0.0; 3]; n];
-        let mut e_intra = params.evaluate(sys, &unwrapped, opts, &mut g_intra);
-        e_intra.electrostatic += iso.energy - params.es_offset;
-        for f_frag in &model.cached_frags {
-            let anchor = unwrapped[f_frag.atoms[0]];
-            for &a in &f_frag.atoms {
-                let gi = g_intra[a];
-                for ax in 0..3 {
-                    grad[a][ax] += gi[ax];
-                }
-                let rel = sub3(unwrapped[a], anchor);
-                for r in 0..3 {
-                    for c in 0..3 {
-                        virial[r][c] += gi[r] * rel[c];
-                    }
-                }
-            }
-        }
-        terms.intra = e_intra;
-    }
+    terms.charge_functional += e_full;
 
     // Return the derivative with respect to symmetric strain. A fixed
     // external field can also exert a torque under rigid rotations.

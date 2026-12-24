@@ -30,7 +30,7 @@ struct NearPair {
 }
 
 #[repr(C)]
-struct Mesh {
+pub(super) struct Mesh {
     dims: [c_int; 3],
     order: c_int,
     k_hinv: [[f64; 3]; 3],
@@ -96,11 +96,16 @@ unsafe extern "C" {
         near_offsets: *const c_int,
         near: *const NearPair,
         near_count: c_int,
+        trial: *const f64,
         handle: *mut *mut c_void,
         count: *mut c_int,
     ) -> c_int;
 
-    fn shellff_cuda_ewald_finish(handle: *mut c_void, summary: *mut Summary) -> c_int;
+    fn shellff_cuda_ewald_finish(
+        handle: *mut c_void,
+        summary: *mut Summary,
+        fields: *mut f64,
+    ) -> c_int;
 
     fn shellff_cuda_ewald_gradient(
         handle: *mut c_void,
@@ -128,10 +133,22 @@ pub(super) struct Frame<'a> {
     pub spline_order: usize,
 }
 
+// A fused submission has no host fence until finish or Drop. Keep all source
+// allocations alive, including the candidate [q, induced, total].
+struct Uploads {
+    _atoms: Vec<Atom>,
+    _near_offsets: Vec<c_int>,
+    _near: Vec<NearPair>,
+    _moduli: Vec<f64>,
+    trial: Vec<f64>,
+}
+
 pub(super) struct Prepared {
     handle: NonNull<c_void>,
     count: c_int,
     pub summary: Vec<Summary>,
+    uploads: Option<Box<Uploads>>,
+    trial_fields: Option<Vec<f64>>,
 }
 
 fn size_error() -> ShellffError {
@@ -140,8 +157,47 @@ fn size_error() -> ShellffError {
     )
 }
 
+pub(super) fn mesh_data(
+    cell: &Cell, grid_spacing: f64, spline_order: usize, kappa: f64,
+    has_mu: bool, has_quad: bool, has_formal: bool,
+) -> Result<(Mesh, Vec<f64>), ShellffError> {
+    if cell
+        .perp_widths
+        .iter()
+        .any(|&w| w / grid_spacing > f64::from(c_int::MAX) / 64.0)
+    {
+        return Err(size_error());
+    }
+    let dims = mesh_dimensions(cell, grid_spacing);
+    let grid_size = dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d));
+    if grid_size.is_none_or(|size| size > (c_int::MAX - 128) as usize) {
+        return Err(size_error());
+    }
+    let mesh = Mesh {
+        dims: dims.map(|d| d as c_int),
+        order: spline_order as c_int,
+        k_hinv: cell
+            .h_inv
+            .map(|row| std::array::from_fn(|a| row[a] * dims[a] as f64)),
+        recip: cell.recip,
+        prefactor: 4.0 * std::f64::consts::PI / cell.volume,
+        inv_4k2: 1.0 / (4.0 * kappa * kappa),
+        has_mu: c_int::from(has_mu),
+        has_quad: c_int::from(has_quad),
+        has_formal: c_int::from(has_formal),
+    };
+    let moduli: Vec<f64> = dims
+        .into_iter()
+        .flat_map(|d| bspline_moduli_sq(d, spline_order))
+        .collect();
+    Ok((mesh, moduli))
+}
+
 impl Prepared {
-    pub(super) fn build(frame: Frame<'_>) -> Result<Self, ShellffError> {
+    pub(super) fn build(
+        frame: Frame<'_>,
+        mut trial: Option<Vec<f64>>,
+    ) -> Result<Self, ShellffError> {
         let Frame {
             sys,
             positions,
@@ -175,35 +231,12 @@ impl Prepared {
         {
             return Err(size_error());
         }
-        if cell
-            .perp_widths
-            .iter()
-            .any(|&w| w / grid_spacing > f64::from(c_int::MAX) / 64.0)
-        {
-            return Err(size_error());
-        }
-        let dims = mesh_dimensions(cell, grid_spacing);
-        let grid_size = dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d));
-        if grid_size.is_none_or(|size| size > (c_int::MAX - 128) as usize) {
-            return Err(size_error());
-        }
-        let mesh = Mesh {
-            dims: dims.map(|d| d as c_int),
-            order: spline_order as c_int,
-            k_hinv: cell
-                .h_inv
-                .map(|row| std::array::from_fn(|a| row[a] * dims[a] as f64)),
-            recip: cell.recip,
-            prefactor: 4.0 * std::f64::consts::PI / cell.volume,
-            inv_4k2: 1.0 / (4.0 * kappa * kappa),
-            has_mu: c_int::from(multipoles.iter().any(|f| f.has_mu)),
-            has_quad: c_int::from(multipoles.iter().any(|f| f.has_q)),
-            has_formal: c_int::from(sys.q_formal.iter().any(|&q| q != 0.0)),
-        };
-        let moduli: Vec<f64> = dims
-            .into_iter()
-            .flat_map(|d| bspline_moduli_sq(d, spline_order))
-            .collect();
+        let (mesh, moduli) = mesh_data(
+            cell, grid_spacing, spline_order, kappa,
+            multipoles.iter().any(|f| f.has_mu),
+            multipoles.iter().any(|f| f.has_q),
+            sys.q_formal.iter().any(|&q| q != 0.0),
+        )?;
         let slater = options.kernel == CoulombKernel::Slater;
         let geo = Geometry {
             h: cell.h,
@@ -265,12 +298,26 @@ impl Prepared {
             return Err(size_error());
         }
         near_offsets.push(near_count);
+        if let Some(values) = &mut trial {
+            let n = positions.len();
+            if values.len() != 4 * n || !polarize || n == 0 {
+                return Err(ShellffError::InvalidInput(
+                    "invalid CUDA XL candidate".into(),
+                ));
+            }
+            for (i, atom) in atoms.iter().enumerate() {
+                for k in 0..3 {
+                    values.push(values[n + 3 * i + k] + atom.permanent[k]);
+                }
+            }
+        }
         let summary = vec![Summary::default(); positions.len()];
         let mut handle = std::ptr::null_mut();
         let mut count = 0;
 
         // SAFETY: the arrays match n, near_count and the summed mesh dimensions.
-        // All host reads finish before return. Only device-local work stays queued.
+        // The trial has 7*n values. Without a trial, build synchronizes all
+        // uploads. Otherwise Prepared owns them until its stream is synchronized.
         let rc = unsafe {
             shellff_cuda_ewald_build(
                 &geo,
@@ -281,6 +328,7 @@ impl Prepared {
                 near_offsets.as_ptr(),
                 near.as_ptr(),
                 near_count,
+                trial.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
                 &mut handle,
                 &mut count,
             )
@@ -308,7 +356,18 @@ impl Prepared {
         let handle = NonNull::new(handle).ok_or_else(|| {
             ShellffError::Backend("CUDA Ewald returned an empty workspace".into())
         })?;
+        let uploads = trial.map(|trial| {
+            Box::new(Uploads {
+                _atoms: atoms,
+                _near_offsets: near_offsets,
+                _near: near,
+                _moduli: moduli,
+                trial,
+            })
+        });
         Ok(Self {
+            uploads,
+            trial_fields: None,
             handle,
             count,
             summary,
@@ -316,16 +375,54 @@ impl Prepared {
     }
 
     pub(super) fn finish(&mut self) -> Result<(), ShellffError> {
-        // SAFETY: the summary has one entry per submitted atom, and the
-        // native download synchronizes before releasing this mutable borrow.
-        let rc =
-            unsafe { shellff_cuda_ewald_finish(self.handle.as_ptr(), self.summary.as_mut_ptr()) };
+        let mut fields = self
+            .uploads
+            .as_ref()
+            .map(|_| vec![0.0; 4 * self.summary.len()]);
+        // SAFETY: there are n summaries and, for a trial, 4*n field values.
+        // Native downloads complete before releasing either mutable borrow.
+        let rc = unsafe {
+            shellff_cuda_ewald_finish(
+                self.handle.as_ptr(),
+                self.summary.as_mut_ptr(),
+                fields
+                    .as_mut()
+                    .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+            )
+        };
+        if rc == -1 {
+            return Err(ShellffError::InvalidInput(
+                "atoms coincide under periodic boundary conditions".into(),
+            ));
+        }
+        self.trial_fields = fields;
         if rc != 0 {
             return Err(ShellffError::Backend(format!(
                 "CUDA Ewald fields failed (error {rc})"
             )));
         }
         Ok(())
+    }
+
+    // The mesh and pair kernels omit the atom-local diagonal of the operator.
+    pub(super) fn take_trial_fields(
+        &mut self,
+        sys: &ShellSystem,
+        self_q: f64,
+        self_mu: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let mut fields = self.trial_fields.take()?;
+        let uploads = self.uploads.as_ref()?;
+        let n = self.summary.len();
+        for i in 0..n {
+            fields[i] += (sys.eta[i] - self_q) * uploads.trial[i];
+            let diagonal = 1.0 / sys.alpha[i] - self_mu;
+            for k in n + 3 * i..n + 3 * i + 3 {
+                fields[k] += diagonal * uploads.trial[k];
+            }
+        }
+        let mu = fields.split_off(n);
+        Some((fields, mu))
     }
 
     pub(super) fn handle(&self) -> *const c_void {

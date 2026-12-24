@@ -276,3 +276,32 @@ def test_xl_cuda_multiple_images_and_self_images():
     for cpu, gpu in zip(*histories, strict=True):
         for key in ("forces", "energy", "charges", "stress", "induced_dipoles"):
             np.testing.assert_allclose(cpu[key], gpu[key], atol=1e-9, rtol=0)
+
+
+@pytest.mark.skipif(os.environ.get("SHELLFF_TEST_CUDA") != "1", reason="needs a CUDA build and GPU")
+def test_cuda_xl_reused_mesh_and_rejected_geometry(engine):
+    """Change order, metric and damping while keeping the same FFT dimensions."""
+    for order, shear, tol in [(4, 0.0, 1e-8), (6, 0.0, 1e-8),
+                              (6, 0.03, 1e-8), (6, 0.03, 1e-7)]:
+        cell = CELL.copy()
+        cell[1, 0] += shear
+        options = dict(cell=cell, electric_field=FIELD, pbc_method="spme", spme_order=order,
+                       spme_grid_spacing=0.62, ewald_tol=tol, xl_charge_tol=1e-3)
+        histories = []
+        for backend in ("cpu", "cuda"):
+            engine.reset_warm_start()
+            opts = dict(options, pbc_backend=backend)
+            for _ in range(2):
+                engine.compute(POS, **opts)
+            if backend == "cuda":
+                invalid = POS.copy()
+                invalid[4] = invalid[3]
+                with pytest.raises(ValueError, match="coincide"):
+                    engine.compute(invalid, **opts)
+            point = POS.copy()
+            point[1, 0] += 0.0003
+            frame = engine.compute(point, **opts)
+            assert frame["charge_prediction"] == "propagated"
+            histories.append(frame)
+        for key in ("forces", "stress", "charges", "induced_dipoles", "energy", "charge_residual"):
+            np.testing.assert_allclose(histories[0][key], histories[1][key], atol=1e-9, rtol=0)

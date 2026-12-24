@@ -79,3 +79,98 @@ class ShellffRESPA(MolecularDynamics):
         self._thermostat(p)
         atoms.set_momenta(p)
         return forces
+
+
+class ShellffCudaMD:
+    """GPU-resident, fixed-cell ShellFF v3 dynamics for H2O and Na+/Cl-.
+
+    Uses velocity Verlet (or BAOAB Langevin for positive friction) in ASE
+    units, sixth-order SPME and guarded XL polarization. The input atoms are
+    copied at construction. Their calculator, if any, is ignored. Pass the
+    field in V/Å and timestep and friction in ASE time and inverse time.
+    The default fragment and charge inputs come from fragment_id and formal_q.
+    For inner_steps > 1, timestep is the outer r-RESPA interval. Only water
+    intramolecular forces and the optional bath advance at timestep/inner_steps.
+    Charges, polarization and all other forces update at outer boundaries.
+    Experimental water_predictor=True propagates the potential relative to
+    an isolated-water estimate and changes the dipole update and damping.
+    It keeps the full-system residual check and PCG recovery.
+    """
+
+    def __init__(self, atoms, timestep, *, fragment_ids=None, formal_charges=None,
+                 electric_field=(0., 0., 0.), spme_grid_spacing=0.45, mixed=False,
+                 xl_charge_tol=1e-3, xl_kappa=0.8, pcg_tol=1e-10,
+                 friction=0., temperature_K=None, seed=0, inner_steps=1, water_predictor=False):
+        from . import ShellffEngine
+
+        if not atoms.pbc.all() or atoms.constraints:
+            raise ValueError("ShellffCudaMD requires unconstrained atoms with 3D PBC")
+        if not 0 < timestep < np.inf or not 0 <= friction < np.inf:
+            raise ValueError("a positive timestep and nonnegative friction are required")
+        if friction and (temperature_K is None or not 0 <= temperature_K < np.inf):
+            raise ValueError("positive friction requires a nonnegative temperature_K")
+        if not friction and temperature_K is not None:
+            raise ValueError("temperature_K requires positive friction")
+        self._inner_steps = index(inner_steps)
+        if self.inner_steps < 1:
+            raise ValueError("inner_steps must be positive")
+        if water_predictor and self._inner_steps == 1:
+            raise ValueError("water_predictor requires inner_steps > 1")
+        if fragment_ids is None:
+            fragment_ids = atoms.arrays.get("fragment_id")
+        if formal_charges is None:
+            formal_charges = atoms.arrays.get("formal_q")
+        engine = ShellffEngine.from_atoms(
+            atoms.numbers, atoms.positions, cell=atoms.cell.array,
+            fragment_ids=fragment_ids, formal_charges=formal_charges,
+        )
+        if not hasattr(engine.model, "_water_md"):
+            raise RuntimeError("ShellffCudaMD requires a CUDA build with cuda-skip-miri")
+        inner_dt = timestep / self.inner_steps
+        decay = np.exp(-friction * inner_dt)
+        noise = np.sqrt(-np.expm1(-2 * friction * inner_dt) * units.kB * (temperature_K or 0.))
+        self._md = engine.model._water_md(
+            atoms.positions, atoms.get_velocities(), atoms.get_masses(), atoms.cell.array,
+            timestep, electric_field, mixed, spme_grid_spacing, pcg_tol, xl_charge_tol,
+            xl_kappa, decay, noise, index(seed), self.inner_steps, water_predictor,
+        )
+        self._template = atoms.copy()
+        self.nsteps = 0
+        self.dt = timestep
+
+    @property
+    def inner_steps(self):
+        """Number of integration substeps per full force interval."""
+        return self._inner_steps
+
+    def run(self, steps):
+        """Advance a continuous trajectory and return an independent snapshot.
+
+        Arrays contain unwrapped positions (Å), velocities (ASE), forces
+        (eV/Å) and charges (e). Step, propagated and fallback counts and
+        maximum accepted residual are cumulative. run(0) reads the state.
+        step counts outer intervals, inner_step counts integrated substeps.
+        force_evaluations counts the initial force, full trials (including
+        discarded graphs in a rejected batch) and PCG recovery frames.
+        """
+        steps = index(steps)
+        if steps < 0:
+            raise ValueError("steps must be nonnegative")
+        result = self._md.advance(steps)
+        self.nsteps = result["step"]
+        result["inner_step"] = self.nsteps * self.inner_steps
+        return result
+
+    def get_atoms(self, steps=0):
+        """Advance by steps and copy the frame to ASE with cached forces and charges."""
+        from ase.calculators.singlepoint import SinglePointCalculator
+
+        frame = self.run(steps)
+        atoms = self._template.copy()
+        atoms.set_positions(frame["positions"])
+        atoms.set_velocities(frame["velocities"])
+        atoms.calc = SinglePointCalculator(atoms, forces=frame["forces"], charges=frame["charges"])
+        for key in ("step", "inner_step", "force_evaluations", "charge_residual",
+                    "max_residual", "propagated", "fallbacks"):
+            atoms.info[key] = frame[key]
+        return atoms

@@ -100,24 +100,7 @@ __global__ void field_pairs(
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= count) return;
     const auto& pair = pairs[k];
-    const int i = pair.i, j = pair.j;
-    const double qi = q[i], qj = q[j];
-    double left = pair.coul * qj, right = pair.coul * qi;
-    if (dipoles) {
-        const double* mi = mu + 3*i;
-        const double* mj = mu + 3*j;
-        const double di = ewald_dot(mi, pair.d), dj = ewald_dot(mj, pair.d);
-        // For a self image, the two even terms add and the odd terms cancel.
-        const double t = i == j ? 0.0 : pair.t3_pol;
-        left += t * dj;
-        right -= t * di;
-        for (int a = 0; a < 3; ++a) {
-            atomicAdd(out_mu + 3*i+a, pair.t3_mm * mj[a] - (pair.t5_mm * dj + t * qj) * pair.d[a]);
-            atomicAdd(out_mu + 3*j+a, pair.t3_mm * mi[a] - (pair.t5_mm * di - t * qi) * pair.d[a]);
-        }
-    }
-    atomicAdd(phi + i, left);
-    atomicAdd(phi + j, right);
+    add_pair_field(pair, q, mu, dipoles, phi, out_mu);
 }
 
 __global__ void real_matvec(

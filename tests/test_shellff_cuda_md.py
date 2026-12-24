@@ -1,0 +1,266 @@
+"""GPU-resident water dynamics compared to the general ShellFF calculator."""
+import os
+
+import numpy as np
+import pytest
+
+pytest.importorskip("msp_core")
+pytest.importorskip("ase")
+
+from ase import Atoms, units
+from ase.build import molecule
+from ase.md.verlet import VelocityVerlet
+from shellff import ShellffCalculator
+from shellff.md import ShellffCudaMD, ShellffRESPA
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("SHELLFF_TEST_CUDA") != "1", reason="needs a CUDA build and GPU"
+)
+DT = 0.25 * units.fs
+FIELD = [0.003, -0.002, 0.01]
+
+
+def solution(side=13.8):
+    # Include one wrapped molecule, a water-water contact and monatomic ions.
+    atoms = molecule("H2O", cell=[side] * 3, pbc=True)
+    atoms.translate([0.1, 0.1, 0.1])
+    other = atoms.copy()
+    other.translate([0.2, 2.9, -0.3])
+    atoms += other
+    atoms += Atoms("NaCl", positions=[[2.7, 0, 0], [0, 3.1, -3.4]])
+    atoms.wrap()
+    atoms.new_array("fragment_id", np.array([0, 0, 0, 1, 1, 1, 2, 3]))
+    atoms.new_array("formal_q", np.array([0.] * 6 + [1., -1.]))
+    atoms.set_velocities(np.random.default_rng(9).normal(0, 0.08, (len(atoms), 3)))
+    return atoms
+
+
+def reference(atoms, tol):
+    atoms.calc = ShellffCalculator(
+        fragment_ids=atoms.arrays["fragment_id"], formal_charges=atoms.arrays["formal_q"],
+        pbc_method="spme", pbc_backend="cuda", spme_grid_spacing=0.45,
+        pcg_tol=1e-10, electric_field=FIELD, xl_charge_tol=tol, xl_kappa=0.8,
+    )
+    return VelocityVerlet(atoms, DT)
+
+
+@pytest.mark.parametrize("side", [13.8, 26.0])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_field_trajectory_matches_xl(side, mixed):
+    a = solution(side)
+    # Hydrogen-first ordering changes the sign of a covalent charge edge.
+    a = a[[1, 0, 2, 4, 5, 3, 6, 7]]
+    sim = ShellffCudaMD(a, DT, electric_field=FIELD, mixed=mixed, xl_charge_tol=0.02)
+    md = reference(a, 0.02)
+    initial = sim.run(0)
+    initial["positions"][:] = 0
+    assert sim.run(0)["positions"].any()
+    for steps in (2, 9):
+        md.run(steps)
+        f = sim.run(steps)
+        assert f["step"] == md.nsteps and f["propagated"] == md.nsteps - 1
+        assert f["fallbacks"] == 0 and f["max_residual"] <= 0.02
+        assert abs(f["charges"].sum()) < 1e-12
+        for name, expected in (("forces", a.get_forces()), ("charges", a.get_charges()),
+                               ("positions", a.positions), ("velocities", a.get_velocities())):
+            np.testing.assert_allclose(f[name], expected, atol=8e-6 if mixed else 1e-9, rtol=0)
+        np.testing.assert_allclose(f["charge_residual"], a.calc.results["charge_residual"],
+                                   atol=2e-7 if mixed else 1e-10, rtol=0)
+    snapshot = sim.get_atoms()
+    np.testing.assert_array_equal(snapshot.get_charges(), f["charges"])
+    np.testing.assert_array_equal(snapshot.get_forces(), f["forces"])
+    assert not np.allclose(initial["charges"], f["charges"])
+
+
+@pytest.mark.parametrize("inner, predictor", [(1, False), (3, False), (3, True)])
+def test_strict_retry_rolls_back_batch_and_thermostat(inner, predictor):
+    opts = dict(temperature_K=300, friction=0.01 / units.fs, seed=31, inner_steps=inner,
+                water_predictor=predictor, electric_field=FIELD, xl_charge_tol=1e-9, mixed=True)
+    a = solution()
+    x = ShellffCudaMD(a, inner * DT, **opts).run(7)
+    split = ShellffCudaMD(a, inner * DT, **opts)
+    for _ in range(7):
+        y = split.run(1)
+    assert x["fallbacks"] == y["fallbacks"] == 3
+    assert x["propagated"] == 0 and x["step"] == 7
+    assert x["inner_step"] == y["inner_step"] == 7 * inner
+    assert x["force_evaluations"] > y["force_evaluations"] == 1 + 7 + 3
+    for key in ("positions", "velocities", "forces", "charges"):
+        np.testing.assert_allclose(x[key], y[key], atol=1e-9, rtol=0)
+    a.positions = x["positions"]
+    reference(a, 1e-9)
+    np.testing.assert_allclose(x["charges"], a.get_charges(), atol=1e-9, rtol=0)
+    np.testing.assert_allclose(x["forces"], a.get_forces(), atol=5e-6, rtol=0)
+
+
+def test_pure_water_neighbor_rebuild_and_split_runs():
+    a = solution()[:3]
+    a.set_velocities(np.tile([0.9, 0., 0.], (3, 1)))
+    sim = ShellffCudaMD(a, DT, xl_charge_tol=0.02, mixed=True, electric_field=FIELD)
+    sim.run(18)
+    x = sim.run(14)
+    md = reference(a, 0.02)
+    md.run(32)
+    np.testing.assert_allclose(x["positions"], a.positions, atol=2e-6, rtol=0)
+    np.testing.assert_allclose(x["charges"], a.get_charges(), atol=2e-6, rtol=0)
+    assert x["propagated"] == 31
+
+
+def test_unsupported_input_and_step_validation():
+    a = solution()
+    a.cell[1, 0] = 0.5
+    with pytest.raises(ValueError, match="diagonal"):
+        ShellffCudaMD(a, DT)
+    a = molecule("CH4", cell=[14.] * 3, pbc=True)
+    with pytest.raises(ValueError, match="H2O"):
+        ShellffCudaMD(a, DT)
+    with pytest.raises(ValueError, match="nonnegative"):
+        ShellffCudaMD(solution(), DT).run(-1)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_binned_sparse_rows_across_scan_tiles_and_cell_faces(mixed):
+    # 288 atoms and 8 x 6 x 6 bins exercise the carry between 256-entry
+    # scans. A common translation crosses a periodic face and half the skin.
+    unit = solution()
+    # Unwrap the base molecules before the cell grows.
+    unit.positions -= 13.8 * np.rint(unit.positions / 13.8)
+    a = unit.repeat((4, 3, 3))
+    a.wrap()
+    a.arrays["fragment_id"] += np.repeat(np.arange(36) * 4, len(unit))
+    a.set_velocities(a.get_velocities() + [-1.1, 0.15, 0.0])
+    sim = ShellffCudaMD(a, DT, electric_field=FIELD, mixed=mixed, xl_charge_tol=0.02)
+    md = reference(a, 0.02)
+    for steps in (5, 15):
+        md.run(steps)
+        frame = sim.run(steps)
+        assert frame["propagated"] == md.nsteps - 1
+        assert abs(frame["charges"].sum()) < 1e-11
+        tol = 1e-5 if mixed else 1e-9
+        np.testing.assert_allclose(frame["positions"], a.positions, atol=tol, rtol=0)
+        np.testing.assert_allclose(frame["forces"], a.get_forces(), atol=tol, rtol=0)
+        np.testing.assert_allclose(frame["charges"], a.get_charges(), atol=tol, rtol=0)
+    assert frame["positions"][0, 0] < 0
+
+
+def test_sparse_contact_and_electrostatic_cutoff_crossings():
+    # Start in the skin of the Na-Cl transfer cutoff. Another Na-O pair
+    # moves into the real-space Ewald cutoff before a list rebuild.
+    a = solution(28.0)
+    a.positions[6] = [8.65, 0.1, 0.1]
+    a.positions[7] = [4.05, 0.1, 0.1]
+    v = np.zeros((len(a), 3))
+    v[6, 0] = -1.0
+    a.set_velocities(v)
+    sim = ShellffCudaMD(a, DT, electric_field=FIELD, mixed=True, xl_charge_tol=0.02)
+    md = reference(a, 0.02)
+    for steps in (2, 7):
+        md.run(steps)
+        frame = sim.run(steps)
+        assert frame["propagated"] == md.nsteps - 1
+        np.testing.assert_allclose(frame["forces"], a.get_forces(), atol=8e-6, rtol=0)
+        np.testing.assert_allclose(frame["charges"], a.get_charges(), atol=1e-6, rtol=0)
+        assert (a.get_distance(6, 7) < 4.5) == (md.nsteps > 2)
+        assert (a.get_distance(6, 0) < 16 * units.Bohr) == (md.nsteps > 2)
+
+
+def test_packed_wrapping_and_outer_cutoff_in_orthorhombic_cell():
+    # The Na and Cl images are separated by many cells in the unwrapped
+    # trajectory. Their minimum-image distance crosses the dispersion cutoff
+    # while their pair remains in the outer segment of the same Verlet list.
+    a = solution()
+    a.positions -= 13.8 * np.rint(a.positions / 13.8)
+    lengths = np.array([29.1, 26.4, 31.7])
+    a.set_cell(lengths)
+    a.positions[6] = np.array([0., 11., 12.]) + lengths * [4, -2, 1]
+    a.positions[7] = np.array([22 * units.Bohr + 0.11, 11., 12.]) + lengths * [-5, 3, -2]
+    v = np.zeros((len(a), 3))
+    v[7, 0] = -1.0
+    a.set_velocities(v)
+    sim = ShellffCudaMD(a, DT, electric_field=FIELD, mixed=True, xl_charge_tol=0.02)
+    md = reference(a, 0.02)
+    for n in (2, 6):
+        md.run(n)
+        f = sim.run(n)
+        assert f["fallbacks"] == 0
+        assert (a.get_distance(6, 7, mic=True) < 22 * units.Bohr) == (md.nsteps > 2)
+        np.testing.assert_allclose(f["forces"], a.get_forces(), atol=8e-6, rtol=0)
+        np.testing.assert_allclose(f["charges"], a.get_charges(), atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_donor_loses_last_hydrogen_bond_without_rebuild(mixed):
+    a = solution(26.0)
+    a.positions[:3] -= 26 * np.rint(a.positions[:3] / 26)
+    # Stretch one OH slightly and point it at a departing chloride. The
+    # donor has no other acceptors after this contact leaves the cutoff.
+    unit = a.positions[1] - a.positions[0]
+    unit /= np.linalg.norm(unit)
+    a.positions[1] += 0.04 * unit
+    a.positions[3:6] += [9., 0., 0.]
+    a.positions[6] = [7., 7., 7.]
+    a.positions[7] = a.positions[1] + 4.40 * unit
+    v = np.zeros((len(a), 3))
+    v[7] = 1.3 * unit
+    a.set_velocities(v)
+    sim = ShellffCudaMD(a, DT, electric_field=FIELD, mixed=mixed, xl_charge_tol=0.02)
+    md = reference(a, 0.02)
+    for n in (2, 6):
+        md.run(n)
+        f = sim.run(n)
+        assert f["fallbacks"] == 0
+        assert (a.get_distance(1, 7) > 4.5) == (md.nsteps > 2)
+        np.testing.assert_allclose(f["forces"], a.get_forces(), atol=8e-6 if mixed else 1e-9, rtol=0)
+        np.testing.assert_allclose(f["charges"], a.get_charges(), atol=1e-6 if mixed else 1e-9, rtol=0)
+
+
+@pytest.mark.parametrize("inner, mixed", [(2, False), (3, True), (4, False)])
+def test_respa_matches_rust_inner_loop_and_xl(inner, mixed):
+    a = solution(26.0)[[1, 0, 2, 4, 5, 3, 6, 7]]
+    a.positions[0] += [52., -78., 26.]
+    a.positions[7] -= [26., 0., 52.]
+    sim = ShellffCudaMD(a, inner * DT, inner_steps=inner, electric_field=FIELD,
+                        mixed=mixed, xl_charge_tol=0.04)
+    reference(a, 0.04)
+    md = ShellffRESPA(a, inner * DT, inner_steps=inner)
+    for n in (0, 1, 2, 7):
+        md.run(n)
+        f = sim.run(n)
+        assert f["inner_step"] == inner * md.nsteps
+        assert f["step"] == md.nsteps and f["force_evaluations"] == md.nsteps + 1
+        assert f["fallbacks"] == 0
+        for name, expected in (("forces", a.get_forces()), ("charges", a.get_charges()),
+                               ("positions", a.positions), ("velocities", a.get_velocities())):
+            np.testing.assert_allclose(f[name], expected, atol=1e-5 if mixed else 1e-9, rtol=0)
+    assert sim.get_atoms().info["inner_step"] == inner * md.nsteps
+
+
+def test_respa_rejects_invalid_substeps():
+    a = solution()
+    with pytest.raises(ValueError, match="inner_steps"):
+        ShellffCudaMD(a, DT, inner_steps=0)
+    with pytest.raises(TypeError):
+        ShellffCudaMD(a, DT, inner_steps=2.5)
+    with pytest.raises(ValueError, match="water_predictor"):
+        ShellffCudaMD(a, DT, water_predictor=True)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_local_water_predictor_against_same_frame_pcg(mixed):
+    a = solution(26.)[[1, 0, 2, 4, 5, 3, 6, 7]]
+    a.positions[0] += [26., -52., 26.]
+    sim = ShellffCudaMD(a, 2 * DT, inner_steps=2, water_predictor=True,
+                        electric_field=FIELD, mixed=mixed)
+    a.calc = ShellffCalculator(
+        fragment_ids=a.arrays["fragment_id"], formal_charges=a.arrays["formal_q"],
+        pbc_method="spme", pbc_backend="cuda", spme_grid_spacing=0.45,
+        pcg_tol=1e-10, electric_field=FIELD,
+    )
+    for steps in (2, 6, 9):
+        f = sim.run(steps)
+        a.positions = f["positions"]
+        assert f["fallbacks"] == 0 and f["max_residual"] <= 1e-3
+        assert abs(f["charges"].sum()) < 1e-12
+        assert f["force_evaluations"] == f["step"] + 1
+        assert np.max(abs(f["charges"] - a.get_charges())) < 8e-4
+        assert np.mean((f["forces"] - a.get_forces())**2)**0.5 < 4e-3

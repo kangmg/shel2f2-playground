@@ -6,6 +6,12 @@ use std::process::Command;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     for source in [
         "pbc_short_range.cu",
+        "pbc_short_pair.cuh",
+        "water_md.cuh",
+        "water_forces.cuh",
+        "water_neighbors.cuh",
+        "water_mixed.cuh",
+        "water_mesh.cuh",
         "pbc_ewald.cu",
         "pbc_ewald_types.cuh",
         "pbc_ewald_setup.cuh",

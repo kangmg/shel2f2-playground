@@ -3,6 +3,7 @@
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include "pbc_ewald_radial.cuh"
+#include "pbc_ewald_gradient.cuh"
 #include "pbc_verlet.cuh"
 
 constexpr int ewald_threads = 64;
@@ -76,14 +77,25 @@ __device__ inline void add_summary(
     }
 }
 
-template <bool Fill>
+struct Trial {
+    const EwaldAtom* atoms;
+    const double* q;
+    const Vector* induced;
+    const Vector* total;
+    double* phi;
+    double* out_mu;
+    EwaldDerivatives* derivatives;
+    EwaldVirial* virial;
+};
+
+template <bool Fill, bool Fused>
 __device__ void emit_pair(
     int i, int j, const EwaldAtom& a, const EwaldAtom& b, const double (&d)[3], double r2,
     bool excluded, double weight, const EwaldGeometry& geo, RealPair* pairs, int64_t& cursor,
-    EwaldSummary* summaries, int* invalid
+    EwaldSummary* summaries, int* invalid, Trial trial, EwaldVirial& local
 ) {
     if (r2 == 0.0) {
-        if (!Fill) atomicExch(invalid, 1);
+        if (!Fill || Fused) atomicExch(invalid, 1);
         return;
     }
     if constexpr (Fill) {
@@ -93,17 +105,22 @@ __device__ void emit_pair(
         p.self_img = i == j;
         for (int k = 0; k < 3; ++k) p.d[k] = d[k];
         const auto penetration = radial_pair(p, r2, a, b, geo, excluded, weight);
-        pairs[cursor] = p;
         add_summary(summaries, a, b, p, penetration);
+        if constexpr (Fused) {
+            add_pair_field(p, trial.q, &trial.induced[0][0], true, trial.phi, trial.out_mu);
+            pair_derivatives(p, trial.atoms, trial.q, trial.induced, trial.total, true, trial.derivatives, local);
+        } else {
+            pairs[cursor] = p;
+        }
     }
-    ++cursor;
+    if constexpr (!Fused) ++cursor;
 }
 
-template <bool Fill>
+template <bool Fill, bool Fused = false>
 __global__ void prepare_pairs(
     const EwaldAtom* atoms, EwaldGeometry geo, int n, const int* near_offsets,
     const NearPair* near, int64_t* row_counts, int64_t* thread_counts, const int64_t* row_starts,
-    RealPair* pairs, EwaldSummary* summaries, int* invalid, CandidateRows candidates
+    RealPair* pairs, EwaldSummary* summaries, int* invalid, CandidateRows candidates, Trial trial = {}
 ) {
     using Scan = cub::BlockScan<int64_t, ewald_threads>;
     using Reduce = cub::BlockReduce<int64_t, ewald_threads>;
@@ -112,7 +129,8 @@ __global__ void prepare_pairs(
     const int i = blockIdx.x, lane = threadIdx.x;
     const int slot = i * ewald_threads + lane;
     int64_t cursor = 0;
-    if constexpr (Fill) {
+    EwaldVirial local{};
+    if constexpr (Fill && !Fused) {
         Scan(scan).ExclusiveSum(thread_counts[slot], cursor);
         cursor += row_starts[i];
     }
@@ -150,8 +168,8 @@ __global__ void prepare_pairs(
             const double r2 = distance_squared(d);
             if (r2 >= geo.cutoff2) continue;
             const bool excluded = bond_exclusion && x == shift[0] && y == shift[1] && z == shift[2];
-            emit_pair<Fill>(i, j, a, b, d, r2, excluded, excluded ? bond_weight : 1.0,
-                            geo, pairs, cursor, summaries, invalid);
+            emit_pair<Fill, Fused>(i, j, a, b, d, r2, excluded, excluded ? bond_weight : 1.0,
+                            geo, pairs, cursor, summaries, invalid, trial, local);
         }
         // Outside the real cutoff, exclusions still subtract the smooth reciprocal part.
         if (!listed && bond_exclusion && geo.polarize) {
@@ -159,7 +177,7 @@ __global__ void prepare_pairs(
             displacement(a, b, geo, shift[0], shift[1], shift[2], d);
             const double r2 = distance_squared(d);
             if (r2 >= geo.cutoff2)
-                emit_pair<Fill>(i, j, a, b, d, r2, true, 0.0, geo, pairs, cursor, summaries, invalid);
+                emit_pair<Fill, Fused>(i, j, a, b, d, r2, true, 0.0, geo, pairs, cursor, summaries, invalid, trial, local);
         }
     }
     // Long intramolecular exclusions need the smooth subtraction even
@@ -175,9 +193,10 @@ __global__ void prepare_pairs(
                          b.shift[2] - a.shift[2], d);
             const double r2 = distance_squared(d);
             if (r2 >= geo.cutoff2)
-                emit_pair<Fill>(i, edge.atom, a, b, d, r2, true, 0.0, geo, pairs, cursor, summaries, invalid);
+                emit_pair<Fill, Fused>(i, edge.atom, a, b, d, r2, true, 0.0, geo, pairs, cursor, summaries, invalid, trial, local);
         }
     }
+    if constexpr (Fused) reduce_virial<ewald_threads>(local, trial.virial);
     if constexpr (!Fill) {
         thread_counts[slot] = cursor;
         const int64_t row_count = Reduce(reduce).Sum(cursor);

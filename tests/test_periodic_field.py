@@ -99,3 +99,55 @@ def test_field_gpu_matches_cpu(engine, backend):
     np.testing.assert_allclose(gpu["charges"], cpu["charges"], atol=1e-10, rtol=0)
     for key in ("energy", "forces", "stress"):
         np.testing.assert_allclose(gpu[key], cpu[key], atol=1e-9 if backend == "cuda" else 1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("backend", ["cpu", "cuda", "cuda-mixed"])
+def test_periodic_charge_predictor_guard_and_refresh(engine, backend):
+    if backend != "cpu" and os.environ.get("SHELLFF_TEST_CUDA") != "1":
+        pytest.skip("needs a CUDA build and GPU")
+    opts = dict(pbc_method="spme", pbc_backend=backend, spme_grid_spacing=0.6,
+                pcg_tol=1e-11, electric_field=FIELD)
+    predictor = dict(**opts, charge_predict_tol=1e-6)
+    frames = []
+    for step in range(22):
+        pos = POS.copy()
+        pos[1, 1] += 0.001 * np.sin(step)
+        if step == 21:
+            pos[3, 0] -= 1.0  # Sudden change in Na-water contacts.
+        result = engine.compute(pos, **predictor)
+        frames.append((pos, result))
+        assert abs(result["charges"].sum()) < 1e-12
+        assert 0 <= result["charge_residual"] <= 1e-6
+
+    modes = [r["charge_prediction"] for _, r in frames]
+    assert modes == ["warmup"] * 4 + ["accepted"] * 15 + ["refresh", "accepted", "fallback"]
+    assert all(0 < r["pcg_iters"] <= 6 for _, r in frames[4:19])
+    for index in (4, 18, 19, 21):
+        pos, result = frames[index]
+        expected = engine.compute(pos, **opts)
+        assert "charge_prediction" not in expected
+        strict = modes[index] in ("refresh", "fallback")
+        if strict:
+            assert result["charge_residual"] < 1.01e-11
+        for key, limit in (("charges", 1e-6), ("induced_dipoles", 4e-6),
+                           ("forces", 1e-5), ("stress", 2e-8), ("energy", 1e-9)):
+            np.testing.assert_allclose(result[key], expected[key], rtol=0,
+                                       atol=1e-9 if strict else limit)
+
+    assert engine.compute(POS, **predictor)["charge_prediction"] == "warmup"
+    for _ in range(4):
+        repeated = engine.compute(POS, **predictor)
+    assert repeated["charge_prediction"] == "accepted"
+    assert repeated["pcg_iters"] == 0
+    engine.reset_warm_start()
+    assert engine.compute(POS, **predictor)["charge_prediction"] == "warmup"
+
+
+def test_periodic_charge_predictor_validation(engine):
+    for tol in (0, -1, 1e-14, np.inf, np.nan, 1.0):
+        with pytest.raises(ValueError, match="charge_predict_tol"):
+            engine.compute(POS, charge_predict_tol=tol, pcg_tol=1e-11)
+    with pytest.raises(ValueError, match="tcg_steps"):
+        engine.compute(POS, charge_predict_tol=1e-6, tcg_steps=2)
+    with pytest.raises(ValueError, match="periodic cell"):
+        engine.model.eval(POS, charge_predict_tol=1e-6)

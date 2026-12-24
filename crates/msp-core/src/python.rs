@@ -11,7 +11,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::microsolv::{self, MicrosolvOptions, Progress};
 use crate::model::{build_model_with_graph, energy_forces, isolated_charges, total_dipole};
 use crate::optimize::{Eval, Lbfgs, LbfgsOptions};
-use crate::shellff::pbc::{eval_model_pbc_in_field, PbcBackend};
+use crate::shellff::pbc::{eval_model_pbc_with_predictor, PbcBackend};
 use crate::shellff::units::ANGSTROM_TO_BOHR;
 use crate::shellff::{
     detect_fragments_pbc, unwrap_positions_pbc, FarFieldMode, GraphReference, PbcOptions,
@@ -293,11 +293,14 @@ impl PyShellffModel {
         shell_opts: ShellOptions,
         backend: PbcBackend,
         electric_field: [f64; 3],
+        charge_predict_tol: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let model = &self.inner;
         let r = py
             .allow_threads(|| {
-                eval_model_pbc_in_field(model, pos, cell, pbc_opts, shell_opts, backend, electric_field)
+                eval_model_pbc_with_predictor(
+                    model, pos, cell, pbc_opts, shell_opts, backend, electric_field, charge_predict_tol,
+                )
             })
             .map_err(verr)?;
         let d = PyDict::new_bound(py);
@@ -308,6 +311,10 @@ impl PyShellffModel {
         d.set_item("charges", vec1(py, &r.charges))?;
         d.set_item("dipoles", rows(py, &r.dipoles)?)?;
         d.set_item("pcg_iters", r.stats.pcg_iterations)?;
+        if let Some(info) = r.prediction {
+            d.set_item("charge_prediction", info.mode.as_str())?;
+            d.set_item("charge_residual", info.relative_residual)?;
+        }
         let t = &r.terms;
         let terms = PyDict::new_bound(py);
         for (k, v) in [
@@ -457,7 +464,8 @@ impl PyShellffModel {
     /// Keep mobile ions unwrapped for continuous field energy.
     /// Opt-in non-periodic linear-scaling modes: `far_field="fmm"` (`O(N)` symmetric Cartesian FMM)
     /// or `far_field="cutoff"` (`O(N)` Wolf/DSF cutoff). Opt-in MD acceleration: `warm_start_order=4`
-    /// (ASPC extrapolation), `pcg_tol`, and `tcg_steps`.
+    /// (ASPC extrapolation), `pcg_tol`, and `tcg_steps`. For periodic MD,
+    /// `charge_predict_tol` enables a guarded atomic predictor with up to six corrections.
     #[pyo3(signature = (
         pos,
         cell=None,
@@ -478,6 +486,7 @@ impl PyShellffModel {
         tcg_steps=None,
         pbc_backend="cpu",
         electric_field=None,
+        charge_predict_tol=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn eval<'py>(
@@ -501,6 +510,7 @@ impl PyShellffModel {
         tcg_steps: Option<usize>,
         pbc_backend: &str,
         electric_field: Option<[f64; 3]>,
+        charge_predict_tol: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let backend = match pbc_backend {
             "cpu" => PbcBackend::Cpu,
@@ -509,6 +519,7 @@ impl PyShellffModel {
             _ => return Err(verr("pbc_backend must be 'cpu', 'cuda', or 'cuda-mixed'")),
         };
         let pos = points(&pos, Some(self.z.len()), "pos")?;
+        let warm_start_order = warm_start_order.or(charge_predict_tol.map(|_| 4));
         let shell_opts = parse_shell_options_override(
             self.inner.options,
             far_field,
@@ -531,7 +542,11 @@ impl PyShellffModel {
             )?;
             return self.eval_pbc_dict(
                 py, &pos, &cell_mat, pbc_opts, shell_opts, backend, electric_field.unwrap_or([0.0; 3]),
+                charge_predict_tol,
             );
+        }
+        if charge_predict_tol.is_some() {
+            return Err(verr("charge_predict_tol requires a periodic cell"));
         }
         if electric_field.is_some() {
             return Err(verr("electric_field requires a periodic cell"));
@@ -685,7 +700,7 @@ fn optimize<'py>(
     }
     let fm = opt.fmax();
     let d = if let Some(c) = cell_mat {
-        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts, model.inner.options, PbcBackend::Cpu, [0.0; 3])?
+        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts, model.inner.options, PbcBackend::Cpu, [0.0; 3], None)?
     } else {
         model.eval_dict(py, &opt.pos, model.inner.options)?
     };

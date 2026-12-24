@@ -5,7 +5,7 @@
 #include "pbc_pcg_kernels.cuh"
 
 struct SolveInput {
-    int atoms, real_pairs, edges, dipoles, max_steps;
+    int atoms, real_pairs, edges, dipoles, max_steps, corrector;
     double tolerance;
     const void* ewald;
     const SplitEdge* split;
@@ -57,6 +57,7 @@ struct Work {
     Polar* polar;
     double *influence, *grid, *diag_q, *diag_mu, *q, *potential;
     double *b, *inv_diag, *x, *h, *r, *z, *p;
+    double *saved_phi, *saved_mu;
     cufftDoubleComplex* frequency;
     Dots* dots;
     PcgState* state;
@@ -132,7 +133,7 @@ int allocate(Work& w, const SolveInput& v, int n, const double* guess) {
     const std::size_t a = v.atoms, p = v.real_pairs, e = v.edges;
     const auto bytes = e * sizeof(SplitEdge) +
         (a + 1) * 2 * sizeof(int) + p * 2 * (sizeof(Radial) + sizeof(Polar)) +
-        (a * 4 + n * std::size_t(7)) * sizeof(double) +
+        (a * (v.corrector ? 8 : 4) + n * std::size_t(7)) * sizeof(double) +
         sizeof(Dots) + sizeof(PcgState) + 512;  // Typed slice alignment.
     if (!w.host_state) CUDA_OK(cudaMallocHost(&w.host_state, sizeof(PcgState)));
     if (int rc = reserve(w.storage, w.capacity, bytes > w.capacity ? bytes + bytes / 8 : bytes)) return rc;
@@ -155,6 +156,10 @@ int allocate(Work& w, const SolveInput& v, int n, const double* guess) {
     w.r = w.slice<double>(n);
     w.z = w.slice<double>(n);
     w.p = w.slice<double>(n);
+    if (v.corrector) {
+        w.saved_phi = w.slice<double>(a);
+        w.saved_mu = w.slice<double>(3 * a);
+    }
     w.dots = w.slice<Dots>(1);
     w.state = w.slice<PcgState>(1);
 
@@ -236,6 +241,12 @@ int solve(const SolveInput& v, double* x, SolveOutput& out, double* potential, d
     }
     if (b2 == 0.0) {
         for (int i = 0; i < n; ++i) x[i] = 0.0;
+        if (v.corrector) {
+            for (int i = 0; i < v.atoms; ++i) potential[i] = 0.0;
+            if (v.dipoles) for (int i = 0; i < 3 * v.atoms; ++i) out_mu[i] = 0.0;
+            out = {0, 1};
+            return 0;
+        }
     }
     const double target = v.tolerance * std::sqrt(b2);
     auto& mesh = shellff_cuda_ewald_mesh(v.ewald);
@@ -258,6 +269,10 @@ int solve(const SolveInput& v, double* x, SolveOutput& out, double* potential, d
     out = {0, 1};
     if (b2 != 0.0) {
         if (int rc = apply(w, v, w.x, nr, nf)) return rc;
+        if (v.corrector) {
+            CUDA_OK(cudaMemcpyAsync(w.saved_phi, w.potential, v.atoms * sizeof(double), cudaMemcpyDeviceToDevice, w.stream));
+            if (v.dipoles) CUDA_OK(cudaMemcpyAsync(w.saved_mu, w.h + v.edges, 3 * v.atoms * sizeof(double), cudaMemcpyDeviceToDevice, w.stream));
+        }
         CUDA_OK(cudaMemsetAsync(w.state, 0, sizeof(PcgState), w.stream));
         start_pcg<<<blocks(n), threads, 0, w.stream>>>(w.b, w.h, w.inv_diag, n, w.r, w.z, w.p);
         if (int rc = prepare_direction(w, n, target, v.max_steps)) return rc;
@@ -270,21 +285,29 @@ int solve(const SolveInput& v, double* x, SolveOutput& out, double* potential, d
                 if (int rc = apply(w, v, w.p, nr, nf)) return rc;
                 if (int rc = reduce_dots(w, n, {w.p, w.h, w.h})) return rc;
                 choose_step<<<1, 1, 0, w.stream>>>(w.state, w.dots);
+                if (v.corrector) {
+                    accumulate_fields<<<blocks(v.atoms), threads, 0, w.stream>>>(
+                        w.potential, w.h + v.edges, w.state, v.atoms, v.dipoles, w.saved_phi, w.saved_mu);
+                }
                 update_pcg<<<blocks(n), threads, 0, w.stream>>>(w.p, w.h, w.inv_diag, w.state, n, w.x, w.r, w.z);
                 if (int rc = prepare_direction(w, n, target, v.max_steps)) return rc;
             }
             CUDA_OK(cudaMemcpyAsync(w.host_state, w.state, sizeof(PcgState), cudaMemcpyDeviceToHost, w.stream));
+            if (v.corrector && submitted == v.max_steps) break;
             CUDA_OK(cudaStreamSynchronize(w.stream));
         } while (w.host_state->status == running);
-        out = {w.host_state->iterations, int(w.host_state->status == converged)};
     }
-    CUDA_OK(w.upload(w.q, v.formal, v.atoms));
-    if (v.edges) spread_split<<<blocks(v.edges), threads, 0, w.stream>>>(w.edges, w.x, v.edges, w.q);
-    if (int rc = apply_atoms(w, v, w.x + v.edges, nr, nf)) return rc;
+    if (!v.corrector) {
+        CUDA_OK(w.upload(w.q, v.formal, v.atoms));
+        if (v.edges) spread_split<<<blocks(v.edges), threads, 0, w.stream>>>(w.edges, w.x, v.edges, w.q);
+        if (int rc = apply_atoms(w, v, w.x + v.edges, nr, nf)) return rc;
+    }
     if (n) CUDA_OK(cudaMemcpyAsync(x, w.x, n * sizeof(double), cudaMemcpyDeviceToHost, w.stream));
-    CUDA_OK(cudaMemcpyAsync(potential, w.potential, v.atoms * sizeof(double), cudaMemcpyDeviceToHost, w.stream));
-    if (v.dipoles) CUDA_OK(cudaMemcpyAsync(out_mu, w.h + v.edges, 3 * v.atoms * sizeof(double), cudaMemcpyDeviceToHost, w.stream));
-    return cudaStreamSynchronize(w.stream);
+    CUDA_OK(cudaMemcpyAsync(potential, v.corrector ? w.saved_phi : w.potential, v.atoms * sizeof(double), cudaMemcpyDeviceToHost, w.stream));
+    if (v.dipoles) CUDA_OK(cudaMemcpyAsync(out_mu, v.corrector ? w.saved_mu : w.h + v.edges, 3 * v.atoms * sizeof(double), cudaMemcpyDeviceToHost, w.stream));
+    CUDA_OK(cudaStreamSynchronize(w.stream));
+    if (b2 != 0.0) out = {w.host_state->iterations, int(w.host_state->status == converged)};
+    return 0;
 }
 
 }  // namespace

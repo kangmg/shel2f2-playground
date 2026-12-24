@@ -147,6 +147,20 @@ __global__ void choose_step(PcgState* state, const Dots* curv) {
     ++state->iterations;
 }
 
+// The electrostatic operator is linear at fixed geometry. Carry its atomic
+// outputs along with x += step * p to save the final real-space and FFT pass.
+__global__ void accumulate_fields(
+    const double* phi, const double* mu, const PcgState* state, int atoms, bool dipoles,
+    double* saved_phi, double* saved_mu
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= atoms || state->status != running) return;
+    saved_phi[i] += state->step * phi[i];
+    if (dipoles) {
+        for (int k = 3 * i; k < 3 * i + 3; ++k) saved_mu[k] += state->step * mu[k];
+    }
+}
+
 __global__ void update_pcg(
     const double* p, const double* ap, const double* inv_diag, const PcgState* state, int n,
     double* x, double* r, double* z

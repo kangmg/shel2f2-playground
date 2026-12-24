@@ -239,6 +239,7 @@ class ShellffEngine(Engine):
                 "charges": np.asarray(r["charges"], dtype=np.float64),
                 "induced_dipoles": np.asarray(r["dipoles"], dtype=np.float64) if r.get("dipoles") is not None else None,
                 "pcg_iters": int(r.get("pcg_iters", 0)),
+                **{k: r[k] for k in ("charge_prediction", "charge_residual") if k in r},
             }
         r = self.model.eval(pos_a, **eval_kwargs)
         return {
@@ -393,6 +394,9 @@ class ShellffCalculator(_ASECalculator):
             "charges": np.asarray(res["charges"], dtype=np.float64),
         }
         if is_pbc:
+            for key in ("pcg_iters", "charge_prediction", "charge_residual"):
+                if key in res:
+                    self.results[key] = res[key]
             s = np.asarray(res["stress"], dtype=np.float64)
             # ASE Voigt-6 order: (xx, yy, zz, yz, xz, xy) in eV/A^3
             self.results["stress"] = np.array(

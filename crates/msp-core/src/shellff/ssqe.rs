@@ -217,14 +217,68 @@ impl<'a> EdgeLookup<'a> {
 pub(crate) struct AspcHistory {
     /// Newest first (`frames[0]` is `t`, `frames[1]` is `t - dt`, ...), capped at 6 entries.
     frames: std::collections::VecDeque<WarmGuess>,
+    // The periodic predictor uses per-atom chemical potentials and induced
+    // dipoles. No contact indices or periodic image matching are required.
+    atomic: std::collections::VecDeque<AtomicGuess>,
+    pub(super) predicted_steps: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AtomicGuess {
+    pub potential: Vec<f64>,
+    pub mu: Vec<[f64; 3]>,
+}
+
+fn extrapolation_coefficients(k: usize) -> &'static [f64] {
+    match k {
+        1 => &[1.0],
+        2 => &[2.0, -1.0],
+        3 => &[3.0, -3.0, 1.0],
+        4 => &[4.0, -6.0, 4.0, -1.0],
+        5 => &[5.0, -10.0, 10.0, -5.0, 1.0],
+        _ => &[6.0, -15.0, 20.0, -15.0, 6.0, -1.0],
+    }
 }
 
 impl AspcHistory {
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
+        self.atomic.clear();
+        self.predicted_steps = 0;
+    }
+
+    pub(super) fn push_atomic(&mut self, guess: AtomicGuess, accepted: bool) {
+        self.frames.clear();
+        self.predicted_steps = if accepted { self.predicted_steps + 1 } else { 0 };
+        self.atomic.push_front(guess);
+        self.atomic.truncate(6);
+    }
+
+    pub(super) fn predict_atomic(&self, n: usize, order: usize) -> Option<AtomicGuess> {
+        if self.atomic.len() < order {
+            return None;
+        }
+        let mut potential = vec![0.0; n];
+        let mut mu = vec![[0.0; 3]; n];
+        for (frame, &c) in self.atomic.iter().zip(extrapolation_coefficients(order)) {
+            if frame.potential.len() != n || frame.mu.len() != n {
+                return None;
+            }
+            for (value, old) in potential.iter_mut().zip(&frame.potential) {
+                *value += c * old;
+            }
+            for (value, old) in mu.iter_mut().zip(&frame.mu) {
+                for a in 0..3 {
+                    value[a] += c * old[a];
+                }
+            }
+        }
+        Some(AtomicGuess { potential, mu })
     }
 
     pub(crate) fn push(&mut self, guess: WarmGuess) {
+        self.atomic.clear();
+        self.predicted_steps = 0;
         if self.frames.front().is_some_and(|f| f.n_atoms != guess.n_atoms) {
             self.frames.clear();
         }
@@ -259,13 +313,7 @@ impl AspcHistory {
                 ],
             }
         } else {
-            match k {
-                2 => &[2.0, -1.0],
-                3 => &[3.0, -3.0, 1.0],
-                4 => &[4.0, -6.0, 4.0, -1.0],
-                5 => &[5.0, -10.0, 10.0, -5.0, 1.0],
-                _ => &[6.0, -15.0, 20.0, -15.0, 6.0, -1.0],
-            }
+            extrapolation_coefficients(k)
         };
         let n = latest.n_atoms;
         let mut mu = vec![[0.0; 3]; n];

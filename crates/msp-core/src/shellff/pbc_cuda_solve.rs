@@ -24,6 +24,7 @@ pub(super) struct Solve<'a> {
     pub inv_diag: &'a [f64],
     pub tolerance: f64,
     pub max_steps: usize,
+    pub corrector: bool,
 }
 
 #[repr(C)]
@@ -33,6 +34,7 @@ struct Input {
     edges: c_int,
     dipoles: c_int,
     max_steps: c_int,
+    corrector: c_int,
     tolerance: f64,
     ewald: *const c_void,
     split: *const SplitEdge,
@@ -128,6 +130,7 @@ pub(super) fn solve(
         edges: bounded_count(edges.len(), 1)?,
         dipoles: c_int::from(dipoles),
         max_steps: bounded_count(solve.max_steps, 1)?,
+        corrector: c_int::from(solve.corrector),
         tolerance: solve.tolerance,
         ewald: ewald.handle(),
         split: edges.as_ptr(),
@@ -158,6 +161,18 @@ pub(super) fn solve(
         )
     };
     check_status(status, "solve")?;
+    // The short corrector accumulates the operator on the *change* in charge.
+    // Restore the formal-charge contribution already evaluated in Ewald setup.
+    if solve.corrector {
+        for (i, s) in ewald.summary.iter().enumerate() {
+            stationary.potential[i] += diag_q[i] * formal[i] + s.formal_phi;
+            if dipoles {
+                for a in 0..3 {
+                    stationary.dipoles[3 * i + a] += s.formal_gradient[a];
+                }
+            }
+        }
+    }
     let outcome = PcgOutcome {
         iterations: usize::try_from(output.iterations).map_err(|_| size_error())?,
         converged: output.converged != 0,

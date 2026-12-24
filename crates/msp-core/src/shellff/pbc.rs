@@ -321,6 +321,33 @@ pub struct ShellffPbcResult {
     pub dipoles: Vec<[f64; 3]>,
     pub terms: EnergyTerms,
     pub stats: SolveStats,
+    /// Optional periodic predictor diagnostics. The residual is for the returned state.
+    pub prediction: Option<ChargePrediction>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChargePrediction {
+    pub mode: PredictionMode,
+    pub relative_residual: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredictionMode {
+    Warmup,
+    Accepted,
+    Refresh,
+    Fallback,
+}
+
+impl PredictionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warmup => "warmup",
+            Self::Accepted => "accepted",
+            Self::Refresh => "refresh",
+            Self::Fallback => "fallback",
+        }
+    }
 }
 
 #[inline]
@@ -2613,6 +2640,36 @@ pub fn eval_model_pbc_in_field(
     backend: PbcBackend,
     field_v_per_ang: [f64; 3],
 ) -> Result<ShellffPbcResult, ShellffError> {
+    eval_model_pbc_with_predictor(
+        model, pos_ang, cell_ang, pbc_opts, shell_opts, backend, field_v_per_ang, None,
+    )
+}
+
+/// Optional periodic MD predictor with a residual-checked adaptive corrector.
+/// Strict PCG is used during startup, on rejected predictions and for refreshes.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_model_pbc_with_predictor(
+    model: &ShellffModel,
+    pos_ang: &[[f64; 3]],
+    cell_ang: &[[f64; 3]; 3],
+    pbc_opts: PbcOptions,
+    shell_opts: ShellOptions,
+    backend: PbcBackend,
+    field_v_per_ang: [f64; 3],
+    charge_predict_tol: Option<f64>,
+) -> Result<ShellffPbcResult, ShellffError> {
+    if let Some(tol) = charge_predict_tol {
+        if !(shell_opts.pcg_tol > 0.0 && shell_opts.pcg_tol <= tol && tol < 1.0) {
+            return Err(ShellffError::InvalidInput(
+                "charge_predict_tol must satisfy 0 < pcg_tol <= charge_predict_tol < 1".into(),
+            ));
+        }
+        if shell_opts.tcg_steps != 0 {
+            return Err(ShellffError::InvalidInput(
+                "charge_predict_tol cannot be combined with tcg_steps".into(),
+            ));
+        }
+    }
     if !field_v_per_ang.iter().all(|x| x.is_finite()) {
         return Err(ShellffError::InvalidInput("electric_field must be finite".into()));
     }
@@ -2737,8 +2794,27 @@ pub fn eval_model_pbc_in_field(
     }
 
     let mut x = vec![0.0; ne + nd];
-    // Warm-start from cached WarmGuess / ASPC predictor if available
-    if let Ok(guard) = model.warm.try_lock() {
+    let mut mode = PredictionMode::Warmup;
+    if charge_predict_tol.is_some() {
+        if let Ok(guard) = model.warm.try_lock() {
+            if let Some(prev) = guard.predict_atomic(n, opts.warm_start_order.clamp(1, 6)) {
+                // Reconstruct u = p/sqrt(sigma) on today's edges, including
+                // newly formed contacts and each distinct periodic image.
+                for (b, pe) in pbc_edges.iter().enumerate() {
+                    let e = &pe.edge;
+                    x[b] = -root[b] * (prev.potential[e.i] - prev.potential[e.j] + e.bias);
+                }
+                for (k, slot) in x[ne..].iter_mut().enumerate() {
+                    *slot = prev.mu[k / 3][k % 3];
+                }
+                mode = if guard.predicted_steps >= 15 {
+                    PredictionMode::Refresh
+                } else {
+                    PredictionMode::Accepted
+                };
+            }
+        }
+    } else if let Ok(guard) = model.warm.try_lock() {
         if let Some(prev) =
             guard.predict(opts.warm_start_order, sys.bonds.len(), opts.tcg_steps > 0)
         {
@@ -2907,7 +2983,7 @@ pub fn eval_model_pbc_in_field(
     } else {
         opts.pcg_max_iter.max(500)
     };
-    let solve_cpu = |recip: &RecipBackend, x: &mut [f64]| {
+    let solve_cpu = |recip: &RecipBackend, x: &mut [f64], max_it: usize, tol: f64| {
         let mut q_tmp = vec![0.0; n];
         let mut w_tmp = vec![0.0; n];
         pcg(
@@ -2932,87 +3008,132 @@ pub fn eval_model_pbc_in_field(
             &inv_diag,
             &rhs,
             x,
-            opts.pcg_tol,
+            tol,
             max_it,
         )
     };
-    let (outcome, stationary) = match &recip {
-        Electrostatics::Cpu(table) => (solve_cpu(table, &mut x), Stationary::Evaluate(table)),
-        #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
-        Electrostatics::Cuda(ewald) => {
-            use super::pbc_cuda_solve::{self, Operator, Solve, SplitEdge};
-            let atom_index = |i: usize| {
-                i32::try_from(i).ok().filter(|_| i < n).ok_or_else(|| {
-                    ShellffError::InvalidInput("CUDA Ewald atom index is out of bounds".into())
-                })
-            };
-            let split = pbc_edges
-                .iter()
-                .zip(&root)
-                .map(|(p, &root)| {
-                    Ok(SplitEdge {
-                        i: atom_index(p.edge.i)?,
-                        j: atom_index(p.edge.j)?,
-                        root,
+    let mut iterations = 0;
+    let (q, mu_flat, mut v, out_mu, prediction) = loop {
+        // A rejected prediction retries once with the original tolerance
+        // and iteration limit, starting from the corrected state.
+        let (corrector, max_it, tol) = match (mode, charge_predict_tol) {
+            (PredictionMode::Accepted, Some(tol)) => (true, 6, tol),
+            _ => (false, max_it, opts.pcg_tol),
+        };
+        let (outcome, stationary) = match &recip {
+            Electrostatics::Cpu(table) => (solve_cpu(table, &mut x, max_it, tol), Stationary::Evaluate(table)),
+            #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+            Electrostatics::Cuda(ewald) => {
+                use super::pbc_cuda_solve::{self, Operator, Solve, SplitEdge};
+                let atom_index = |i: usize| {
+                    i32::try_from(i).ok().filter(|_| i < n).ok_or_else(|| {
+                        ShellffError::InvalidInput("CUDA Ewald atom index is out of bounds".into())
                     })
-                })
-                .collect::<Result<Vec<_>, ShellffError>>()?;
-            let self_q = TWO_OVER_SQRT_PI * kappa;
-            let diag_q: Vec<_> = sys.eta.iter().map(|&eta| eta - self_q).collect();
-            let diag_mu: Vec<_> = if opts.dipoles {
-                sys.alpha
+                };
+                let split = pbc_edges
                     .iter()
-                    .map(|&alpha| 1.0 / alpha - self_mu)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let (outcome, stationary) = pbc_cuda_solve::solve(
-                Operator {
-                    ewald,
-                    edges: &split,
-                    diag_q: &diag_q,
-                    diag_mu: &diag_mu,
-                    formal: &sys.q_formal,
-                },
-                Solve {
-                    rhs: &rhs,
-                    inv_diag: &inv_diag,
-                    tolerance: opts.pcg_tol,
-                    max_steps: max_it,
-                },
-                &mut x,
-            )?;
-            (outcome, Stationary::Computed(stationary.potential, stationary.dipoles))
+                    .zip(&root)
+                    .map(|(p, &root)| {
+                        Ok(SplitEdge {
+                            i: atom_index(p.edge.i)?,
+                            j: atom_index(p.edge.j)?,
+                            root,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, ShellffError>>()?;
+                let self_q = TWO_OVER_SQRT_PI * kappa;
+                let diag_q: Vec<_> = sys.eta.iter().map(|&eta| eta - self_q).collect();
+                let diag_mu: Vec<_> = if opts.dipoles {
+                    sys.alpha
+                        .iter()
+                        .map(|&alpha| 1.0 / alpha - self_mu)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let (outcome, stationary) = pbc_cuda_solve::solve(
+                    Operator {
+                        ewald,
+                        edges: &split,
+                        diag_q: &diag_q,
+                        diag_mu: &diag_mu,
+                        formal: &sys.q_formal,
+                    },
+                    Solve {
+                        rhs: &rhs,
+                        inv_diag: &inv_diag,
+                        tolerance: tol,
+                        max_steps: max_it,
+                        corrector,
+                    },
+                    &mut x,
+                )?;
+                (outcome, Stationary::Computed(stationary.potential, stationary.dipoles))
+            }
+        };
+        if !outcome.converged && !corrector && opts.tcg_steps == 0 {
+            return Err(ShellffError::SingularSystem(
+                "periodic Ewald PCG solver did not converge (non-positive-definite Hessian or iteration cap hit)".into(),
+            ));
         }
-    };
-    if !outcome.converged && opts.tcg_steps == 0 {
-        return Err(ShellffError::SingularSystem(
-            "periodic Ewald PCG solver did not converge (non-positive-definite Hessian or iteration cap hit)".into(),
-        ));
-    }
 
-    let mut dq = vec![0.0; n];
-    spread(&x[..ne], &mut dq);
-    let q: Vec<f64> = sys.q_formal.iter().zip(&dq).map(|(a, b)| a + b).collect();
-    let mu_flat = if opts.dipoles {
-        x[ne..].to_vec()
-    } else {
-        vec![0.0; 3 * n]
-    };
+        let mut dq = vec![0.0; n];
+        spread(&x[..ne], &mut dq);
+        let q: Vec<f64> = sys.q_formal.iter().zip(&dq).map(|(a, b)| a + b).collect();
+        let mu_flat = if opts.dipoles {
+            x[ne..].to_vec()
+        } else {
+            vec![0.0; 3 * n]
+        };
 
-    // Evaluate stationary Ewald charge-functional energy & chemical potentials `v`
-    let (mut v, out_mu) = match stationary {
-        Stationary::Evaluate(table) => {
-            let mut potential = vec![0.0; n];
-            let mut dipoles = vec![0.0; nd];
-            apply_ewald_coupled(
-                sys, &pairs, table, &q, &mu_flat, &mut potential, &mut dipoles, opts.dipoles,
-            );
-            (potential, dipoles)
-        }
-        #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
-        Stationary::Computed(potential, dipoles) => (potential, dipoles),
+        // Atomic fields for this candidate, including the formal charges.
+        let (v, out_mu) = match stationary {
+            Stationary::Evaluate(table) => {
+                let mut potential = vec![0.0; n];
+                let mut dipoles = vec![0.0; nd];
+                apply_ewald_coupled(
+                    sys, &pairs, table, &q, &mu_flat, &mut potential, &mut dipoles, opts.dipoles,
+                );
+                (potential, dipoles)
+            }
+            #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+            Stationary::Computed(potential, dipoles) => (potential, dipoles),
+        };
+
+        iterations += outcome.iterations;
+        let prediction = if let Some(tol) = charge_predict_tol {
+            // Check both blocks of Hx-b. The returned fields already include
+            // q_formal, so only permanent and external fields remain to subtract.
+            let mut r2 = 0.0;
+            for (b, pe) in pbc_edges.iter().enumerate() {
+                let e = &pe.edge;
+                let g = v[e.i] + chi_eff[e.i] - v[e.j] - chi_eff[e.j] + e.bias;
+                r2 += (x[b] + root[b] * g).powi(2);
+            }
+            for (k, &value) in out_mu.iter().enumerate() {
+                let perm = if has_mp { field_mu_perm[k] } else { 0.0 };
+                r2 += (value - perm - field[k % 3]).powi(2);
+            }
+            let b2 = rhs.iter().map(|v| v * v).sum::<f64>();
+            let relative_residual = if b2 == 0.0 { r2.sqrt() } else { (r2 / b2).sqrt() };
+            let breakdown = !outcome.converged && outcome.iterations < max_it;
+            if corrector && (breakdown || !relative_residual.is_finite() || relative_residual > tol) {
+                if breakdown || !relative_residual.is_finite() {
+                    x.fill(0.0);
+                }
+                mode = PredictionMode::Fallback;
+                continue;
+            }
+            if !relative_residual.is_finite() || relative_residual > tol {
+                return Err(ShellffError::SingularSystem(
+                    "periodic charge residual exceeds charge_predict_tol after full PCG".into(),
+                ));
+            }
+            Some(ChargePrediction { mode, relative_residual })
+        } else {
+            None
+        };
+        break (q, mu_flat, v, out_mu, prediction);
     };
 
     let q_tot: f64 = q.iter().sum();
@@ -3037,11 +3158,19 @@ pub fn eval_model_pbc_in_field(
     let mut p_edge = Vec::with_capacity(ne);
     let mut inter_edges = 0usize;
     let mut ct_sign_violations = 0usize;
-    for pe in &pbc_edges {
+    for (b, pe) in pbc_edges.iter().enumerate() {
         let e = &pe.edge;
-        let gi = v[e.i] - v[e.j] + e.bias;
-        let pi_val = -e.sigma * gi;
-        e_full += -e.bias * e.sigma * gi + 0.5 * e.sigma * gi * gi;
+        let drive = v[e.i] - v[e.j] + e.bias;
+        let (gi, pi_val) = if prediction.is_some() {
+            // Evaluate the actual split-charge functional at the corrected
+            // state. The stationarity substitution incurs first-order error.
+            let split = root[b] * x[b];
+            e_full += e.bias * split + 0.5 * x[b] * x[b];
+            (if root[b] > 0.0 { -x[b] / root[b] } else { drive }, split)
+        } else {
+            e_full += -e.bias * e.sigma * drive + 0.5 * e.sigma * drive * drive;
+            (drive, -e.sigma * drive)
+        };
         if e.inter {
             inter_edges += 1;
             if e.bias != 0.0 && gi * e.bias < 0.0 {
@@ -3454,15 +3583,22 @@ pub fn eval_model_pbc_in_field(
     let force_scale = -HARTREE_TO_EV * ANGSTROM_TO_BOHR;
     // Publish the next ASPC guess only after all force components succeeded.
     if let Ok(mut slot) = model.warm.try_lock() {
-        slot.push(WarmGuess {
-            n_atoms: n,
-            edge_p: pbc_edges
-                .iter()
-                .zip(&p_edge)
-                .map(|(pe, &pv)| (pe.edge.i, pe.edge.j, pv))
-                .collect(),
-            mu: mu_ind,
-        });
+        if let Some(info) = prediction {
+            slot.push_atomic(
+                super::ssqe::AtomicGuess { potential: v, mu: mu_ind },
+                info.mode == PredictionMode::Accepted,
+            );
+        } else {
+            slot.push(WarmGuess {
+                n_atoms: n,
+                edge_p: pbc_edges
+                    .iter()
+                    .zip(&p_edge)
+                    .map(|(pe, &pv)| (pe.edge.i, pe.edge.j, pv))
+                    .collect(),
+                mu: mu_ind,
+            });
+        }
     }
     Ok(ShellffPbcResult {
         energy_ev: terms.total() * HARTREE_TO_EV,
@@ -3472,9 +3608,10 @@ pub fn eval_model_pbc_in_field(
         charges: q,
         dipoles: mu_tot.iter().map(|m| m.map(|x| x * BOHR_TO_ANGSTROM)).collect(),
         terms: terms.scaled(HARTREE_TO_EV),
+        prediction,
         stats: SolveStats {
             dense: false,
-            pcg_iterations: outcome.iterations,
+            pcg_iterations: iterations,
             pcg_failed: false,
             inter_edges,
             ct_sign_violations,

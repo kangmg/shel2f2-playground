@@ -991,7 +991,7 @@ fn build_edges(
             let (i, j) = (pair.i as usize, pair.j as usize);
             let amplitude = sys.ct_c[i] * sys.ct_c[j];
             if !pair.inter
-                || sys.ct_class[i] * sys.ct_class[j] != -1
+                || !super::params::ct_pair_allowed(sys.ct_class[i], sys.ct_class[j])
                 || amplitude == 0.0
                 || pair.r >= opts.r_off
             {
@@ -1020,7 +1020,7 @@ fn build_edges(
             // Donor-acceptor contacts only: same-class pairs would carry nothing but the
             // electrostatically driven (wrong-direction) flow.
             if sys.frag[i] == sys.frag[j]
-                || sys.ct_class[i] * sys.ct_class[j] != -1
+                || !super::params::ct_pair_allowed(sys.ct_class[i], sys.ct_class[j])
                 || amplitude == 0.0
             {
                 continue;
@@ -2323,6 +2323,7 @@ mod large_fast_tests {
             sigma_c: Vec::new(),
             sigma_holes: Vec::new(),
             solid_overlay: None,
+            solid_atom_mask: Vec::new(),
         }
     }
 

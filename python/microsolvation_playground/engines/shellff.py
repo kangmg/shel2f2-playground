@@ -174,7 +174,7 @@ def _prepare_mixed_solid_topology(z, pos, charge, fragment_ids, formal_charges, 
     el_map = {int(k): str(v) for k, v in (overlay_dict.get("element_map", {}) if overlay_dict else {}).items()}
 
     if atom_solid_types is not None:
-        resolved = [None if (x is None or x == "") else str(x) for x in atom_solid_types]
+        resolved = [None if (x is None or str(x).strip() in ("", "_", "None")) else str(x) for x in atom_solid_types]
         if len(resolved) != n:
             raise ValueError(f"atom_solid_types length {len(resolved)} != n_atoms {n}")
     else:
@@ -485,7 +485,10 @@ class ShellffCalculator(_ASECalculator):
         q = int(self.atoms.info.get("charge", self._charge))
         ast = self._atom_solid_types
         if ast is None and "shellff_type" in self.atoms.arrays:
-            ast = [None if (x is None or str(x) == "") else str(x) for x in self.atoms.arrays["shellff_type"]]
+            ast = [
+                None if (x is None or str(x).strip() in ("", "_", "None")) else str(x)
+                for x in self.atoms.arrays["shellff_type"]
+            ]
         sig = (z.tobytes(), q, is_pbc, tuple(ast) if ast is not None else None)
         if (
             self._engine is None

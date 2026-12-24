@@ -459,6 +459,7 @@ spec = md.dacf_ir_spectrum(traj["dipoles"], dt_fs=0.5, max_cm1=4200.0)
 | `pbc_method` | `"direct"` | `"direct"` \| `"spme"` | Reciprocal-space Ewald algorithm for 3D PBC. |
 | `pbc_backend` | `"cpu"` | `"cpu"` \| `"cuda"` \| `"cuda-mixed"` | CUDA requires a CUDA-enabled build and a periodic cell. Use `"spme"` to offload electrostatics. |
 | `electric_field` | `None` | 3 floats in V/Å | Uniform Cartesian electric field in 3D periodic calculations. |
+| `slab_axis` | `None` | `0`\|`1`\|`2`\|`"x"`\|`"y"`\|`"z"` | Variational Yeh–Berkowitz 2D slab dipole correction $E_{\text{slab}} = \frac{2\pi}{V} M_{\hat{n}}^2$ for periodic slabs with vacuum along the chosen axis (CPU Direct & SPME, exact analytical forces and stress). |
 | `r_cut_ewald` | `9.525` | Å | PBC real-space Ewald / Slater / Thole cutoff (`18.0` bohr). |
 | `r_cut_disp` | `12.700` | Å | PBC real-space smooth-switched dispersion / XR cutoff (`24.0` bohr). |
 | `ewald_tol` | `1e-10` | dimensionless | Target Ewald splitting accuracy (determines $\kappa$ and $k_{\text{cut}}$). |
@@ -486,33 +487,44 @@ RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4 python your_script.py
 
 ---
 
-## 7. Solid & Solid–Liquid Interface Overlays (`shellff-solid-overlay-1`)
+## 7. Solid, Solid–Liquid & Solid–Solid Interface Overlays (`shellff-solid-overlay-1`)
 
-To model crystalline solids (ionic halides/oxides, solid electrolytes, zeolites, metallic slabs) and **solid–liquid interfaces** without modifying any built-in molecular ShellFF (`2026.12.10`) parameters, attach a lightweight JSON overlay (`overlay="my_solid.json"` or `dict`). When no overlay is attached, the hot path has zero overhead.
+To model crystalline solids (ionic halides/oxides, solid electrolytes, zeolites, metallic slabs), **solid–liquid interfaces**, and **solid–solid heterojunctions** (e.g., oxide/metal `MgO/Ag` or bimetallic `Cu/Ag`) without modifying any built-in molecular ShellFF (`2026.12.10`) parameters, attach a lightweight JSON overlay (`overlay="my_solid.json"` or `dict`). When no overlay is attached, the hot path has zero overhead.
 
 ### What an overlay provides (all with exact analytical forces & 3×3 stress/virial)
-1. **`solid_types`**: Custom bond-free (or bonded) solid atom types with ShellFF dynamic SQE charges (`q_formal, ct_class, chi, eta_extra, ct_c`) and Thole polarizability (`alpha`).
-2. **`pair_overrides`**: Singularity-free **Damped Buckingham + optional shifted Morse** pair cross-terms for both solid–solid (`Mg_s–O_s`) and solid–solvent (`Mg_s–Ow`) pairs:
-   $$E_{\text{pair}}(r) = s(r; r_{\text{on}}, r_{\text{cut}})\!\left[A e^{-r/\rho} - \frac{C_6}{r^6 + R_0^6} + D\!\left((1 - e^{-\beta(r - r_e)})^2 - 1\right)\right]$$
-3. **`three_body`**: Screened Stillinger-Weber 3-body angular stiffness $\lambda\,g(r_{ij})g(r_{ik})(\cos\theta_{jik} - \cos\theta_0)^2$ ($\lambda \ge 0$).
-4. **`eam`**: Optional Finnis-Sinclair density embedding $c_1(\sqrt{\rho_i + \epsilon^2} - \epsilon) + c_2 \rho_i + c_3 \rho_i^2$ ($c_3 \ge 0$) for metallic slabs/bulk metals.
+1. **`solid_types`**: Custom bond-free (or bonded) solid atom types with ShellFF dynamic SQE charges (`q_formal`, `ct_class` in `-1, 0, +1` or `2` for **metallic image-charge conductors**, `chi`, `eta_extra`, `ct_c`) and Thole polarizability (`alpha`). Bond-free solid sites support fractional static charges (e.g., `Mg +1.55 / O -1.55`, `Ti +2.2 / O -1.1`) provided the total solid charge is an integer, and automatically zero molecular `z_val` core penetration when `ct_class == 2`, `rep_k == 0.0`, or any pair uses `replace_base: true` (unless `"z_val"` is explicitly set).
+2. **`pair_overrides`**: Singularity-free **Damped Buckingham + optional shifted Morse + optional smooth Chebyshev radial basis** (`radial_coeffs_ev`, up to 12 modes with $C^2$ envelope $(1 - r/r_{\text{cut}})^3$) + optional smooth `replace_base` blending for both solid–solid (`Mg_s–O_s`, `Pt_s–Pt_s`) and solid–solvent (`Mg_s–Ow`, `O_s–Hw`, `Pt_s–Ow`) pairs:
+   $$E_{\text{pair}}(r) = s(r; r_{\text{on}}, r_{\text{cut}})\!\left[A e^{-r/\rho} - \frac{C_6}{r^6 + R_0^6} + D\!\left((1 - e^{-\beta(r - r_e)})^2 - 1\right)\right] + \left(1 - \frac{r}{r_{\text{cut}}}\right)^3 \sum_{m=0}^{M-1} c_m T_m(\xi(r))$$
+3. **`three_body`**: Multi-term Stillinger-Weber + bounded **Legendre angular expansion** (`ang_coeffs_ev` for $P_1 \dots P_6$) $g(r_{ij})g(r_{ik})\bigl[\lambda(\cos\theta_{jik} - \cos\theta_0)^2 + \sum_l a_l P_l(\cos\theta_{jik})\bigr]$ capturing octahedral/FCC/tetrahedral geometry and surface adsorption/H-bond angles.
+4. **`eam`**: 1- or **2-channel Finnis-Sinclair density embedding** $F(\rho_0, \rho_1)$ with optional `"directed": true` asymmetric interface densities (`channel: 0` solid coordination, `channel: 1` adsorbate coordination, cross-coupling `c12_ev * rho_0 * rho_1`) for metallic and oxide surfaces.
+5. **2D Slab Electrostatics (`slab_axis="z"`)**: Variational Yeh–Berkowitz dipole correction $E_{\text{slab}} = \frac{2\pi}{V} M_{\hat{n}}^2$ inside the SQE/Thole solver for asymmetric slabs with vacuum.
 
 ### On-the-fly fitting & ASE usage
 
 ```python
 from ase.io import read
-from shellff import ShellffCalculator, SolidFrame, fit_solid_overlay, save_overlay
+from shellff import (
+    ShellffCalculator, SolidFrame,
+    build_interface_overlay_template, fit_solid_overlay, save_overlay,
+)
 
-# 1. Load 20–200 DFT/MLIP periodic frames (energy, forces, stress[, charges])
-frames = [SolidFrame.from_ase(a) for a in read("mgo_dft.extxyz", index=":")]
+# 1. Load DFT/MLIP bulk + clean slab + adsorbate + interface frames (energy, forces, stress)
+frames = [SolidFrame.from_ase(a) for a in read("mgo_h2o_dft.extxyz", index=":")]
 
-# 2. Fit ONLY the solid/interface overlay (base 2026.12.10 molecular params stay 100% frozen)
-fit = fit_solid_overlay(frames, overlay_template, fit_c6=True, fit_morse=False)
+# 2. Auto-build a complete solid+interface template (Chebyshev radial, Legendre 3-body, 2-ch EAM)
+template = build_interface_overlay_template(frames, solid_types, n_radial=6, n_ang=4)
+
+# 3. Fit ONLY the solid/interface overlay (base 2026.12.10 molecular params stay 100% frozen).
+#    `fit_electrostatics=True` tunes solid ionicity (`q_scale`), polarizability, and CT without
+#    needing reference charges; `energy_alignment="species"` preserves surface & adsorption energies.
+fit = fit_solid_overlay(frames, template, fit_electrostatics=True, energy_alignment="species")
 save_overlay(fit["overlay"], "mgo_water_overlay.json")
 
-# 3. Run fast SPME MD or cell optimization via ASE (tag solid atoms via `shellff_type`)
-atoms.arrays["shellff_type"] = ["Mg_s"] * n_mg + ["O_s"] * n_o + [""] * n_water_atoms
-atoms.calc = ShellffCalculator(overlay="mgo_water_overlay.json", pbc_method="spme", pcg_tol=1e-9)
+# 4. Run fast SPME MD or relaxation on an asymmetric slab with 2D dipole correction
+atoms.arrays["shellff_type"] = ["Mg_s"] * n_mg + ["O_s"] * n_o + ["_"] * n_water_atoms
+atoms.calc = ShellffCalculator(
+    overlay="mgo_water_overlay.json", pbc_method="spme", slab_axis="z", pcg_tol=1e-9,
+)
 ```
 
 See [examples/fit_solid_overlay_demo.py](../examples/fit_solid_overlay_demo.py) for a complete runnable script.

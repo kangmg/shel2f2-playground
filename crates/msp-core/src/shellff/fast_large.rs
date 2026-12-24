@@ -436,7 +436,7 @@ pub(crate) fn build_large_fast(
         let (i, j) = (p.i as usize, p.j as usize);
         let need_map = !p.inter
             || (p.r < opts.r_off
-                && (sys.ct_class[i] * sys.ct_class[j] == -1
+                && (super::params::ct_pair_allowed(sys.ct_class[i], sys.ct_class[j])
                     || (has_sigma && (sys.sigma_c[i] > 0.0 || sys.sigma_c[j] > 0.0))));
         if need_map {
             sr_map.insert((i, j), idx);

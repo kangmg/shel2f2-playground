@@ -175,6 +175,10 @@ pub struct ShellSystem {
     pub sigma_holes: Vec<(usize, usize)>,
     /// Optional compiled solid-state / interface overlay (Damped Buckingham + Morse + 3-body SW + EAM).
     pub solid_overlay: Option<Arc<super::solid::CompiledSolidOverlay>>,
+    /// Per-atom mask of bond-free solid overlay sites (empty when unused). Bond-free solid
+    /// atoms may carry fractional static charges `q_formal` (e.g. `Mg +1.55, O -1.55`) provided
+    /// all solid charges sum to an exact integer; molecular fragments always require integer charge.
+    pub solid_atom_mask: Vec<bool>,
 }
 
 /// Evaluation options (atomic units).
@@ -249,6 +253,13 @@ impl Default for ShellOptions {
 
 fn invalid<T>(msg: String) -> Result<T, ShellffError> {
     Err(ShellffError::InvalidInput(msg))
+}
+
+/// Whether two atoms with the given charge-transfer classes may form an inter-fragment SQE
+/// edge: donor-acceptor (`-1` with `+1`) or metallic conductor (`2` with `2`).
+#[inline]
+pub(crate) fn ct_pair_allowed(ci: i8, cj: i8) -> bool {
+    ci * cj == -1 || (ci == 2 && cj == 2)
 }
 
 impl ShellSystem {
@@ -405,6 +416,11 @@ impl ShellSystem {
             sigma_c: pick_opt(&self.sigma_c),
             sigma_holes: sub_sigma_holes,
             solid_overlay: None,
+            solid_atom_mask: if self.solid_atom_mask.is_empty() {
+                Vec::new()
+            } else {
+                atoms.iter().map(|&i| self.solid_atom_mask[i]).collect()
+            },
         };
         if sub.v3_physics {
             sub.rebuild_intra_near();
@@ -504,6 +520,11 @@ impl ShellSystem {
                     sigma_c: pick_opt(&self.sigma_c),
                     sigma_holes,
                     solid_overlay: None,
+                    solid_atom_mask: if self.solid_atom_mask.is_empty() {
+                        Vec::new()
+                    } else {
+                        atoms.iter().map(|&i| self.solid_atom_mask[i]).collect()
+                    },
                 };
                 if sub.v3_physics {
                     sub.rebuild_intra_near();
@@ -559,8 +580,8 @@ impl ShellSystem {
         if self.frag.len() != n || self.ct_class.len() != n {
             return invalid(format!("frag/ct_class must have length {n}"));
         }
-        if self.ct_class.iter().any(|c| !(-1..=1).contains(c)) {
-            return invalid("ct_class entries must be -1, 0 or +1".into());
+        if self.ct_class.iter().any(|c| !(-1..=2).contains(c)) {
+            return invalid("ct_class entries must be -1, 0, +1 or 2 (metallic)".into());
         }
         for i in 0..n {
             if self.slater_a[i] <= 0.0 || self.alpha[i] <= 0.0 || self.eta[i] <= 0.0 {
@@ -619,14 +640,26 @@ impl ShellSystem {
         }
         let bond_pairs: Vec<(usize, usize)> = self.bonds.iter().map(|b| (b.i, b.j)).collect();
         check_fragments_connected(&self.frag, &bond_pairs)?;
+        let mut has_bond_free_solid = false;
+        let mut solid_total_q = 0.0;
         for atoms in self.fragment_atoms() {
             let total: f64 = atoms.iter().map(|&a| self.q_formal[a]).sum();
-            if (total - total.round()).abs() > 1.0e-8 {
+            let is_bf_solid = atoms.len() == 1
+                && self.solid_atom_mask.get(atoms[0]).copied().unwrap_or(false);
+            if is_bf_solid {
+                has_bond_free_solid = true;
+                solid_total_q += total;
+            } else if (total - total.round()).abs() > 1.0e-8 {
                 return invalid(format!(
                     "fragment {}: formal charges sum to {total:.6}, expected an integer",
                     self.frag[atoms[0]]
                 ));
             }
+        }
+        if has_bond_free_solid && (solid_total_q - solid_total_q.round()).abs() > 1.0e-8 {
+            return invalid(format!(
+                "bond-free solid formal charges sum to {solid_total_q:.6}, expected an integer"
+            ));
         }
         if !(opts.pcg_tol > 0.0 && opts.pcg_tol < 1.0) {
             return invalid("pcg_tol must lie in (0, 1)".into());

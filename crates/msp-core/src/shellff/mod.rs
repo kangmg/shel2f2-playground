@@ -164,7 +164,7 @@ fn interaction_unchecked_cached(
         let mut ov_e = 0.0;
         let mut ov_grad = vec![[0.0; 3]; sys.n_atoms()];
         if let Some(ov) = &sys.solid_overlay {
-            ov_e = ov.eval_nonperiodic(sys, pos, &mut ov_grad);
+            ov_e = ov.eval_nonperiodic(sys, opts, pos, &mut ov_grad);
         }
         return Ok(Interaction {
             energy: ov_e,
@@ -193,7 +193,7 @@ fn interaction_unchecked_cached(
     }
     let mut pair = pairwise::pair_terms(sys, pos, opts, &mut gradient);
     if let Some(ov) = &sys.solid_overlay {
-        pair.exchange_repulsion += ov.eval_nonperiodic(sys, pos, &mut gradient);
+        pair.exchange_repulsion += ov.eval_nonperiodic(sys, opts, pos, &mut gradient);
     }
     let charge_functional = solution.energy - isolated.energy;
     Ok(Interaction {
@@ -545,11 +545,38 @@ impl ShellffModel {
         overlay: Option<&SolidOverlaySpec>,
         atom_solid_types: Option<&[Option<String>]>,
     ) -> Result<Self, ShellffError> {
+        // Use canonical monatomic typing charges for bond-free solid sites during initial
+        // base typing (so metallic q=0 or fractional ionic charges like Mg +1.4 / Na +0.4
+        // never trip the molecular monatomic ion-charge check); `attach_solid_overlay`
+        // immediately restores the exact overlay `q_formal` and validates integer total charge.
+        let init_qf: Vec<f64> = if let Some(ov) = overlay {
+            (0..z.len())
+                .map(|i| {
+                    let chosen = if let Some(ast) = atom_solid_types {
+                        ast.get(i).and_then(|s| s.as_deref())
+                    } else {
+                        ov.element_map.get(&z[i]).map(String::as_str)
+                    };
+                    if chosen.and_then(|s| ov.solid_types.get(s)).is_some_and(|sp| sp.bond_free) {
+                        match z[i] {
+                            3 | 11 | 19 | 37 | 55 => 1.0,
+                            12 | 20 | 30 => 2.0,
+                            9 | 17 | 35 | 53 => -1.0,
+                            _ => formal_charges[i].round(),
+                        }
+                    } else {
+                        formal_charges[i]
+                    }
+                })
+                .collect()
+        } else {
+            formal_charges.to_vec()
+        };
         let mut typed = typed::system_with_typed_table(
             z,
             ref_pos_ang,
             fragment_ids,
-            formal_charges,
+            &init_qf,
             ref_charges,
             bonds,
             &options,
@@ -564,6 +591,7 @@ impl ShellffModel {
                 ov,
                 atom_solid_types,
                 options.kernel,
+                table.ct_gap,
             )?;
             // Sync ref_charges on bond-free 1-atom solid fragments to their overridden q_formal
             let mut frag_count = std::collections::HashMap::<u32, usize>::new();

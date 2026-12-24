@@ -170,6 +170,7 @@ fn topology(model: &ShellffModel, z: &[i32], masses: &[f64]) -> Result<(Vec<Site
         || !opts.core_penetration
         || opts.kernel != CoulombKernel::Slater
         || !sys.sigma_holes.is_empty()
+        || sys.solid_overlay.is_some()
         || !intra.urey_bradley.is_empty()
         || !intra.torsions.is_empty()
         || !intra.impropers.is_empty()

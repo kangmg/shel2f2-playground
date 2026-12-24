@@ -240,6 +240,9 @@ pub struct PbcOptions {
     pub ewald_tol: f64,
     /// Reciprocal-space solver (`Direct` default, or opt-in `O(N log N)` `Spme`).
     pub recip_method: PbcRecipMethod,
+    /// Optional Yeh-Berkowitz 2D slab dipole correction (`Some(0|1|2)` for vacuum along a/b/c).
+    /// Adds `E_slab = (2*pi/V) * M_n^2` variationally inside the SQE/Thole solver.
+    pub slab_axis: Option<usize>,
 }
 
 impl Default for PbcOptions {
@@ -249,6 +252,7 @@ impl Default for PbcOptions {
             r_cut_disp: 24.0,
             ewald_tol: 1.0e-10,
             recip_method: PbcRecipMethod::Direct,
+            slab_axis: None,
         }
     }
 }
@@ -266,6 +270,7 @@ impl PbcOptions {
                 grid_spacing: 1.6,
                 spline_order: 6,
             },
+            slab_axis: None,
         }
     }
 
@@ -299,6 +304,13 @@ impl PbcOptions {
             if spline_order != 4 && spline_order != 6 {
                 return Err(ShellffError::InvalidInput(
                     "spme spline_order must be 4 or 6".into(),
+                ));
+            }
+        }
+        if let Some(axis) = self.slab_axis {
+            if axis >= 3 {
+                return Err(ShellffError::InvalidInput(
+                    "slab_axis must be 0, 1, or 2".into(),
                 ));
             }
         }
@@ -1105,7 +1117,9 @@ impl ContactList {
             offsets.push(start);
             bins.for_each_neighbor(i, |j, image| {
                 // H-bond rows need every acceptor, even if a donor has zero CT amplitude.
-                if classes[j] != -1 && (j <= i || classes[i] * classes[j] != -1) {
+                if classes[j] != -1
+                    && (j <= i || !super::params::ct_pair_allowed(classes[i], classes[j]))
+                {
                     return;
                 }
                 let d = sub3(sub3(pi, positions[j]), cell.lattice_vec(image));
@@ -2008,7 +2022,7 @@ fn build_pbc_edges(
             continue;
         }
         let mut handle_ct_pair = |j: usize, nv: [i32; 3], lv: [f64; 3]| {
-            if sys.ct_class[i] * sys.ct_class[j] != -1 {
+            if !super::params::ct_pair_allowed(sys.ct_class[i], sys.ct_class[j]) {
                 return;
             }
             let amplitude = sys.ct_c[i] * sys.ct_c[j];
@@ -2055,7 +2069,7 @@ fn build_pbc_edges(
         };
         if let Some(frame) = contacts {
             frame.for_each_neighbor(i, |j, nv| {
-                if j > i && sys.ct_class[i] * sys.ct_class[j] == -1 {
+                if j > i && super::params::ct_pair_allowed(sys.ct_class[i], sys.ct_class[j]) {
                     handle_ct_pair(j, nv, cell.lattice_vec(nv));
                 }
             });
@@ -2067,7 +2081,9 @@ fn build_pbc_edges(
             });
         } else {
             for j in (i + 1)..n {
-                if sys.ct_class[i] * sys.ct_class[j] != -1 || sys.ct_c[j] == 0.0 {
+                if !super::params::ct_pair_allowed(sys.ct_class[i], sys.ct_class[j])
+                    || sys.ct_c[j] == 0.0
+                {
                     continue;
                 }
                 for &(nv, lv) in &img_shifts {
@@ -2463,7 +2479,7 @@ fn pairwise_pbc(
     };
 
     if let Some(ov) = &sys.solid_overlay {
-        e_xr += ov.eval_pbc(sys, p_box, shifts, cell, grad, virial);
+        e_xr += ov.eval_pbc(sys, opts, r_cut_disp, p_box, shifts, cell, grad, virial);
     }
 
     // Intermolecular H-bond donor-stretch softening across all periodic images
@@ -2739,6 +2755,11 @@ pub fn eval_model_pbc_with_dynamics(
         ));
     }
     pbc_opts.validate()?;
+    if pbc_opts.slab_axis.is_some() && matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed) {
+        return Err(ShellffError::InvalidInput(
+            "slab_axis 2D dipole correction currently requires pbc_backend='cpu' (supports both 'direct' and 'spme')".into(),
+        ));
+    }
     let cell = Cell::from_angstrom(*cell_ang)?;
     let pos: Vec<[f64; 3]> = pos_ang
         .iter()
@@ -3148,6 +3169,51 @@ pub fn eval_model_pbc_with_dynamics(
         }
     }
 
+    // Optional variational Yeh-Berkowitz 2D slab dipole correction:
+    // E_slab = (2*pi / V) * M_n^2 = 0.5 * alpha_s * (M_0 + g_slab . x)^2
+    struct SlabDipole {
+        n_hat: [f64; 3],
+        alpha: f64,
+        m0: f64,
+        g: Vec<f64>,
+    }
+    let slab_corr: Option<SlabDipole> = pbc_opts.slab_axis.map(|axis| {
+        let (p_ax, q_ax) = match axis {
+            0 => (1, 2),
+            1 => (2, 0),
+            _ => (0, 1),
+        };
+        let mut area = cross3(cell.h[p_ax], cell.h[q_ax]);
+        if dot3(area, cell.h[axis]) < 0.0 {
+            area = [-area[0], -area[1], -area[2]];
+        }
+        let area_norm = dot3(area, area).sqrt().max(1.0e-30);
+        let n_hat = [area[0] / area_norm, area[1] / area_norm, area[2] / area_norm];
+        let alpha = 4.0 * PI / cell.volume;
+        let mut m0 = 0.0;
+        for i in 0..n {
+            m0 += sys.q_formal[i] * dot3(pos[i], n_hat);
+            if has_mp && frames[i].has_mu {
+                m0 += dot3(frames[i].mu_perm, n_hat);
+            }
+        }
+        let mut g = vec![0.0; ne + nd];
+        for (b, pe) in pbc_edges.iter().enumerate() {
+            g[b] = root[b] * dot3(pe.d, n_hat);
+        }
+        if opts.dipoles {
+            for i in 0..n {
+                g[ne + 3 * i] = n_hat[0];
+                g[ne + 3 * i + 1] = n_hat[1];
+                g[ne + 3 * i + 2] = n_hat[2];
+            }
+        }
+        for (r_slot, &gk) in rhs.iter_mut().zip(&g) {
+            *r_slot -= alpha * m0 * gk;
+        }
+        SlabDipole { n_hat, alpha, m0, g }
+    });
+
     let max_it = if opts.tcg_steps > 0 {
         opts.tcg_steps
     } else {
@@ -3173,6 +3239,13 @@ pub fn eval_model_pbc_with_dynamics(
                 );
                 for (b, pe) in pbc_edges.iter().enumerate() {
                     out_u[b] = u[b] + root[b] * (w_tmp[pe.edge.i] - w_tmp[pe.edge.j]);
+                }
+                if let Some(ref slab) = slab_corr {
+                    let gz: f64 = slab.g.iter().zip(z).map(|(a, b)| a * b).sum();
+                    let c = slab.alpha * gz;
+                    for (o, &gk) in out.iter_mut().zip(&slab.g) {
+                        *o += c * gk;
+                    }
                 }
             },
             inv_diag,
@@ -3292,15 +3365,25 @@ pub fn eval_model_pbc_with_dynamics(
         let prediction = if let Some(tol) = residual_limit {
             // Check both blocks of Hx-b. The returned fields already include
             // q_formal, so only permanent and external fields remain to subtract.
+            let slab_am = slab_corr.as_ref().map_or(0.0, |slab| {
+                let mn = slab.m0 + slab.g.iter().zip(&x).map(|(a, b)| a * b).sum::<f64>();
+                slab.alpha * mn
+            });
             let mut r2 = 0.0;
             for (b, pe) in pbc_edges.iter().enumerate() {
                 let e = &pe.edge;
-                let g = v[e.i] + chi_eff[e.i] - v[e.j] - chi_eff[e.j] + e.bias;
+                let slab_b = slab_corr
+                    .as_ref()
+                    .map_or(0.0, |slab| slab_am * dot3(pe.d, slab.n_hat));
+                let g = v[e.i] + chi_eff[e.i] - v[e.j] - chi_eff[e.j] + e.bias + slab_b;
                 r2 += (x[b] + root[b] * g).powi(2);
             }
             for (k, &value) in out_mu.iter().enumerate() {
                 let perm = if has_mp { field_mu_perm[k] } else { 0.0 };
-                r2 += (value - perm - field[k % 3]).powi(2);
+                let slab_m = slab_corr
+                    .as_ref()
+                    .map_or(0.0, |slab| slab_am * slab.n_hat[k % 3]);
+                r2 += (value + slab_m - perm - field[k % 3]).powi(2);
             }
             let b2 = rhs.iter().map(|v| v * v).sum::<f64>();
             let relative_residual = if b2 == 0.0 { r2.sqrt() } else { (r2 / b2).sqrt() };
@@ -3357,6 +3440,13 @@ pub fn eval_model_pbc_with_dynamics(
         }
     }
 
+    let slab_state: Option<(f64, f64, [f64; 3])> = slab_corr.as_ref().map(|slab| {
+        let m_n = slab.m0 + slab.g.iter().zip(&x).map(|(a, b)| a * b).sum::<f64>();
+        let coeff = slab.alpha * m_n;
+        e_full += 0.5 * slab.alpha * m_n * m_n;
+        (m_n, coeff, slab.n_hat)
+    });
+
     let propagated = mode == PredictionMode::Propagated;
     let mut sigma_deriv = Vec::with_capacity(ne);
     let mut p_edge = Vec::with_capacity(ne);
@@ -3364,7 +3454,8 @@ pub fn eval_model_pbc_with_dynamics(
     let mut ct_sign_violations = 0usize;
     for (b, pe) in pbc_edges.iter().enumerate() {
         let e = &pe.edge;
-        let drive = v[e.i] - v[e.j] + e.bias;
+        let slab_b = slab_state.map_or(0.0, |(_, coeff, n_hat)| coeff * dot3(pe.d, n_hat));
+        let drive = v[e.i] - v[e.j] + e.bias + slab_b;
         let (gi, pi_val) = if prediction.is_some() {
             // Evaluate the actual split-charge functional at the corrected
             // state. The stationarity substitution incurs first-order error.
@@ -3615,6 +3706,34 @@ pub fn eval_model_pbc_with_dynamics(
         }
     }
 
+    if let Some((m_n, coeff, n_hat)) = slab_state {
+        let e_slab = 0.5 * coeff * m_n;
+        let mut m_mu_tot = [0.0; 3];
+        for i in 0..n {
+            for a in 0..3 {
+                grad[i][a] += coeff * sys.q_formal[i] * n_hat[a];
+                if has_mp && frames[i].has_mu {
+                    g_mu_perm[i][a] += coeff * n_hat[a];
+                }
+                m_mu_tot[a] += mu_tot[i][a];
+            }
+        }
+        for (b, pe) in pbc_edges.iter().enumerate() {
+            let pb = if propagated { root[b] * x[b] } else { p_edge[b] };
+            for a in 0..3 {
+                let df = coeff * pb * n_hat[a];
+                grad[pe.edge.i][a] += df;
+                grad[pe.edge.j][a] -= df;
+            }
+        }
+        for (a, vrow) in virial.iter_mut().enumerate() {
+            vrow[a] -= e_slab;
+            for (b, vb) in vrow.iter_mut().enumerate() {
+                *vb += coeff * (m_n * n_hat[a] * n_hat[b] - n_hat[a] * m_mu_tot[b]);
+            }
+        }
+    }
+
     // Self-dipole permanent derivative: E_self = -(2 kappa^3 / (3 sqrt(pi))) |mu_tot|^2
     // Wait: d/dmu_perm of (-0.5 * self_mu * |mu_tot|^2) = -self_mu * mu_tot!
     if has_mp {
@@ -3736,6 +3855,13 @@ pub fn eval_model_pbc_with_dynamics(
     }
 
     let force_scale = -HARTREE_TO_EV * ANGSTROM_TO_BOHR;
+    // Include the variational slab-dipole potential in the saved atomic guess so
+    // `charge_predict_tol` and `xl_charge_tol` predict exact edge transfers on the next step.
+    if let Some((_, coeff, n_hat)) = slab_state {
+        for (vi, &ri) in v.iter_mut().zip(&pos) {
+            *vi += coeff * dot3(ri, n_hat);
+        }
+    }
     // Publish the next state only after all force components succeeded.
     if let (Some(context), Some(slot)) = (xl, xl_slot.as_mut()) {
         if slot.xl.is_none() {
@@ -3743,9 +3869,13 @@ pub fn eval_model_pbc_with_dynamics(
         }
         let history = slot.xl.get_or_insert_with(|| super::xl::History::new(context));
         let mut mu_gradient = out_mu;
+        let slab_m_vec = slab_state.map(|(_, coeff, n_hat)| {
+            [coeff * n_hat[0], coeff * n_hat[1], coeff * n_hat[2]]
+        });
         for (k, value) in mu_gradient.iter_mut().enumerate() {
             let perm = if has_mp { field_mu_perm[k] } else { 0.0 };
-            *value -= perm + field[k % 3];
+            let sm = slab_m_vec.map_or(0.0, |sv| sv[k % 3]);
+            *value += sm - perm - field[k % 3];
         }
         history.commit(
             context,
@@ -4849,6 +4979,7 @@ mod tests {
             r_cut_disp: 18.0,
             ewald_tol: 1.0e-9,
             recip_method: PbcRecipMethod::Direct,
+            slab_axis: None,
         };
         let spme_opts = PbcOptions {
             r_cut_ewald: 14.0,
@@ -4858,6 +4989,7 @@ mod tests {
                 grid_spacing: 0.7,
                 spline_order: 6,
             },
+            slab_axis: None,
         };
         let r_dir = eval_model_pbc(&model, &pos, &cell, dir_opts).unwrap();
         let r_spme = eval_model_pbc(&model, &pos, &cell, spme_opts).unwrap();

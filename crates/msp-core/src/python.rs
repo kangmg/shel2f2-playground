@@ -205,6 +205,35 @@ fn mat3<'py>(py: Python<'py>, m: &[[f64; 3]; 3]) -> PyResult<Bound<'py, PyArray2
     rows(py, m)
 }
 
+fn parse_slab_axis(slab_axis: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    match slab_axis {
+        None => Ok(None),
+        Some(v) if v.is_none() => Ok(None),
+        Some(v) => {
+            if v.is_instance_of::<pyo3::types::PyBool>() {
+                return Err(verr("slab_axis must be None, 0/1/2, or 'x'/'y'/'z' (not bool)"));
+            }
+            if let Ok(idx) = v.extract::<i64>() {
+                return match idx {
+                    0..=2 => Ok(Some(idx as usize)),
+                    _ => Err(verr("slab_axis integer must be 0, 1, or 2")),
+                };
+            }
+            if let Ok(s) = v.extract::<String>() {
+                return match s.to_ascii_lowercase().as_str() {
+                    "x" | "a" | "0" => Ok(Some(0)),
+                    "y" | "b" | "1" => Ok(Some(1)),
+                    "z" | "c" | "2" => Ok(Some(2)),
+                    _ => Err(verr(format!(
+                        "unknown slab_axis {s:?}; expected 0/1/2 or 'x'/'y'/'z'"
+                    ))),
+                };
+            }
+            Err(verr("slab_axis must be None, 0/1/2, or 'x'/'y'/'z'"))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_pbc_options(
     r_cut_ewald: Option<f64>,
@@ -213,6 +242,7 @@ fn parse_pbc_options(
     pbc_method: Option<&str>,
     spme_grid_spacing: Option<f64>,
     spme_order: Option<usize>,
+    slab_axis: Option<usize>,
 ) -> PyResult<PbcOptions> {
     let mut opts = match pbc_method.map(|s| s.to_ascii_lowercase()).as_deref() {
         None | Some("direct") | Some("exact") => PbcOptions::default(),
@@ -244,6 +274,7 @@ fn parse_pbc_options(
             *spline_order = ord;
         }
     }
+    opts.slab_axis = slab_axis;
     opts.validate().map_err(verr)?;
     Ok(opts)
 }
@@ -530,7 +561,7 @@ impl PyShellffModel {
         let pos = points(&pos, Some(self.z.len()), "positions")?;
         let vel = points(&velocities, Some(self.z.len()), "velocities")?;
         let cell = parse_cell(Some(cell))?.ok_or_else(|| verr("CUDA water MD requires a cell"))?;
-        let pbc = parse_pbc_options(None, None, None, Some("spme"), Some(spacing), Some(6))?;
+        let pbc = parse_pbc_options(None, None, None, Some("spme"), Some(spacing), Some(6), None)?;
         let backend = if mixed { PbcBackend::CudaMixed } else { PbcBackend::Cuda };
         let settings = Settings { cell, pbc, backend, field, dt, tolerance, xl, decay, noise, seed, inner_steps, water_predictor };
         py.allow_threads(|| {
@@ -597,6 +628,7 @@ impl PyShellffModel {
         tcg_steps=None,
         pbc_backend="cpu",
         electric_field=None,
+        slab_axis=None,
         charge_predict_tol=None,
         xl_charge_tol=None,
         xl_kappa=None,
@@ -623,6 +655,7 @@ impl PyShellffModel {
         tcg_steps: Option<usize>,
         pbc_backend: &str,
         electric_field: Option<[f64; 3]>,
+        slab_axis: Option<&Bound<'py, PyAny>>,
         charge_predict_tol: Option<f64>,
         xl_charge_tol: Option<f64>,
         xl_kappa: Option<f64>,
@@ -658,6 +691,7 @@ impl PyShellffModel {
             pcg_tol,
             tcg_steps,
         )?;
+        let slab_ax = parse_slab_axis(slab_axis)?;
         if let Some(cell_mat) = parse_cell(cell)? {
             let pbc_opts = parse_pbc_options(
                 r_cut_ewald,
@@ -666,11 +700,15 @@ impl PyShellffModel {
                 pbc_method,
                 spme_grid_spacing,
                 spme_order,
+                slab_ax,
             )?;
             return self.eval_pbc_dict(
                 py, &pos, &cell_mat, pbc_opts, shell_opts, backend, electric_field.unwrap_or([0.0; 3]),
                 dynamics,
             );
+        }
+        if slab_ax.is_some() {
+            return Err(verr("slab_axis requires a periodic cell"));
         }
         if dynamics.is_some() {
             return Err(verr("charge_predict_tol and xl_charge_tol require a periodic cell"));

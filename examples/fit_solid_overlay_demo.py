@@ -15,51 +15,72 @@ import numpy as np
 from ase.build import bulk
 from ase.io import read as ase_read
 
-from shellff import ShellffCalculator, ShellffEngine, SolidFrame, fit_solid_overlay, save_overlay
+from shellff import (
+    ShellffCalculator,
+    ShellffEngine,
+    SolidFrame,
+    build_interface_overlay_template,
+    fit_solid_overlay,
+    save_overlay,
+)
+
+
+def default_mgo_water_solid_types() -> dict:
+    """Custom solid atom types for rocksalt MgO (base 2026.12.10 molecular params stay frozen)."""
+    return {
+        "Mg_s": {
+            "z": 12, "q_formal": 1.60, "ct_class": 1, "bond_free": True,
+            "slater_a": 1.85, "eta_extra": 0.15, "alpha": 0.48,
+            "rep_k": 0.0, "c6": 0.0, "sqrt_q": 1.0, "ct_c": 0.16, "chi": -0.30,
+        },
+        "O_s": {
+            "z": 8, "q_formal": -1.60, "ct_class": -1, "bond_free": True,
+            "slater_a": 1.45, "eta_extra": 0.12, "alpha": 8.0,
+            "rep_k": 0.0, "c6": 0.0, "sqrt_q": 1.5, "ct_c": 0.20, "chi": 0.30,
+        },
+    }
 
 
 def default_mgo_water_template() -> dict:
-    """Minimal template for rocksalt MgO + H2O interface.
-    Base molecular ShellFF (`2026.12.10`) stays 100% frozen; only these solid types
-    and solid-solid / solid-water pair cross-terms are fitted."""
+    """Minimal explicit template for rocksalt MgO + H2O interface (or use
+    `build_interface_overlay_template(frames, default_mgo_water_solid_types())` to auto-generate
+    every solid-solid and solid-solvent pair + Chebyshev radial + Legendre 3-body + 2-channel EAM)."""
     return {
         "format": "shellff-solid-overlay",
         "format_version": 1,
         "name": "mgo_water_overlay",
-        "solid_types": {
-            "Mg_s": {
-                "z": 12, "q_formal": 2.0, "ct_class": 1, "bond_free": True,
-                "slater_a": 1.85, "eta_extra": 0.15, "alpha": 0.48,
-                "rep_k": 0.0, "c6": 0.0, "sqrt_q": 1.0, "ct_c": 0.16, "chi": -0.30,
-            },
-            "O_s": {
-                "z": 8, "q_formal": -2.0, "ct_class": -1, "bond_free": True,
-                "slater_a": 1.45, "eta_extra": 0.12, "alpha": 10.5,
-                "rep_k": 0.0, "c6": 0.0, "sqrt_q": 1.5, "ct_c": 0.20, "chi": 0.30,
-            },
-        },
+        "solid_types": default_mgo_water_solid_types(),
         "element_map": {"12": "Mg_s", "8": "O_s"},
         "pair_overrides": [
             {
                 "types": ["Mg_s", "O_s"],
                 "a_ev": 1100.0, "rho_ang": 0.30, "c6_ev_a6": 5.0, "r0_damp_ang": 1.5,
+                "radial_alpha": 2.0, "radial_coeffs_ev": [0.0, 0.0, 0.0, 0.0],
                 "r_on_ang": 5.0, "r_cut_ang": 7.0,
             },
             {
                 "types": ["O_s", "O_s"],
                 "a_ev": 900.0, "rho_ang": 0.22, "c6_ev_a6": 20.0, "r0_damp_ang": 1.8,
+                "radial_alpha": 2.0, "radial_coeffs_ev": [0.0, 0.0, 0.0, 0.0],
                 "r_on_ang": 5.0, "r_cut_ang": 7.0,
             },
             {
                 "types": ["Mg_s", "Ow"],
                 "a_ev": 800.0, "rho_ang": 0.29, "c6_ev_a6": 8.0, "r0_damp_ang": 1.6,
+                "radial_alpha": 2.0, "radial_coeffs_ev": [0.0, 0.0, 0.0, 0.0],
+                "r_on_ang": 5.0, "r_cut_ang": 7.0,
+            },
+            {
+                "types": ["O_s", "Hw"],
+                "a_ev": 280.0, "rho_ang": 0.26, "c6_ev_a6": 2.0, "r0_damp_ang": 1.4,
+                "radial_alpha": 2.0, "radial_coeffs_ev": [0.0, 0.0, 0.0, 0.0],
                 "r_on_ang": 5.0, "r_cut_ang": 7.0,
             },
         ],
         "three_body": [
             {
                 "center": "Mg_s", "nbr1": "O_s", "nbr2": "O_s",
-                "lambda_ev": 2.0, "cos0": 0.0,
+                "lambda_ev": 2.0, "cos0": 0.0, "ang_coeffs_ev": [0.0, 0.0, 0.0, 0.0],
                 "gamma1_ang": 1.1, "rcut1_ang": 3.0, "gamma2_ang": 1.1, "rcut2_ang": 3.0,
             }
         ],

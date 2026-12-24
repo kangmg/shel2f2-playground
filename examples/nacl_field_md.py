@@ -48,11 +48,12 @@ def make_solution(seed):
     return atoms
 
 
-def calculator(atoms, field, backend):
+def calculator(atoms, field, backend, charge_predict_tol=None, xl_charge_tol=None, xl_kappa=None):
     return ShellffCalculator(
         charge=0, fragment_ids=atoms.arrays["fragment_id"], formal_charges=atoms.arrays["formal_q"],
         pbc_method="spme", pbc_backend=backend, spme_grid_spacing=0.45,
         pcg_tol=1e-10, warm_start_order=4, electric_field=[0.0, 0.0, field],
+        charge_predict_tol=charge_predict_tol, xl_charge_tol=xl_charge_tol, xl_kappa=xl_kappa,
     )
 
 
@@ -76,7 +77,9 @@ def contacts(positions, length):
 
 def run_branch(start, field, args, destination):
     atoms = start.copy()
-    atoms.calc = calculator(atoms, field, args.backend)
+    atoms.calc = calculator(
+        atoms, field, args.backend, args.charge_predict_tol, args.xl_charge_tol, args.xl_kappa,
+    )
     dyn = dynamics(atoms, args.seed + 3)
     ids = atoms.arrays["fragment_id"]
     waters = (len(atoms) - 2 * PAIRS) // 3
@@ -88,8 +91,10 @@ def run_branch(start, field, args, destination):
         "w", newline=""
     ) as data:
         rows = csv.writer(data)
+        track_solver = args.charge_predict_tol is not None or args.xl_charge_tol is not None
+        diagnostics = ("pcg_iters", "charge_prediction", "charge_residual") if track_solver else ()
         rows.writerow(["time_fs", "Ez_V_per_A", "temperature_K", "total_e", "min_NaCl_A",
-                       "contacts", "largest_cluster_ions", "mean_Na_dz_A", "mean_Cl_dz_A", *names])
+                       "contacts", "largest_cluster_ions", "mean_Na_dz_A", "mean_Cl_dz_A", *names, *diagnostics])
 
         def sample():
             q = atoms.get_charges()
@@ -102,7 +107,7 @@ def run_branch(start, field, args, destination):
             dz = ions[:, 2] - start.positions[-2 * PAIRS:, 2]
             rows.writerow([time_fs, field, atoms.get_temperature(), q.sum(),
                            *contacts(ions, atoms.cell[0, 0]), dz[:PAIRS].mean(), dz[PAIRS:].mean(),
-                           *fragment_q])
+                           *fragment_q, *(atoms.calc.results[k] for k in diagnostics)])
             frame = atoms.copy()
             frame.info.update(time_fs=time_fs, Ez_V_per_A=field)
             frame.new_array("partial_q", q)
@@ -130,9 +135,19 @@ def main():
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--stride", type=int, default=4)
     parser.add_argument("--field", type=float, default=0.01, help="magnitude in V/Å")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--charge-predict-tol", type=float, help="predict and correct the charge state")
+    mode.add_argument("--xl-charge-tol", type=float, help="propagate auxiliary charges and dipoles")
+    parser.add_argument("--xl-kappa", type=float, help="squared auxiliary frequency times timestep squared")
     args = parser.parse_args()
     if args.warmup < 0 or min(args.steps, args.stride) < 1 or not 0 < args.field < np.inf:
         parser.error("Use nonnegative warmup, positive steps and stride, and a finite positive field.")
+    if args.charge_predict_tol is not None and not 1e-10 <= args.charge_predict_tol < 1:
+        parser.error("--charge-predict-tol must be in [1e-10, 1)")
+    if args.xl_charge_tol is not None and not 1e-10 <= args.xl_charge_tol < 1:
+        parser.error("--xl-charge-tol must be in [1e-10, 1)")
+    if args.xl_kappa is not None and (args.xl_charge_tol is None or not 0 < args.xl_kappa < 4):
+        parser.error("--xl-kappa requires --xl-charge-tol and must be in (0, 4)")
     args.out.mkdir(parents=True, exist_ok=False)
     start = make_solution(args.seed)
     start.calc = calculator(start, 0.0, args.backend)

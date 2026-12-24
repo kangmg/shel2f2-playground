@@ -16,7 +16,9 @@ from shellff import ShellffCalculator
 TIMESTEP_FS = 0.25
 
 
-def water_trajectory(side: int, backend: str) -> VelocityVerlet:
+def water_trajectory(
+    side: int, backend: str, *, pcg_tol=1e-9, charge_predict_tol=None, xl_charge_tol=None, xl_kappa=None
+) -> VelocityVerlet:
     atoms = molecule("H2O", cell=[3.2] * 3, pbc=True).repeat((side,) * 3)
     atoms.set_masses(chem.masses(atoms.numbers))
     velocities = md.maxwell_boltzmann_velocities(atoms.numbers, atoms.positions, temp_k=150, seed=7)
@@ -29,7 +31,8 @@ def water_trajectory(side: int, backend: str) -> VelocityVerlet:
         pbc_backend=backend,
         spme_grid_spacing=0.65,
         warm_start_order=4,
-        pcg_tol=1e-9,
+        pcg_tol=pcg_tol,
+        charge_predict_tol=charge_predict_tol, xl_charge_tol=xl_charge_tol, xl_kappa=xl_kappa,
     )
     return VelocityVerlet(atoms, TIMESTEP_FS * units.fs)
 
@@ -40,13 +43,25 @@ def main() -> None:
     parser.add_argument("--side", type=int, default=10, help="waters per axis")
     parser.add_argument("--block", type=int, default=12, help="steps per timed block")
     parser.add_argument("--blocks", type=int, default=6, help="timed blocks after one warm-up block")
+    parser.add_argument("--pcg-tol", type=float, default=1e-9)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--charge-predict-tol", type=float, help="enable the periodic charge predictor")
+    mode.add_argument("--xl-charge-tol", type=float, help="enable extended charge dynamics with a residual guard")
+    parser.add_argument("--xl-kappa", type=float, help="squared auxiliary frequency times timestep squared")
     args = parser.parse_args()
     if min(args.side, args.block, args.blocks) < 1:
         parser.error("--side, --block and --blocks must all be positive")
 
-    dynamics = water_trajectory(args.side, args.backend)
+    if args.xl_kappa is not None and args.xl_charge_tol is None:
+        parser.error("--xl-kappa requires --xl-charge-tol")
+    dynamics = water_trajectory(
+        args.side, args.backend, pcg_tol=args.pcg_tol, charge_predict_tol=args.charge_predict_tol,
+        xl_charge_tol=args.xl_charge_tol, xl_kappa=args.xl_kappa,
+    )
     atoms = dynamics.atoms
-    print(f"backend={args.backend} atoms={len(atoms)} dt_fs={TIMESTEP_FS} warmup={args.block}", flush=True)
+    print(f"backend={args.backend} atoms={len(atoms)} dt_fs={TIMESTEP_FS} warmup={args.block} "
+          f"pcg_tol={args.pcg_tol} charge_predict_tol={args.charge_predict_tol} "
+          f"xl_charge_tol={args.xl_charge_tol} xl_kappa={args.xl_kappa}", flush=True)
     start = perf_counter()
     dynamics.run(args.block)
     print(f"warmup_s={perf_counter() - start:.3f}", flush=True)

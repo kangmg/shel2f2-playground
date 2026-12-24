@@ -175,6 +175,70 @@ RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python benchmarks/periodic_md.py --si
 
 The two runs measure 3,000 and 12,288 atoms. Each follows one continuous ASE trajectory. The first block includes setup and is reported separately. Throughput uses the total elapsed time for all subsequent blocks, including integration and energy checks. The median and range describe block averages. Use `--backend cpu` or `--backend cuda` to compare with the mixed-precision default. The initial water lattice is a timing fixture. Validate energy drift and observables on your equilibrated system before a long run.
 
+### Experimental charge predictor for periodic MD
+
+The optional predictor reuses the current ShellFF parameter table, topology, formal charges, charge-transfer functions and polarizabilities. It changes the numerical solution of the coupled charge and induced-dipole equations. No parameter fitting is needed.
+
+```python
+atoms.calc = ShellffCalculator(
+    pbc_method="spme", pbc_backend="cuda-mixed", spme_grid_spacing=0.65,
+    warm_start_order=4, pcg_tol=1e-9, charge_predict_tol=1e-6,
+)
+atoms.get_forces()
+print(atoms.calc.results["charge_prediction"], atoms.calc.results["charge_residual"])
+```
+
+For one continuous trajectory, the first four evaluations use full PCG. The predictor extrapolates atomic chemical potentials and induced dipoles from these frames. It reconstructs transfer variables using the current geometry, including the bias of each periodic image in the applied field. Up to six PCG corrections are allowed. CUDA SPME accumulates atomic fields with each correction, saving the last real-space and mesh evaluation.
+
+The code checks the relative residual `||Hx-b|| / ||b||` across both blocks of the coupled equations. For zero right-hand side it checks the absolute residual. A prediction that fails this check triggers full PCG at `pcg_tol`. After 15 consecutive accepted frames the next frame also uses full PCG. Both `ShellffEngine.compute()` and the ASE calculator results expose the following diagnostics.
+
+| Key | Meaning |
+|---|---|
+| `charge_prediction` | `warmup`, `accepted`, `fallback` or `refresh` |
+| `charge_residual` | Residual of the returned solution |
+| `pcg_iters` | Total PCG iterations, including any rejected correction |
+
+Keep the same calculator for consecutive frames. Call `reset_warm_start()` between independent trajectories. A residual threshold does not bound errors in individual charges or forces. Approximate solutions can change energy drift and transport observables. Compare forces, ion charges and field response on identical frames, then check NVE drift on an equilibrated system before long runs.
+
+To separate the predictor's benefit from the effect of relaxing the tolerance, compare the default benchmark with both commands below.
+
+```bash
+RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python benchmarks/periodic_md.py --pcg-tol 1e-6
+RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python benchmarks/periodic_md.py --charge-predict-tol 1e-6
+```
+
+### Experimental extended charge dynamics
+
+`xl_charge_tol` enables a fixed-step extended dynamics mode on CPU and CUDA. It uses the existing force-field table. Standard single points and MD keep the original solver unless a mode is selected. Use a separate calculator for each trajectory and for reference single points.
+
+```python
+from ase import units
+from ase.md.verlet import VelocityVerlet
+from shellff import ShellffCalculator
+
+atoms.calc = ShellffCalculator(
+    fragment_ids=ids, formal_charges=formal, pbc_method="spme", pbc_backend="cuda",
+    spme_grid_spacing=0.45, electric_field=(0.0, 0.0, 0.01),
+    pcg_tol=1e-10, xl_charge_tol=1e-3, xl_kappa=0.8,
+)
+md = VelocityVerlet(atoms, timestep=0.25 * units.fs)
+md.run(20)
+print(atoms.calc.results["charge_prediction"], atoms.calc.results["pcg_iters"])
+```
+
+Here `ids` and `formal` are the atom-wise fragment IDs and formal charges. The first two force evaluations use full PCG to initialize auxiliary positions and velocities. Each subsequent step evaluates the electrostatic fields once for the proposed state and checks both charge and dipole equations. A `propagated` result used zero PCG iterations. A `fallback` result used full PCG and discarded the auxiliary momentum. The next evaluation completes reinitialization. Changing the cell, field, backend, Ewald settings or `xl_kappa` also restarts the history.
+
+The implementation evolves an auxiliary potential `a_i` and induced dipole per atom. At fixed geometry the normalized split-charge coordinate `p_ij / sigma_ij + bias_ij` equals `a_j - a_i`. Each evaluation reconstructs `p_ij = sigma_ij (a_j - a_i - bias_ij)` on the current contacts. Opposite transfers preserve total charge. A Verlet update drives each auxiliary potential toward the current chemical potential and each dipole along the negative polarization gradient scaled by its polarizability. It uses the [K=5 dissipative filter in Table I](https://arxiv.org/pdf/1312.1784#page=5) once six states are available. The dimensionless `xl_kappa = (omega * dt)^2` defaults to 0.8 for these tests. Stability depends on the coupled system. The filter and guard make this an approximate dynamics scheme.
+
+Forces and virials include the derivatives of the reconstructed transfers at fixed auxiliary state. Reported energies exclude auxiliary kinetic energy. The auxiliary motions have no physical electronic time scale. Validate field response, charge distributions, force errors and NVE drift against tight PCG before using these trajectories for science. A residual of `1e-3` is a test setting, not a per-ion error bound.
+
+**Use one force evaluation per fixed MD step.** Repeated ASE property requests at the same coordinates use cached results. Each direct `engine.compute()` advances the history. Call `reset_warm_start()` when switching trajectories or changing the timestep. Keep optimization, finite differences and independent single points on the standard solver.
+
+```bash
+RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python benchmarks/periodic_md.py --xl-charge-tol 1e-3
+RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python examples/nacl_field_md.py --backend cuda --xl-charge-tol 1e-3 --out runs/nacl-xl
+```
+
 ### Uniform electric field and charge tracking in periodic NaCl solution
 
 Set `electric_field=(Ex, Ey, Ez)` in V/Å on the calculator. For example, a positive field of 0.1 V/nm along z is `(0, 0, 0.01)`. This setting is available for periodic CPU and CUDA calculations. The default field is zero.
@@ -201,6 +265,8 @@ Run the [NaCl example](../examples/nacl_field_md.py) with a new output directory
 ```bash
 RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python examples/nacl_field_md.py --backend cuda --out runs/ion-test
 ```
+
+Add `--charge-predict-tol 1e-6` to enable the experimental predictor in each field branch and append solver diagnostics to the sampled CSV rows. Relaxation and initial thermalization keep the full solver.
 
 The example relaxes 56 waters and four NaCl pairs in a 13.8 Å cubic cell. It runs Langevin dynamics with a 300 K bath, then starts three trajectories with identical starting coordinates, velocities and noise seeds. The fields are zero and ±0.01 V/Å along z. Each `trajectory.extxyz` stores `fragment_id`, `formal_q` and `partial_q`. Each `charges.csv` stores fragment charges, temperature, mean ion displacements and Na–Cl contacts under 3.5 Å. The largest cluster is the largest connected component in that contact graph. The short defaults test the workflow. Longer sampling and independent initial conditions are needed to study aggregation or transport.
 
@@ -248,6 +314,9 @@ spec = md.dacf_ir_spectrum(traj["dipoles"], dt_fs=0.5, max_cm1=4200.0)
 | `cutoff_alpha` | `0.18` | Å⁻¹ | Wolf/DSF electrostatic damping parameter (`0.0` = undamped bare $1/r$ cutoff). |
 | `warm_start_order` | `1` | `1..6` | PCG warm-start extrapolation order (`1` = previous frame; `4` = Kolafa ASPC / Lagrange). |
 | `pcg_tol` | `1e-12` | dimensionless | PCG relative residual tolerance (`1e-9` ideal for production MD). |
+| `charge_predict_tol` | `None` | `pcg_tol <= value < 1` | Experimental periodic predictor. Uses `warm_start_order=4` when omitted. Requires `tcg_steps=0`. |
+| `xl_charge_tol` | `None` | `pcg_tol <= value < 1` | Extended periodic charge and dipole dynamics. Incompatible with `charge_predict_tol` and nonzero `tcg_steps`. |
+| `xl_kappa` | `0.8` | `0 < value < 4` | Squared auxiliary angular frequency times the squared MD timestep. Requires `xl_charge_tol`. |
 | `tcg_steps` | `0` | `int >= 0` | `0` = iterate until `pcg_tol`; `> 0` (e.g. `3`) = fixed-step Truncated CG with damped ASPC. |
 
 ### CPU Thread Control

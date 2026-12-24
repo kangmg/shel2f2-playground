@@ -14,6 +14,8 @@ pub enum ShellffError {
     SingularSystem(String),
     /// No provisional parameters exist for this atomic number.
     UnsupportedElement(i32),
+    /// An explicitly selected numerical backend failed or is unavailable.
+    Backend(String),
 }
 
 impl fmt::Display for ShellffError {
@@ -24,6 +26,7 @@ impl fmt::Display for ShellffError {
             Self::UnsupportedElement(z) => {
                 write!(f, "shellff: no provisional parameters for Z={z}")
             }
+            Self::Backend(msg) => write!(f, "shellff: {msg}"),
         }
     }
 }
@@ -36,6 +39,7 @@ impl ShellffError {
         match self {
             Self::InvalidInput(msg) => Self::InvalidInput(format!("frame {frame}: {msg}")),
             Self::SingularSystem(msg) => Self::SingularSystem(format!("frame {frame}: {msg}")),
+            Self::Backend(msg) => Self::Backend(format!("frame {frame}: {msg}")),
             other => other,
         }
     }

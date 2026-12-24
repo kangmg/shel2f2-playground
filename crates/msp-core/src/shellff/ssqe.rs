@@ -182,6 +182,35 @@ pub struct WarmGuess {
     pub mu: Vec<[f64; 3]>,
 }
 
+// Sorted contact lists can be joined with one forward pass. Retain the
+// last value for repeated periodic images, as in the general hash lookup.
+pub(super) enum EdgeLookup<'a> {
+    Ordered(&'a [(usize, usize, f64)]),
+    Indexed(HashMap<(usize, usize), f64>),
+}
+
+impl<'a> EdgeLookup<'a> {
+    pub(super) fn new(edges: &'a [(usize, usize, f64)], ordered_queries: bool) -> Self {
+        if ordered_queries && edges.iter().map(|e| (e.0, e.1)).is_sorted() {
+            Self::Ordered(edges)
+        } else {
+            Self::Indexed(edges.iter().map(|&(i, j, p)| ((i, j), p)).collect())
+        }
+    }
+
+    pub(super) fn lookup(&mut self, key: (usize, usize)) -> Option<f64> {
+        match self {
+            Self::Indexed(values) => values.get(&key).copied(),
+            Self::Ordered(edges) => {
+                while edges.len() > 1 && (edges[1].0, edges[1].1) <= key {
+                    *edges = &edges[1..];
+                }
+                edges.first().filter(|e| (e.0, e.1) == key).map(|e| e.2)
+            }
+        }
+    }
+}
+
 /// Ring buffer of recent [`WarmGuess`] solutions for multi-step MD warm-start extrapolation
 /// (Lagrange / Kolafa ASPC predictor for induced dipoles and covalent split charges).
 #[derive(Clone, Debug, Default)]
@@ -269,19 +298,19 @@ impl AspcHistory {
         }
         // Also extrapolate persistent intermolecular CT edges `(i, j)` present across all `k` frames
         if edge_p.len() > nc {
-            let maps: Vec<HashMap<(usize, usize), f64>> = (1..k)
+            let ordered = edge_p[nc..].iter().map(|e| (e.0, e.1)).is_sorted();
+            let mut maps: Vec<_> = (1..k)
                 .map(|idx| {
                     let fe = &self.frames[idx].edge_p;
-                    let start = nc.min(fe.len());
-                    fe[start..].iter().map(|&(i, j, p)| ((i, j), p)).collect()
+                    EdgeLookup::new(&fe[nc.min(fe.len())..], ordered)
                 })
                 .collect();
             for slot in &mut edge_p[nc..] {
                 let key = (slot.0, slot.1);
                 let mut acc = coeffs[0] * slot.2;
                 let mut all_present = true;
-                for (m_idx, map) in maps.iter().enumerate() {
-                    if let Some(&p_old) = map.get(&key) {
+                for (m_idx, map) in maps.iter_mut().enumerate() {
+                    if let Some(p_old) = map.lookup(key) {
                         acc += coeffs[m_idx + 1] * p_old;
                     } else {
                         all_present = false;
@@ -2197,6 +2226,20 @@ pub fn frozen_electrostatics(
 mod large_fast_tests {
     use super::*;
     use crate::shellff::params::{Bond, ShellOptions, ShellSystem};
+
+    #[test]
+    fn ordered_warm_start_matches_indexed_lookup_with_images_and_gaps() {
+        let edges = [(1, 2, 0.1), (1, 2, 0.2), (1, 4, -0.1), (3, 5, 0.3)];
+        let mut ordered = EdgeLookup::new(&edges, true);
+        let mut indexed = EdgeLookup::new(&edges, false);
+        for key in [(0, 1), (1, 2), (1, 2), (1, 3), (1, 4), (2, 3), (3, 5), (4, 5)] {
+            assert_eq!(ordered.lookup(key), indexed.lookup(key));
+        }
+        let unsorted = [edges[2], edges[0], edges[1]];
+        let mut fallback = EdgeLookup::new(&unsorted, true);
+        assert_eq!(fallback.lookup((1, 2)), Some(0.2));
+        assert_eq!(fallback.lookup((1, 4)), Some(-0.1));
+    }
 
     fn empty_sys(n: usize, v3: bool) -> ShellSystem {
         ShellSystem {

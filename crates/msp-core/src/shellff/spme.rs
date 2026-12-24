@@ -5,14 +5,14 @@
 //! traceless permanent quadrupoles `Q`, with exact analytical forces, multipole torques, and
 //! triclinic virial/stress matching direct Ewald (`RecipTable`) while scaling as `O(N log N)`.
 //!
-//! Zero external dependencies: includes a self-contained Stockham mixed-radix (`2^a 3^b 5^c`)
-//! complex 1D/3D FFT and order-4 / order-6 cardinal B-spline interpolation.
+//! Includes a self-contained Stockham mixed-radix (`2^a 3^b 5^c`) complex 1D/3D FFT
+//! and order-4 / order-6 cardinal B-spline interpolation. The optional CUDA backend
+//! uses cuFFT for reciprocal-space convolutions.
 
 use std::f64::consts::PI;
 
 use super::pbc::Cell;
 use super::ssqe::LocalAtomFrame;
-
 /// Pick the smallest smooth integer `>= min_n.max(8)` of the form `2^a * 3^b * 5^c` (even, so
 /// real-grid Hermitian symmetry is clean and mixed-radix FFT runs in `O(K log K)`).
 pub(crate) fn next_smooth_even(min_n: usize) -> usize {
@@ -363,7 +363,7 @@ pub(crate) fn bspline_and_derivs(
 }
 
 /// Compute `|b(m)|^2` for `m = 0..k_dim` for cardinal B-spline order `p`.
-fn bspline_moduli_sq(k_dim: usize, p: usize) -> Vec<f64> {
+pub(super) fn bspline_moduli_sq(k_dim: usize, p: usize) -> Vec<f64> {
     // M_p(j + 1) for j = 0..p-1 (at w = 0, a[j+1] = M_p(j+1))
     let (m0, _, _, _) = bspline_and_derivs(0.0, p);
     let mut mod_sq = vec![0.0; k_dim];
@@ -380,6 +380,10 @@ fn bspline_moduli_sq(k_dim: usize, p: usize) -> Vec<f64> {
         *slot = if mag2 > 1.0e-12 { 1.0 / mag2 } else { 0.0 };
     }
     mod_sq
+}
+
+pub(super) fn mesh_dimensions(cell: &Cell, grid_spacing: f64) -> [usize; 3] {
+    cell.perp_widths.map(|width| next_smooth_even((width / grid_spacing).ceil() as usize))
 }
 
 /// Per-atom precomputed B-spline weights and grid indices.
@@ -418,11 +422,7 @@ impl SpmeTable {
         spline_order: usize,
     ) -> Self {
         let p = if spline_order <= 4 { 4 } else { 6 };
-        let dims = [
-            next_smooth_even((cell.perp_widths[0] / grid_spacing).ceil() as usize),
-            next_smooth_even((cell.perp_widths[1] / grid_spacing).ceil() as usize),
-            next_smooth_even((cell.perp_widths[2] / grid_spacing).ceil() as usize),
-        ];
+        let dims = mesh_dimensions(cell, grid_spacing);
         let [k0, k1, k2] = dims;
         let ng = k0 * k1 * k2;
         let b0 = bspline_moduli_sq(k0, p);

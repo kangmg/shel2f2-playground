@@ -14,6 +14,7 @@ crate-type = ["rlib", "cdylib"]
 default = []
 python = ["dep:pyo3", "dep:numpy"]
 rayon = ["dep:rayon"]
+cuda-skip-miri = []
 
 [dependencies]
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py310"], optional = true }

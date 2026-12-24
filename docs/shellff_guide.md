@@ -140,6 +140,41 @@ res = eng.compute(pos, warm_start_order=4, tcg_steps=3)
 
 > **Important**: Always call `eng.model.reset_warm_start()` when starting a new MD trajectory or switching to an unrelated conformer so stale history is not extrapolated across a discontinuous jump.
 
+### CUDA backend for 3D periodic MD
+
+Build the optional backend on Linux with the CUDA Toolkit installed. Set `CUDA_HOME` if it lives outside `/usr/local/cuda`. For an RTX 3080, build with the following settings.
+
+```bash
+SHELLFF_CUDA_ARCH=sm_86 uv pip install --config-setting 'build-args=--features python,rayon,cuda-skip-miri' '.[ase]'
+```
+
+```python
+from shellff import ShellffCalculator
+
+atoms.calc = ShellffCalculator(
+    pbc_method="spme",
+    pbc_backend="cuda-mixed",
+    spme_grid_spacing=0.65,
+    warm_start_order=4,
+    pcg_tol=1e-9,
+)
+```
+
+`pbc_backend="cuda"` uses FP64. `"cuda-mixed"` evaluates the radial exchange and dispersion functions in FP32. Geometry, accumulation, electrostatics and the PCG solve stay in FP64. Direct Ewald keeps electrostatics on the CPU and only offloads exchange and dispersion.
+
+With `pbc_method="spme"`, the GPU builds the real-space Ewald pair table and packs its coefficients into contiguous rows for the coupled split-charge and induced-dipole solve. Spline construction, spreading, cuFFT convolution, gathering and electrostatic force and stress derivatives run on the GPU. The mesh stays on the device. The same thread reuses CUDA buffers and FFT plans across steps. This retains GPU memory between evaluations. The CPU handles local frames, charge-transfer edges, hydrogen bonds, bonded terms and ASE integration.
+
+Fixed cells with at least 128 atoms can reuse Verlet lists when every perpendicular cell width exceeds twice the corresponding cutoff plus twice the 1.5 bohr skin. The code rebuilds a list when any atom moves at least 0.75 bohr from its reference position or the cell or cutoff changes. Every step still applies the physical cutoffs. Smaller cells use explicit periodic images.
+
+Run the [periodic MD benchmark](../benchmarks/periodic_md.py) from the repository root. These examples limit Rayon to two threads and OpenBLAS to one.
+
+```bash
+RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python benchmarks/periodic_md.py --side 10 --block 16 --blocks 16
+RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python benchmarks/periodic_md.py --side 16 --block 8 --blocks 12
+```
+
+The two runs measure 3,000 and 12,288 atoms. Each follows one continuous ASE trajectory. The first block includes setup and is reported separately. Throughput uses the total elapsed time for all subsequent blocks, including integration and energy checks. The median and range describe block averages. Use `--backend cpu` or `--backend cuda` to compare with the mixed-precision default. The initial water lattice is a timing fixture. Validate energy drift and observables on your equilibrated system before a long run.
+
 ### 5.2 Built-In NVE / Langevin MD & DACF IR Spectrum
 
 ```python
@@ -170,6 +205,7 @@ spec = md.dacf_ir_spectrum(traj["dipoles"], dt_fs=0.5, max_cm1=4200.0)
 |---|---|---|---|
 | `cell` | `None` | `(3, 3)` Å | Periodic lattice matrix (rows = $\mathbf{a}, \mathbf{b}, \mathbf{c}$). Overrides `setup(cell=...)` for this call. |
 | `pbc_method` | `"direct"` | `"direct"` \| `"spme"` | Reciprocal-space Ewald algorithm for 3D PBC. |
+| `pbc_backend` | `"cpu"` | `"cpu"` \| `"cuda"` \| `"cuda-mixed"` | CUDA requires a CUDA-enabled build and a periodic cell. Use `"spme"` to offload electrostatics. |
 | `r_cut_ewald` | `9.525` | Å | PBC real-space Ewald / Slater / Thole cutoff (`18.0` bohr). |
 | `r_cut_disp` | `12.700` | Å | PBC real-space smooth-switched dispersion / XR cutoff (`24.0` bohr). |
 | `ewald_tol` | `1e-10` | dimensionless | Target Ewald splitting accuracy (determines $\kappa$ and $k_{\text{cut}}$). |

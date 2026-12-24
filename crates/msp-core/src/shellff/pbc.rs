@@ -199,6 +199,20 @@ impl Cell {
     }
 }
 
+/// Backend used for periodic short-range pairs and the coupled SPME solve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PbcBackend {
+    #[default]
+    Cpu,
+    Cuda,
+    CudaMixed,
+}
+
+#[cfg(not(all(feature = "cuda-skip-miri", not(miri))))]
+fn cuda_unavailable() -> ShellffError {
+    ShellffError::Backend("CUDA backend unavailable; build with the cuda-skip-miri feature".into())
+}
+
 /// Reciprocal-space summation algorithm for 3D periodic boundary conditions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PbcRecipMethod {
@@ -915,7 +929,19 @@ impl RecipBackend {
     }
 }
 
-/// Exact triclinic 3D periodic fractional cell-list (`O(N)` neighbor lookup when `perp_width >= 3 * r_cut`).
+enum Stationary<'a> {
+    Evaluate(&'a RecipBackend),
+    #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+    Computed(Vec<f64>, Vec<f64>),
+}
+
+enum Electrostatics {
+    Cpu(RecipBackend),
+    #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+    Cuda(super::pbc_cuda_ewald::Prepared),
+}
+
+/// Exact triclinic 3D periodic fractional cell-list with explicit image shifts.
 struct PeriodicCellList {
     nc: [usize; 3],
     bins: Vec<Vec<usize>>,
@@ -929,7 +955,15 @@ impl PeriodicCellList {
             (cell.perp_widths[1] / r_cut).floor().min(64.0) as usize,
             (cell.perp_widths[2] / r_cut).floor().min(64.0) as usize,
         ];
-        if nc[0] < 3 || nc[1] < 3 || nc[2] < 3 || p_box.len() < 64 {
+        // With one or two bins, wrapped bin IDs can repeat. Each visit has a
+        // different lattice shift and represents a different periodic image.
+        if nc.contains(&0)
+            || p_box.len() < 64
+            || cell
+                .perp_widths
+                .iter()
+                .any(|&width| r_cut >= width * (1.0 - 32.0 * f64::EPSILON))
+        {
             return None;
         }
         let n_bins = nc[0] * nc[1] * nc[2];
@@ -974,6 +1008,119 @@ impl PeriodicCellList {
     }
 }
 
+// The list is shared by charge transfer and H-bond softening. It contains
+// candidate images only. Distances, exclusions and switches are evaluated anew.
+const CONTACT_SKIN: f64 = 1.5; // bohr
+
+struct Contact {
+    j: usize,
+    image: [i32; 3],
+}
+
+pub(super) struct ContactList {
+    cell: [[f64; 3]; 3],
+    cutoff: f64,
+    reference: Vec<[f64; 3]>,
+    classes: Vec<i8>,
+    offsets: Vec<usize>,
+    contacts: Vec<Contact>,
+}
+
+struct FrameContacts {
+    list: std::sync::Arc<ContactList>,
+    crossings: Vec<[i32; 3]>,
+}
+
+impl ContactList {
+    fn for_frame(
+        model: &ShellffModel,
+        cell: &Cell,
+        positions: &[[f64; 3]],
+        opts: &ShellOptions,
+    ) -> Option<FrameContacts> {
+        let radius = opts.r_off + CONTACT_SKIN;
+        // The explicit image path handles small cells and multiple images.
+        if !opts.inter_ct || positions.len() < 128
+            || cell.perp_widths.iter().any(|&w| w <= 2.0 * radius)
+        {
+            return None;
+        }
+        let classes = &model.system.ct_class;
+        let cached = model.contacts.try_lock().ok().and_then(|slot| slot.clone());
+        if let Some(list) = cached {
+            if list.cell == cell.h && list.cutoff == opts.r_off && list.classes == *classes
+                && list.reference.len() == positions.len()
+            {
+                if let Some(crossings) = list.crossings(cell, positions) {
+                    return Some(FrameContacts { list, crossings });
+                }
+            }
+        }
+        let bins = PeriodicCellList::try_build(cell, positions, radius)?;
+        let mut offsets = Vec::with_capacity(positions.len() + 1);
+        let mut contacts = Vec::new();
+        for (i, &pi) in positions.iter().enumerate() {
+            let start = contacts.len();
+            offsets.push(start);
+            bins.for_each_neighbor(i, |j, image| {
+                // H-bond rows need every acceptor, even if a donor has zero CT amplitude.
+                if classes[j] != -1 && (j <= i || classes[i] * classes[j] != -1) {
+                    return;
+                }
+                let d = sub3(sub3(pi, positions[j]), cell.lattice_vec(image));
+                if dot3(d, d) < radius * radius {
+                    contacts.push(Contact { j, image });
+                }
+            });
+            contacts[start..].sort_unstable_by_key(|c| c.j);
+        }
+        offsets.push(contacts.len());
+        let list = std::sync::Arc::new(Self {
+            cell: cell.h,
+            cutoff: opts.r_off,
+            reference: positions.to_vec(),
+            classes: classes.clone(),
+            offsets,
+            contacts,
+        });
+        if let Ok(mut slot) = model.contacts.try_lock() {
+            *slot = Some(list.clone());
+        }
+        Some(FrameContacts { list, crossings: vec![[0; 3]; positions.len()] })
+    }
+
+    fn crossings(&self, cell: &Cell, positions: &[[f64; 3]]) -> Option<Vec<[i32; 3]>> {
+        let limit = (0.5 * CONTACT_SKIN).powi(2);
+        let mut crossings = vec![[0; 3]; positions.len()];
+        for (i, (&current, &reference)) in positions.iter().zip(&self.reference).enumerate() {
+            let d = sub3(current, reference);
+            if dot3(d, d) < limit {
+                continue;
+            }
+            let image = cell.cart_to_frac(d).map(|s| s.round() as i32);
+            let moved = sub3(d, cell.lattice_vec(image));
+            if dot3(moved, moved) >= limit {
+                return None;
+            }
+            crossings[i] = image;
+        }
+        Some(crossings)
+    }
+}
+
+impl FrameContacts {
+    fn for_each_neighbor(&self, i: usize, mut visit: impl FnMut(usize, [i32; 3])) {
+        let range = self.list.offsets[i]..self.list.offsets[i + 1];
+        for contact in &self.list.contacts[range] {
+            let j = contact.j;
+            let image = std::array::from_fn(|k| {
+                contact.image[k] + self.crossings[i][k] - self.crossings[j][k]
+            });
+            visit(j, image);
+        }
+    }
+}
+
 /// Evaluate exact Ewald radial functions `[B0, B1, B2, B3]` for distance `r` and splitting `kappa`.
 #[inline]
 fn ewald_b0123(r: f64, kappa: f64) -> [f64; 4] {
@@ -1007,6 +1154,19 @@ fn choose_ewald_params(r_cut: f64, tol: f64) -> (f64, f64) {
 
 type EwaldRealData = (Vec<EwaldPair>, Vec<f64>, f64, Vec<f64>, Vec<f64>, Vec<f64>);
 
+struct EwaldRealInput<'a> {
+    sys: &'a ShellSystem,
+    p_box: &'a [[f64; 3]],
+    shifts: &'a [[i32; 3]],
+    cell: &'a Cell,
+    opts: &'a ShellOptions,
+    kappa: f64,
+    r_cut: f64,
+    need_thole: bool,
+    frames: &'a [LocalAtomFrame],
+    cell_list: Option<PeriodicCellList>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_ewald_real_pairs(
     sys: &ShellSystem,
@@ -1019,6 +1179,76 @@ fn build_ewald_real_pairs(
     need_thole: bool,
     frames: &[LocalAtomFrame],
 ) -> Result<EwaldRealData, ShellffError> {
+    let input = EwaldRealInput {
+        sys,
+        p_box,
+        shifts,
+        cell,
+        opts,
+        kappa,
+        r_cut,
+        need_thole,
+        frames,
+        cell_list: PeriodicCellList::try_build(cell, p_box, r_cut),
+    };
+    #[cfg(feature = "rayon")]
+    if p_box.len() >= 128 {
+        use rayon::prelude::*;
+        let threads = rayon::current_num_threads().min(12);
+        if threads > 1 {
+            let n = p_box.len();
+            // Two tasks per worker help balance both triangular and roughly linear
+            // rows. Collect in index order to preserve pair summation order.
+            let width = n.div_ceil(threads * 2);
+            let parts: Result<Vec<_>, ShellffError> = crate::run_in_rayon_pool(|| {
+                (0..n.div_ceil(width))
+                    .into_par_iter()
+                    .map(|chunk| {
+                        let start = chunk * width;
+                        build_ewald_real_range(&input, start..(start + width).min(n))
+                    })
+                    .collect()
+            });
+            let mut parts = parts?.into_iter();
+            if let Some((mut pairs, mut core, mut energy, mut q, mut mu, mut field)) = parts.next() {
+                pairs.reserve(parts.as_slice().iter().map(|part| part.0.len()).sum());
+                for (mut p, c, e, p_q, p_mu, p_field) in parts {
+                    pairs.append(&mut p);
+                    energy += e;
+                    for (dst, src) in [
+                        (&mut core, c),
+                        (&mut q, p_q),
+                        (&mut mu, p_mu),
+                        (&mut field, p_field),
+                    ] {
+                        for (a, b) in dst.iter_mut().zip(src) {
+                            *a += b;
+                        }
+                    }
+                }
+                return Ok((pairs, core, energy, q, mu, field));
+            }
+        }
+    }
+    build_ewald_real_range(&input, 0..p_box.len())
+}
+
+fn build_ewald_real_range(
+    input: &EwaldRealInput<'_>,
+    rows: std::ops::Range<usize>,
+) -> Result<EwaldRealData, ShellffError> {
+    let EwaldRealInput {
+        sys,
+        p_box,
+        shifts,
+        cell,
+        opts,
+        kappa,
+        r_cut,
+        need_thole,
+        frames,
+        cell_list: ref clist,
+    } = *input;
     let n = sys.n_atoms();
     let r_cut2 = r_cut * r_cut;
     let with_core = opts.core_penetration && opts.kernel == CoulombKernel::Slater;
@@ -1052,10 +1282,9 @@ fn build_ewald_real_pairs(
 
     let empty_near: &[(u32, u8)] = &[];
     let mut pairs = Vec::new();
-    let clist = PeriodicCellList::try_build(cell, p_box, r_cut);
     let mut cand_pairs: Vec<(usize, [i32; 3], [f64; 3])> = Vec::new();
 
-    for i in 0..n {
+    for i in rows {
         let near = if v3 {
             sys.intra_near.get(i).map_or(empty_near, Vec::as_slice)
         } else {
@@ -1067,7 +1296,7 @@ fn build_ewald_real_pairs(
         let isai = if need_thole { inv_sqrt_alpha[i] } else { 0.0 };
         let fi_frag = sys.frag[i];
 
-        // 1. Self-image pairs (i == j, n > 0; empty when cell_list is active since min_perp >= 3*r_cut)
+        // 1. Self-image pairs (i == j, n > 0; none inside the cutoff when the cell list is active).
         if clist.is_none() {
             for &(_nv, lv) in &half_shifts {
                 let d = [-lv[0], -lv[1], -lv[2]];
@@ -1156,7 +1385,7 @@ fn build_ewald_real_pairs(
             }
         }
 
-        // 2. Distinct-atom pairs (i < j): O(N) cell-list path when min_perp >= 3*r_cut, else exact all-shifts
+        // 2. Distinct-atom pairs (i < j), including multiple images of a neighbor.
         if let Some(ref cl) = clist {
             cand_pairs.clear();
             cl.for_each_neighbor(i, |j, nv| {
@@ -1175,6 +1404,16 @@ fn build_ewald_real_pairs(
                     ];
                     if !cand_pairs.iter().any(|&(jj, nn, _)| jj == j && nn == sm) {
                         cand_pairs.push((j, sm, cell.lattice_vec(sm)));
+                    }
+                }
+            }
+            if need_thole && !v3 {
+                for (j, &fragment) in sys.frag.iter().enumerate().skip(i + 1) {
+                    if fragment == fi_frag {
+                        let sm = std::array::from_fn(|k| shifts[j][k] - shifts[i][k]);
+                        if !cand_pairs.iter().any(|&(jj, nn, _)| jj == j && nn == sm) {
+                            cand_pairs.push((j, sm, cell.lattice_vec(sm)));
+                        }
                     }
                 }
             }
@@ -1630,6 +1869,7 @@ fn build_pbc_edges(
     shifts: &[[i32; 3]],
     cell: &Cell,
     opts: &ShellOptions,
+    contacts: Option<&FrameContacts>,
 ) -> (Vec<PbcEdge>, Vec<([f64; 3], [f64; 3], [f64; 3], [f64; 3])>, Vec<PbcSigmaGrad>) {
     let n = sys.n_atoms();
     let mut edges: Vec<PbcEdge> = sys
@@ -1714,7 +1954,14 @@ fn build_pbc_edges(
     }
 
     // Inter-fragment (and periodic-image) donor-acceptor CT edges
-    let ct_clist = PeriodicCellList::try_build(cell, p_box, opts.r_off);
+    let ct_clist = if contacts.is_none() {
+        PeriodicCellList::try_build(cell, p_box, opts.r_off)
+    } else {
+        None
+    };
+    if let Some(frame) = contacts {
+        edges.reserve(frame.list.contacts.len() / 2);
+    }
     for i in 0..n {
         if sys.ct_c[i] == 0.0 || sys.ct_class[i] == 0 {
             continue;
@@ -1765,7 +2012,13 @@ fn build_pbc_edges(
                 r,
             });
         };
-        if let Some(ref cl) = ct_clist {
+        if let Some(frame) = contacts {
+            frame.for_each_neighbor(i, |j, nv| {
+                if j > i && sys.ct_class[i] * sys.ct_class[j] == -1 {
+                    handle_ct_pair(j, nv, cell.lattice_vec(nv));
+                }
+            });
+        } else if let Some(ref cl) = ct_clist {
             cl.for_each_neighbor(i, |j, nv| {
                 if j > i {
                     handle_ct_pair(j, nv, cell.lattice_vec(nv));
@@ -1941,12 +2194,10 @@ fn apply_ewald_coupled(
     recip.add_coupled(q, if dipoles { mu } else { &[] }, w, out_mu);
 }
 
-/// Periodic short-range exchange-repulsion, smooth-cutoff Tang-Toennies C6/C8 dispersion, and
-/// intermolecular H-bond donor-stretch softening, with exact analytical gradient and virial.
+/// Periodic short-range exchange-repulsion and smooth-cutoff Tang-Toennies C6/C8 dispersion.
 #[allow(clippy::too_many_arguments)]
-fn pairwise_pbc(
+fn short_range_cpu(
     sys: &ShellSystem,
-    unwrapped: &[[f64; 3]],
     p_box: &[[f64; 3]],
     shifts: &[[i32; 3]],
     cell: &Cell,
@@ -2139,13 +2390,44 @@ fn pairwise_pbc(
         run_atom(i, &mut e_xr, &mut e_disp, grad, virial);
     }
 
+    (e_xr, e_disp)
+}
+
+enum ShortRangeJob {
+    Cpu,
+    #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+    Cuda(super::pbc_cuda::Job),
+}
+
+fn pairwise_pbc(
+    sys: &ShellSystem,
+    unwrapped: &[[f64; 3]],
+    p_box: &[[f64; 3]],
+    shifts: &[[i32; 3]],
+    cell: &Cell,
+    opts: &ShellOptions,
+    r_cut_disp: f64,
+    grad: &mut [[f64; 3]],
+    virial: &mut [[f64; 3]; 3],
+    short_range: ShortRangeJob,
+    contacts: Option<&FrameContacts>,
+) -> Result<(f64, f64), ShellffError> {
+    let (e_xr, mut e_disp) = match short_range {
+        ShortRangeJob::Cpu => {
+            short_range_cpu(sys, p_box, shifts, cell, opts, r_cut_disp, grad, virial)
+        }
+        #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+        ShortRangeJob::Cuda(job) => job.accumulate(grad, virial)?,
+    };
+
     // Intermolecular H-bond donor-stretch softening across all periodic images
     if opts.inter_ct && sys.inter_hb_soft_k2 > 0.0 && !sys.donor_bonds.is_empty() {
         let mut frag_size = std::collections::HashMap::<u32, usize>::new();
         for &f in &sys.frag {
             *frag_size.entry(f).or_insert(0) += 1;
         }
-        let acc_atoms: Vec<usize> = (0..n).filter(|&a| sys.ct_class[a] == -1).collect();
+        let sqrt_a: Vec<f64> = sys.slater_a.iter().map(|&a| a.sqrt()).collect();
+        let acc_atoms: Vec<usize> = (0..sys.n_atoms()).filter(|&a| sys.ct_class[a] == -1).collect();
         let hb_bounds = cell.image_bounds(opts.r_off);
         let r_off2 = opts.r_off * opts.r_off;
         let mut hb_shifts = Vec::new();
@@ -2158,7 +2440,11 @@ fn pairwise_pbc(
         }
         let k2 = sys.inter_hb_soft_k2;
         let ion_amp = sys.inter_hb_ion_amp;
-        let hb_clist = PeriodicCellList::try_build(cell, p_box, opts.r_off);
+        let hb_clist = if contacts.is_none() {
+            PeriodicCellList::try_build(cell, p_box, opts.r_off)
+        } else {
+            None
+        };
         for &(d_idx, h_idx, r0) in &sys.donor_bonds {
             let u = sub3(unwrapped[h_idx], unwrapped[d_idx]);
             let rdh = dot3(u, u).sqrt();
@@ -2238,7 +2524,13 @@ fn pairwise_pbc(
                     }
                 }
             };
-            if let Some(ref cl) = hb_clist {
+            if let Some(frame) = contacts {
+                frame.for_each_neighbor(h_idx, |a, nv| {
+                    if sys.ct_class[a] == -1 {
+                        handle_hb(a, nv, cell.lattice_vec(nv));
+                    }
+                });
+            } else if let Some(ref cl) = hb_clist {
                 cl.for_each_neighbor(h_idx, |a, nv| {
                     handle_hb(a, nv, cell.lattice_vec(nv));
                 });
@@ -2266,7 +2558,7 @@ fn pairwise_pbc(
             }
         }
     }
-    (e_xr, e_disp)
+    Ok((e_xr, e_disp))
 }
 
 /// Evaluate a [`ShellffModel`] under 3D periodic boundary conditions (arbitrary triclinic cell).
@@ -2288,6 +2580,29 @@ pub fn eval_model_pbc_with_shell_options(
     pbc_opts: PbcOptions,
     shell_opts: ShellOptions,
 ) -> Result<ShellffPbcResult, ShellffError> {
+    eval_model_pbc_with_backend(
+        model,
+        pos_ang,
+        cell_ang,
+        pbc_opts,
+        shell_opts,
+        PbcBackend::Cpu,
+    )
+}
+
+/// Periodic evaluation with an explicitly selected backend.
+pub fn eval_model_pbc_with_backend(
+    model: &ShellffModel,
+    pos_ang: &[[f64; 3]],
+    cell_ang: &[[f64; 3]; 3],
+    pbc_opts: PbcOptions,
+    shell_opts: ShellOptions,
+    backend: PbcBackend,
+) -> Result<ShellffPbcResult, ShellffError> {
+    #[cfg(not(all(feature = "cuda-skip-miri", not(miri))))]
+    if matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed) {
+        return Err(cuda_unavailable());
+    }
     let sys = &model.system;
     let opts = &shell_opts;
     let n = sys.n_atoms();
@@ -2299,7 +2614,9 @@ pub fn eval_model_pbc_with_shell_options(
         )));
     }
     if pos_ang.iter().flatten().any(|x| !x.is_finite()) {
-        return Err(ShellffError::InvalidInput("positions must be finite".into()));
+        return Err(ShellffError::InvalidInput(
+            "positions must be finite".into(),
+        ));
     }
     pbc_opts.validate()?;
     let cell = Cell::from_angstrom(*cell_ang)?;
@@ -2309,6 +2626,24 @@ pub fn eval_model_pbc_with_shell_options(
         .collect();
 
     let (unwrapped, p_box, shifts) = unwrap_fragments(sys, &model.cached_frags, &pos, &cell)?;
+    #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+    let short_range = match backend {
+        PbcBackend::Cpu => ShortRangeJob::Cpu,
+        PbcBackend::Cuda | PbcBackend::CudaMixed => {
+            super::pbc_cuda::submit(super::pbc_cuda::ShortRange {
+                sys,
+                options: opts,
+                cell: &cell,
+                positions: &p_box,
+                shifts: &shifts,
+                cutoff: pbc_opts.r_cut_disp,
+                mixed: backend == PbcBackend::CudaMixed,
+            })?
+            .map_or(ShortRangeJob::Cpu, ShortRangeJob::Cuda)
+        }
+    };
+    #[cfg(not(all(feature = "cuda-skip-miri", not(miri))))]
+    let short_range = ShortRangeJob::Cpu;
     let need_thole = opts.dipoles || sys.has_multipoles();
     let frames = if sys.has_multipoles() {
         build_local_frames(sys, &unwrapped)?
@@ -2318,70 +2653,40 @@ pub fn eval_model_pbc_with_shell_options(
     let has_mp = !frames.is_empty();
 
     let (kappa, k_cut) = choose_ewald_params(pbc_opts.r_cut_ewald, pbc_opts.ewald_tol);
-    let recip = match pbc_opts.recip_method {
-        PbcRecipMethod::Direct => RecipBackend::Direct(RecipTable::build(&cell, &p_box, kappa, k_cut)),
-        PbcRecipMethod::Spme {
-            grid_spacing,
-            spline_order,
-        } => RecipBackend::Spme {
-            kappa,
-            table: SpmeTable::build(&cell, &p_box, kappa, grid_spacing, spline_order),
-        },
-    };
-    let (pairs, phi_core, e_core, mut phi_q, mut phi_mu_perm, mut field_mu_perm) =
-        build_ewald_real_pairs(
-            sys,
-            &p_box,
-            &shifts,
-            &cell,
-            opts,
-            kappa,
-            pbc_opts.r_cut_ewald,
-            need_thole,
-            &frames,
-        )?;
-
-    // Add reciprocal-space & self permanent-multipole potentials/fields
-    let self_mu = (4.0 / 3.0) * kappa * kappa * kappa / PI.sqrt();
-    if has_mp {
-        recip.add_perm_multipoles(&frames, &mut phi_q, &mut phi_mu_perm, &mut field_mu_perm);
-        for (i, f) in frames.iter().enumerate() {
-            if f.has_mu {
-                // Self-dipole field subtraction: E_self = -0.5 * self_mu * |mu_tot|^2
-                // enters via -mu_ind . field_mu_perm and -0.5 * mu_perm . field_mu_perm
-                field_mu_perm[3 * i] += self_mu * f.mu_perm[0];
-                field_mu_perm[3 * i + 1] += self_mu * f.mu_perm[1];
-                field_mu_perm[3 * i + 2] += self_mu * f.mu_perm[2];
-            }
+    let mut recip = match pbc_opts.recip_method {
+        PbcRecipMethod::Direct => Electrostatics::Cpu(RecipBackend::Direct(
+            RecipTable::build(&cell, &p_box, kappa, k_cut),
+        )),
+        #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+        PbcRecipMethod::Spme { grid_spacing, spline_order }
+            if matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed) =>
+        {
+            use super::pbc_cuda_ewald::{Frame, Prepared};
+            Electrostatics::Cuda(Prepared::build(Frame {
+                sys,
+                positions: &p_box,
+                shifts: &shifts,
+                cell: &cell,
+                options: opts,
+                kappa,
+                cutoff: pbc_opts.r_cut_ewald,
+                polarize: need_thole,
+                multipoles: &frames,
+                grid_spacing,
+                spline_order,
+            })?)
         }
-    }
-    let e_mu_perm_perm = if has_mp {
-        let mut e = 0.0;
-        for (i, f) in frames.iter().enumerate() {
-            if f.has_mu {
-                e -= 0.5
-                    * (f.mu_perm[0] * field_mu_perm[3 * i]
-                        + f.mu_perm[1] * field_mu_perm[3 * i + 1]
-                        + f.mu_perm[2] * field_mu_perm[3 * i + 2]);
-            }
+        PbcRecipMethod::Spme { grid_spacing, spline_order } => {
+            Electrostatics::Cpu(RecipBackend::Spme {
+                kappa,
+                table: SpmeTable::build(&cell, &p_box, kappa, grid_spacing, spline_order),
+            })
         }
-        e
-    } else {
-        0.0
     };
-
+    // This geometry-only work can overlap the CUDA Ewald and SPME kernels.
+    let contacts = ContactList::for_frame(model, &cell, &p_box, opts);
     let (pbc_edges, angle_grads, sigma_grads) =
-        build_pbc_edges(sys, &unwrapped, &p_box, &shifts, &cell, opts);
-
-    let chi_eff: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut c = sys.chi[i] + phi_core[i];
-            if has_mp {
-                c += phi_q[i] + phi_mu_perm[i];
-            }
-            c
-        })
-        .collect();
+        build_pbc_edges(sys, &unwrapped, &p_box, &shifts, &cell, opts, contacts.as_ref());
 
     // Solve coupled periodic (p, mu_ind) stationarity equations via Jacobi-preconditioned CG
     let ne = pbc_edges.len();
@@ -2394,42 +2699,6 @@ pub fn eval_model_pbc_with_shell_options(
             q[pe.edge.j] -= root[b] * u[b];
         }
     };
-
-    let mut pot_qf = vec![0.0; n];
-    let mut rhs = vec![0.0; ne + nd];
-    let any_qf = sys.q_formal.iter().any(|&v| v != 0.0);
-    if any_qf {
-        let zero_mu = vec![0.0; nd];
-        let mut out_mu_qf = vec![0.0; nd];
-        apply_ewald_coupled(
-            sys,
-            &pairs,
-            &recip,
-            &sys.q_formal,
-            &zero_mu,
-            &mut pot_qf,
-            &mut out_mu_qf,
-            opts.dipoles,
-        );
-        if opts.dipoles {
-            // out_mu_qf = -G q_formal, so rhs[ne..] += G q_formal = -out_mu_qf
-            for k in 0..nd {
-                rhs[ne + k] = -out_mu_qf[k];
-            }
-        }
-    }
-    for (b, pe) in pbc_edges.iter().enumerate() {
-        rhs[b] = -root[b]
-            * (chi_eff[pe.edge.i] + pot_qf[pe.edge.i]
-                - chi_eff[pe.edge.j]
-                - pot_qf[pe.edge.j]
-                + pe.edge.bias);
-    }
-    if opts.dipoles && has_mp {
-        for k in 0..nd {
-            rhs[ne + k] += field_mu_perm[k];
-        }
-    }
 
     let mut inv_diag = vec![0.0; ne + nd];
     for (b, pe) in pbc_edges.iter().enumerate() {
@@ -2463,12 +2732,10 @@ pub fn eval_model_pbc_with_shell_options(
                 }
                 if !prefix_ok || ne > n_cov {
                     let start = if prefix_ok { n_cov } else { 0 };
-                    let old: std::collections::HashMap<(usize, usize), f64> = prev.edge_p[start..]
-                        .iter()
-                        .map(|&(i, j, p)| ((i, j), p))
-                        .collect();
+                    let ordered = pbc_edges[start..].iter().map(|e| (e.edge.i, e.edge.j)).is_sorted();
+                    let mut old = super::ssqe::EdgeLookup::new(&prev.edge_p[start..], ordered);
                     for (b, pe) in pbc_edges.iter().enumerate().skip(start) {
-                        if let Some(&p_val) = old.get(&(pe.edge.i, pe.edge.j)) {
+                        if let Some(p_val) = old.lookup((pe.edge.i, pe.edge.j)) {
                             if root[b] > 0.0 {
                                 x[b] = p_val / root[b];
                             }
@@ -2482,29 +2749,210 @@ pub fn eval_model_pbc_with_shell_options(
         }
     }
 
-    let mut q_tmp = vec![0.0; n];
-    let mut w_tmp = vec![0.0; n];
+    let (pairs, phi_core, e_core, phi_q, phi_mu_perm, mut field_mu_perm) = match &mut recip {
+        Electrostatics::Cpu(table) => {
+            let (pairs, core, energy, mut q, mut mu, mut field) = build_ewald_real_pairs(
+                sys, &p_box, &shifts, &cell, opts, kappa, pbc_opts.r_cut_ewald, need_thole, &frames,
+            )?;
+            if has_mp {
+                table.add_perm_multipoles(&frames, &mut q, &mut mu, &mut field);
+            }
+            (pairs, core, energy, q, mu, field)
+        }
+        #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+        Electrostatics::Cuda(ewald) => {
+            ewald.finish()?;
+            let summary = &ewald.summary;
+            let (q, mu, field) = if has_mp {
+                (
+                    summary.iter().map(|s| s.quad_phi).collect(),
+                    summary.iter().map(|s| s.dipole_phi).collect(),
+                    summary.iter().flat_map(|s| s.dipole_field).collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+            (
+                Vec::new(),
+                summary.iter().map(|s| s.core_phi).collect(),
+                summary.iter().map(|s| s.core_energy).sum(),
+                q,
+                mu,
+                field,
+            )
+        }
+    };
+
+    // Add self permanent-dipole fields
+    let self_mu = (4.0 / 3.0) * kappa * kappa * kappa / PI.sqrt();
+    if has_mp {
+        for (i, f) in frames.iter().enumerate() {
+            if f.has_mu {
+                // Self-dipole field subtraction: E_self = -0.5 * self_mu * |mu_tot|^2
+                // enters via -mu_ind . field_mu_perm and -0.5 * mu_perm . field_mu_perm
+                field_mu_perm[3 * i] += self_mu * f.mu_perm[0];
+                field_mu_perm[3 * i + 1] += self_mu * f.mu_perm[1];
+                field_mu_perm[3 * i + 2] += self_mu * f.mu_perm[2];
+            }
+        }
+    }
+    let e_mu_perm_perm = if has_mp {
+        let mut e = 0.0;
+        for (i, f) in frames.iter().enumerate() {
+            if f.has_mu {
+                e -= 0.5
+                    * (f.mu_perm[0] * field_mu_perm[3 * i]
+                        + f.mu_perm[1] * field_mu_perm[3 * i + 1]
+                        + f.mu_perm[2] * field_mu_perm[3 * i + 2]);
+            }
+        }
+        e
+    } else {
+        0.0
+    };
+
+    let chi_eff: Vec<f64> = (0..n)
+        .map(|i| {
+            let mut c = sys.chi[i] + phi_core[i];
+            if has_mp {
+                c += phi_q[i] + phi_mu_perm[i];
+            }
+            c
+        })
+        .collect();
+
+    let mut pot_qf = vec![0.0; n];
+    let mut rhs = vec![0.0; ne + nd];
+    let any_qf = sys.q_formal.iter().any(|&v| v != 0.0);
+    if any_qf {
+        let zero_mu = vec![0.0; nd];
+        let mut out_mu_qf = vec![0.0; nd];
+        match &recip {
+            Electrostatics::Cpu(table) => apply_ewald_coupled(
+                sys,
+                &pairs,
+                table,
+                &sys.q_formal,
+                &zero_mu,
+                &mut pot_qf,
+                &mut out_mu_qf,
+                opts.dipoles,
+            ),
+            #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+            Electrostatics::Cuda(ewald) => {
+                let self_q = TWO_OVER_SQRT_PI * kappa;
+                for (i, summary) in ewald.summary.iter().enumerate() {
+                    pot_qf[i] = (sys.eta[i] - self_q) * sys.q_formal[i] + summary.formal_phi;
+                }
+                for (to, s) in out_mu_qf.chunks_exact_mut(3).zip(&ewald.summary) {
+                    to.copy_from_slice(&s.formal_gradient);
+                }
+            }
+        }
+        if opts.dipoles {
+            // out_mu_qf = -G q_formal, so rhs[ne..] += G q_formal = -out_mu_qf
+            for k in 0..nd {
+                rhs[ne + k] = -out_mu_qf[k];
+            }
+        }
+    }
+    for (b, pe) in pbc_edges.iter().enumerate() {
+        rhs[b] = -root[b]
+            * (chi_eff[pe.edge.i] + pot_qf[pe.edge.i]
+                - chi_eff[pe.edge.j]
+                - pot_qf[pe.edge.j]
+                + pe.edge.bias);
+    }
+    if opts.dipoles && has_mp {
+        for k in 0..nd {
+            rhs[ne + k] += field_mu_perm[k];
+        }
+    }
+
     let max_it = if opts.tcg_steps > 0 {
         opts.tcg_steps
     } else {
         opts.pcg_max_iter.max(500)
     };
-    let outcome = pcg(
-        |z, out| {
-            let (u, mu) = z.split_at(ne);
-            spread(u, &mut q_tmp);
-            let (out_u, out_mu) = out.split_at_mut(ne);
-            apply_ewald_coupled(sys, &pairs, &recip, &q_tmp, mu, &mut w_tmp, out_mu, opts.dipoles);
-            for (b, pe) in pbc_edges.iter().enumerate() {
-                out_u[b] = u[b] + root[b] * (w_tmp[pe.edge.i] - w_tmp[pe.edge.j]);
-            }
-        },
-        &inv_diag,
-        &rhs,
-        &mut x,
-        opts.pcg_tol,
-        max_it,
-    );
+    let solve_cpu = |recip: &RecipBackend, x: &mut [f64]| {
+        let mut q_tmp = vec![0.0; n];
+        let mut w_tmp = vec![0.0; n];
+        pcg(
+            |z, out| {
+                let (u, mu) = z.split_at(ne);
+                spread(u, &mut q_tmp);
+                let (out_u, out_mu) = out.split_at_mut(ne);
+                apply_ewald_coupled(
+                    sys,
+                    &pairs,
+                    recip,
+                    &q_tmp,
+                    mu,
+                    &mut w_tmp,
+                    out_mu,
+                    opts.dipoles,
+                );
+                for (b, pe) in pbc_edges.iter().enumerate() {
+                    out_u[b] = u[b] + root[b] * (w_tmp[pe.edge.i] - w_tmp[pe.edge.j]);
+                }
+            },
+            &inv_diag,
+            &rhs,
+            x,
+            opts.pcg_tol,
+            max_it,
+        )
+    };
+    let (outcome, stationary) = match &recip {
+        Electrostatics::Cpu(table) => (solve_cpu(table, &mut x), Stationary::Evaluate(table)),
+        #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+        Electrostatics::Cuda(ewald) => {
+            use super::pbc_cuda_solve::{self, Operator, Solve, SplitEdge};
+            let atom_index = |i: usize| {
+                i32::try_from(i).ok().filter(|_| i < n).ok_or_else(|| {
+                    ShellffError::InvalidInput("CUDA Ewald atom index is out of bounds".into())
+                })
+            };
+            let split = pbc_edges
+                .iter()
+                .zip(&root)
+                .map(|(p, &root)| {
+                    Ok(SplitEdge {
+                        i: atom_index(p.edge.i)?,
+                        j: atom_index(p.edge.j)?,
+                        root,
+                    })
+                })
+                .collect::<Result<Vec<_>, ShellffError>>()?;
+            let self_q = TWO_OVER_SQRT_PI * kappa;
+            let diag_q: Vec<_> = sys.eta.iter().map(|&eta| eta - self_q).collect();
+            let diag_mu: Vec<_> = if opts.dipoles {
+                sys.alpha
+                    .iter()
+                    .map(|&alpha| 1.0 / alpha - self_mu)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let (outcome, stationary) = pbc_cuda_solve::solve(
+                Operator {
+                    ewald,
+                    edges: &split,
+                    diag_q: &diag_q,
+                    diag_mu: &diag_mu,
+                    formal: &sys.q_formal,
+                },
+                Solve {
+                    rhs: &rhs,
+                    inv_diag: &inv_diag,
+                    tolerance: opts.pcg_tol,
+                    max_steps: max_it,
+                },
+                &mut x,
+            )?;
+            (outcome, Stationary::Computed(stationary.potential, stationary.dipoles))
+        }
+    };
     if !outcome.converged && opts.tcg_steps == 0 {
         return Err(ShellffError::SingularSystem(
             "periodic Ewald PCG solver did not converge (non-positive-definite Hessian or iteration cap hit)".into(),
@@ -2521,9 +2969,18 @@ pub fn eval_model_pbc_with_shell_options(
     };
 
     // Evaluate stationary Ewald charge-functional energy & chemical potentials `v`
-    let mut v = vec![0.0; n];
-    let mut out_mu = vec![0.0; nd];
-    apply_ewald_coupled(sys, &pairs, &recip, &q, &mu_flat, &mut v, &mut out_mu, opts.dipoles);
+    let (mut v, out_mu) = match stationary {
+        Stationary::Evaluate(table) => {
+            let mut potential = vec![0.0; n];
+            let mut dipoles = vec![0.0; nd];
+            apply_ewald_coupled(
+                sys, &pairs, table, &q, &mu_flat, &mut potential, &mut dipoles, opts.dipoles,
+            );
+            (potential, dipoles)
+        }
+        #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+        Stationary::Computed(potential, dipoles) => (potential, dipoles),
+    };
 
     let q_tot: f64 = q.iter().sum();
     let e_bg = -0.5 * PI * q_tot * q_tot / (kappa * kappa * cell.volume);
@@ -2574,19 +3031,6 @@ pub fn eval_model_pbc_with_shell_options(
     } else {
         mu_ind.clone()
     };
-
-    // Update warm guess / ASPC history for subsequent MD / optimization steps
-    if let Ok(mut slot) = model.warm.try_lock() {
-        slot.push(WarmGuess {
-            n_atoms: n,
-            edge_p: pbc_edges
-                .iter()
-                .zip(&p_edge)
-                .map(|(pe, &pv)| (pe.edge.i, pe.edge.j, pv))
-                .collect(),
-            mu: mu_ind.clone(),
-        });
-    }
 
     // ---------------- Variational Gradients & Exact Virial Tensor ----------------
     let mut grad = vec![[0.0; 3]; n];
@@ -2736,17 +3180,36 @@ pub fn eval_model_pbc_with_shell_options(
         }
     }
 
-    // 2. Reciprocal-space analytical forces, permanent-multipole torque derivatives, and virial
-    recip.add_grad_and_virial(
-        &q,
-        if need_thole { &mu_tot } else { &[] },
-        &frames,
-        has_mp,
-        &mut grad,
-        &mut g_mu_perm,
-        &mut g_q_tens,
-        &mut virial,
-    );
+    // 2. Reciprocal forces, multipole derivatives and virial. CUDA returns
+    // the real-space contributions in the same buffers (the CPU pair list is empty).
+    match &mut recip {
+        Electrostatics::Cpu(table) => table.add_grad_and_virial(
+            &q,
+            if need_thole { &mu_tot } else { &[] },
+            &frames,
+            has_mp,
+            &mut grad,
+            &mut g_mu_perm,
+            &mut g_q_tens,
+            &mut virial,
+        ),
+        #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+        Electrostatics::Cuda(ewald) => {
+            let (derivatives, w) = ewald.gradient(&q, &mu_ind, &mu_tot)?;
+            for (g, d) in grad.iter_mut().zip(&derivatives) {
+                *g = d.gradient;
+            }
+            for ((mu, quad), d) in g_mu_perm.iter_mut().zip(&mut g_q_tens).zip(&derivatives) {
+                *mu = d.dipole;
+                *quad = d.quadrupole;
+            }
+            for a in 0..3 {
+                for b in 0..3 {
+                    virial[a][b] += w[a][b];
+                }
+            }
+        }
+    }
 
     // Self-dipole permanent derivative: E_self = -(2 kappa^3 / (3 sqrt(pi))) |mu_tot|^2
     // Wait: d/dmu_perm of (-0.5 * self_mu * |mu_tot|^2) = -self_mu * mu_tot!
@@ -2862,7 +3325,9 @@ pub fn eval_model_pbc_with_shell_options(
         pbc_opts.r_cut_disp,
         &mut grad,
         &mut virial,
-    );
+        short_range,
+        contacts.as_ref(),
+    )?;
 
     // 7. Isolated fragment reference (for inter/intra energy split) & intramolecular bonded terms
     let need_iso_grad = model.intra.is_none();
@@ -2926,6 +3391,18 @@ pub fn eval_model_pbc_with_shell_options(
     }
 
     let force_scale = -HARTREE_TO_EV * ANGSTROM_TO_BOHR;
+    // Publish the next ASPC guess only after all force components succeeded.
+    if let Ok(mut slot) = model.warm.try_lock() {
+        slot.push(WarmGuess {
+            n_atoms: n,
+            edge_p: pbc_edges
+                .iter()
+                .zip(&p_edge)
+                .map(|(pe, &pv)| (pe.edge.i, pe.edge.j, pv))
+                .collect(),
+            mu: mu_ind,
+        });
+    }
     Ok(ShellffPbcResult {
         energy_ev: terms.total() * HARTREE_TO_EV,
         forces: grad.iter().map(|g| g.map(|x| x * force_scale)).collect(),
@@ -3134,6 +3611,117 @@ mod tests {
     use crate::shellff::intra::IntraOptions;
     use crate::shellff::typed::TypedTable;
 
+    #[test]
+    fn periodic_cells_with_one_or_two_bins_match_explicit_images() {
+        let cell = Cell::from_bohr([[8.1, 0.0, 0.0], [0.8, 13.2, 0.0], [1.1, -0.9, 19.9]]).unwrap();
+        let cutoff = 6.25;
+        let positions: Vec<_> = (0..64)
+            .map(|i| {
+                cell.frac_to_cart([
+                    0.08 + f64::from(i % 4) * 0.25,
+                    0.07 + f64::from(i / 4 % 4) * 0.25,
+                    0.06 + f64::from(i / 16) * 0.25,
+                ])
+            })
+            .collect();
+        let list = PeriodicCellList::try_build(&cell, &positions, cutoff).unwrap();
+        assert_eq!(list.nc, [1, 2, 3]);
+        let bounds = cell.image_bounds(cutoff);
+
+        for (i, &a) in positions.iter().enumerate() {
+            let within = |j: usize, image| {
+                let d = sub3(sub3(a, positions[j]), cell.lattice_vec(image));
+                dot3(d, d) < cutoff * cutoff
+            };
+            let mut observed = Vec::new();
+            list.for_each_neighbor(i, |j, image| {
+                if within(j, image) {
+                    observed.push((j, image));
+                }
+            });
+            let mut expected = Vec::new();
+            for j in 0..positions.len() {
+                for x in -bounds[0]..=bounds[0] {
+                    for y in -bounds[1]..=bounds[1] {
+                        for z in -bounds[2]..=bounds[2] {
+                            if within(j, [x, y, z]) {
+                                expected.push((j, [x, y, z]));
+                            }
+                        }
+                    }
+                }
+            }
+            observed.sort_unstable();
+            assert_eq!(observed, expected, "atom {i}");
+        }
+    }
+
+    #[test]
+    fn cached_contacts_match_fresh_bins_after_wrapping() {
+        let opts = ShellOptions::default();
+        let cell = Cell::from_angstrom([[12.8, 0.0, 0.0], [0.5, 12.8, 0.0], [0.0, 0.4, 12.8]])
+            .unwrap();
+        let mut pos = Vec::new();
+        let mut frag = Vec::new();
+        for i in 0..64 {
+            let x = 0.05 + 3.2 * f64::from(i % 4);
+            let y = 0.2 + 3.2 * f64::from(i / 4 % 4);
+            let z = 0.2 + 3.2 * f64::from(i / 16);
+            pos.extend([[x, y, z], [x + 0.76, y + 0.58, z], [x - 0.76, y + 0.58, z]]);
+            frag.extend([i; 3]);
+        }
+        let model = ShellffModel::build_with_typed_table(
+            &[8, 1, 1].repeat(64),
+            &pos,
+            &frag,
+            &[0.0; 192],
+            None,
+            None,
+            opts,
+            None,
+            &TypedTable::provisional_v3(),
+        )
+        .unwrap();
+        let mut wrapped: Vec<_> = pos
+            .iter()
+            .map(|p| cell.wrap_with_shift(p.map(|x| x * ANGSTROM_TO_BOHR)).0)
+            .collect();
+        let original = ContactList::for_frame(&model, &cell, &wrapped, &opts).unwrap();
+        wrapped[0][0] -= 0.25;
+        wrapped[0] = cell.wrap_with_shift(wrapped[0]).0;
+        let frame = ContactList::for_frame(&model, &cell, &wrapped, &opts).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&original.list, &frame.list));
+        assert_ne!(frame.crossings[0], [0; 3]);
+
+        let bins = PeriodicCellList::try_build(&cell, &wrapped, opts.r_off).unwrap();
+        let classes = &model.system.ct_class;
+        for (i, &pi) in wrapped.iter().enumerate() {
+            let within = |j: usize, image| {
+                let d = sub3(sub3(pi, wrapped[j]), cell.lattice_vec(image));
+                dot3(d, d) < opts.r_off.powi(2)
+            };
+            let mut expected = Vec::new();
+            bins.for_each_neighbor(i, |j, image| {
+                let hb = classes[j] == -1;
+                let ct = i < j && classes[i] * classes[j] == -1;
+                if (hb || ct) && within(j, image) {
+                    expected.push((j, image));
+                }
+            });
+            expected.sort_unstable();
+            let mut actual = Vec::new();
+            frame.for_each_neighbor(i, |j, image| {
+                if within(j, image) {
+                    actual.push((j, image));
+                }
+            });
+            assert_eq!(actual, expected, "atom {i}");
+        }
+        wrapped[0][0] -= CONTACT_SKIN;
+        let rebuilt = ContactList::for_frame(&model, &cell, &wrapped, &opts).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&original.list, &rebuilt.list));
+    }
+
     fn make_v3_table_with_multipoles() -> TypedTable {
         let mut tbl = TypedTable::provisional_v3();
         let mut set_mp = |name: &str, mu_par: f64, q_zz: f64, q_oo: f64, sigma_c: f64| {
@@ -3178,6 +3766,63 @@ mod tests {
             [-0.20, 0.30, 7.90],
         ];
         (z, pos, frag, formal, cell)
+    }
+
+    #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+    #[test]
+    fn cuda_spme_zero_rhs_matches_cpu_with_and_without_self_images() {
+        if std::env::var("SHELLFF_TEST_CUDA").as_deref() != Ok("1") {
+            return;
+        }
+        let pos = [[1.2, 1.4, 1.8]];
+        let options = ShellOptions {
+            dipoles: false,
+            ..ShellOptions::default()
+        };
+        let model = ShellffModel::build_with_typed_table(
+            &[11],
+            &pos,
+            &[0],
+            &[1.0],
+            None,
+            None,
+            options,
+            None,
+            &TypedTable::provisional_v3(),
+        )
+        .unwrap();
+        let pbc = PbcOptions {
+            r_cut_ewald: 12.0,
+            recip_method: PbcRecipMethod::Spme {
+                grid_spacing: 1.2,
+                spline_order: 4,
+            },
+            ..PbcOptions::default()
+        };
+        for width in [5.0, 16.0] {
+            let cell = [[width, 0.0, 0.0], [0.0, width, 0.0], [0.0, 0.0, width]];
+            let cpu = eval_model_pbc_with_backend(&model, &pos, &cell, pbc, options, PbcBackend::Cpu)
+                .unwrap();
+            let gpu = eval_model_pbc_with_backend(&model, &pos, &cell, pbc, options, PbcBackend::Cuda)
+                .unwrap();
+
+            assert_eq!(gpu.stats.pcg_iterations, 0);
+            assert!((cpu.energy_ev - gpu.energy_ev).abs() < 1e-10);
+            for (expected, actual) in cpu
+                .forces
+                .iter()
+                .flatten()
+                .zip(gpu.forces.iter().flatten())
+                .chain(
+                    cpu.stress_ev_a3
+                        .iter()
+                        .flatten()
+                        .zip(gpu.stress_ev_a3.iter().flatten()),
+                )
+            {
+                assert!((actual - expected).abs() < 1e-10);
+            }
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::microsolv::{self, MicrosolvOptions, Progress};
 use crate::model::{build_model_with_graph, energy_forces, isolated_charges, total_dipole};
 use crate::optimize::{Eval, Lbfgs, LbfgsOptions};
+use crate::shellff::pbc::{eval_model_pbc_with_backend, PbcBackend};
 use crate::shellff::units::ANGSTROM_TO_BOHR;
 use crate::shellff::{
     detect_fragments_pbc, unwrap_positions_pbc, FarFieldMode, GraphReference, PbcOptions,
@@ -289,10 +290,13 @@ impl PyShellffModel {
         cell: &[[f64; 3]; 3],
         pbc_opts: PbcOptions,
         shell_opts: ShellOptions,
+        backend: PbcBackend,
     ) -> PyResult<Bound<'py, PyDict>> {
         let model = &self.inner;
         let r = py
-            .allow_threads(|| model.eval_pbc_with_shell_options(pos, cell, pbc_opts, shell_opts))
+            .allow_threads(|| {
+                eval_model_pbc_with_backend(model, pos, cell, pbc_opts, shell_opts, backend)
+            })
             .map_err(verr)?;
         let d = PyDict::new_bound(py);
         d.set_item("energy", r.energy_ev)?;
@@ -468,6 +472,7 @@ impl PyShellffModel {
         warm_start_order=None,
         pcg_tol=None,
         tcg_steps=None,
+        pbc_backend="cpu",
     ))]
     #[allow(clippy::too_many_arguments)]
     fn eval<'py>(
@@ -489,7 +494,14 @@ impl PyShellffModel {
         warm_start_order: Option<usize>,
         pcg_tol: Option<f64>,
         tcg_steps: Option<usize>,
+        pbc_backend: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let backend = match pbc_backend {
+            "cpu" => PbcBackend::Cpu,
+            "cuda" => PbcBackend::Cuda,
+            "cuda-mixed" => PbcBackend::CudaMixed,
+            _ => return Err(verr("pbc_backend must be 'cpu', 'cuda', or 'cuda-mixed'")),
+        };
         let pos = points(&pos, Some(self.z.len()), "pos")?;
         let shell_opts = parse_shell_options_override(
             self.inner.options,
@@ -511,7 +523,10 @@ impl PyShellffModel {
                 spme_grid_spacing,
                 spme_order,
             )?;
-            return self.eval_pbc_dict(py, &pos, &cell_mat, pbc_opts, shell_opts);
+            return self.eval_pbc_dict(py, &pos, &cell_mat, pbc_opts, shell_opts, backend);
+        }
+        if backend != PbcBackend::Cpu {
+            return Err(verr("a CUDA pbc_backend requires a periodic cell"));
         }
         self.eval_dict(py, &pos, shell_opts)
     }
@@ -659,7 +674,7 @@ fn optimize<'py>(
     }
     let fm = opt.fmax();
     let d = if let Some(c) = cell_mat {
-        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts, model.inner.options)?
+        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts, model.inner.options, PbcBackend::Cpu)?
     } else {
         model.eval_dict(py, &opt.pos, model.inner.options)?
     };

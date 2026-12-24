@@ -19,6 +19,12 @@ pub mod linalg;
 pub mod pairwise;
 pub mod params;
 pub mod pbc;
+#[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+mod pbc_cuda;
+#[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+mod pbc_cuda_ewald;
+#[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+mod pbc_cuda_solve;
 pub mod provisional;
 pub mod reference;
 mod spme;
@@ -312,6 +318,7 @@ pub struct ShellffModel {
     /// Compact PCG / ASPC warm-start history (`O(k * (N + E))`); speeds up sequential MD /
     /// optimisation steps without blocking concurrent batch evaluations (`try_lock`).
     warm: std::sync::Mutex<ssqe::AspcHistory>,
+    contacts: std::sync::Mutex<Option<std::sync::Arc<pbc::ContactList>>>,
     /// Pre-built per-fragment subsystems cached once at setup for fast `isolated_reference`.
     cached_frags: Vec<reference::CachedFragment>,
     /// Per-fragment PCG warm-start cache for multi-fragment systems with large `1-5+` fragments.
@@ -328,6 +335,7 @@ impl Clone for ShellffModel {
             ref_charges: self.ref_charges.clone(),
             atom_types: self.atom_types.clone(),
             warm: std::sync::Mutex::new(ssqe::AspcHistory::default()),
+            contacts: std::sync::Mutex::new(None),
             cached_frags: self.cached_frags.clone(),
             frag_warms: std::sync::Mutex::new(vec![None; self.cached_frags.len()]),
         }
@@ -525,6 +533,7 @@ impl ShellffModel {
             ref_charges: built.ref_charges,
             atom_types,
             warm: std::sync::Mutex::new(ssqe::AspcHistory::default()),
+            contacts: std::sync::Mutex::new(None),
             cached_frags,
             frag_warms: std::sync::Mutex::new(vec![None; n_frags]),
         };

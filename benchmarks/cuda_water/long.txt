@@ -1,0 +1,11 @@
+inner 3 Langevin False atoms 3168
+fs=1008 T_K=347.636 dE_meV_atom=0.147815 max_dq_ions=9.16102e-05 force_rmse=0.00190837 max_residual=0.000931793 retries=0 evaluations=1345 md_seconds=0.91445
+fs=2016 T_K=355.270 dE_meV_atom=0.261989 max_dq_ions=0.0001344 force_rmse=0.00201121 max_residual=0.000931793 retries=0 evaluations=2689 md_seconds=0.88987
+fs=3024 T_K=348.876 dE_meV_atom=0.282287 max_dq_ions=0.000185015 force_rmse=0.00213127 max_residual=0.000931793 retries=0 evaluations=4033 md_seconds=1.87462
+fs=4032 T_K=359.473 dE_meV_atom=0.395659 max_dq_ions=0.000179585 force_rmse=0.00189015 max_residual=0.000931793 retries=0 evaluations=5377 md_seconds=0.89207
+fs=5040 T_K=365.283 dE_meV_atom=0.416919 max_dq_ions=0.000104929 force_rmse=0.00201713 max_residual=0.000931793 retries=0 evaluations=6721 md_seconds=0.89587
+fs=6048 T_K=367.540 dE_meV_atom=0.662158 max_dq_ions=0.000159385 force_rmse=0.00216535 max_residual=0.000931793 retries=0 evaluations=8065 md_seconds=0.89571
+fs=7056 T_K=362.296 dE_meV_atom=0.774617 max_dq_ions=0.000172784 force_rmse=0.00206344 max_residual=0.000931793 retries=0 evaluations=9409 md_seconds=0.89559
+fs=8064 T_K=371.244 dE_meV_atom=0.878481 max_dq_ions=0.000179773 force_rmse=0.0023454 max_residual=0.000931793 retries=0 evaluations=10753 md_seconds=0.90097
+fs=9072 T_K=374.017 dE_meV_atom=1.044187 max_dq_ions=0.000184288 force_rmse=0.00232824 max_residual=0.000931793 retries=0 evaluations=12097 md_seconds=0.90150
+fs=10080 T_K=378.683 dE_meV_atom=1.171230 max_dq_ions=0.000196971 force_rmse=0.00243104 max_residual=0.000931793 retries=0 evaluations=13441 md_seconds=0.90985

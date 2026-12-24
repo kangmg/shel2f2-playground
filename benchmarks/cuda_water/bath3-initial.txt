@@ -1,0 +1,4 @@
+inner 3 Langevin True atoms 3168
+fs=1008 T_K=301.759 dE_meV_atom=-12.232179 max_dq_ions=0.000192696 force_rmse=0.00245705 max_residual=0.000986461 retries=0 evaluations=1345 md_seconds=0.96975
+fs=2016 T_K=303.724 dE_meV_atom=-14.109879 max_dq_ions=0.000240498 force_rmse=0.00259888 max_residual=0.000995394 retries=0 evaluations=2689 md_seconds=0.93222
+fs=3024 T_K=298.350 dE_meV_atom=-16.746795 max_dq_ions=9.35718e-12 force_rmse=1.96099e-07 max_residual=0.000999837 retries=196 evaluations=5084 md_seconds=9.40952

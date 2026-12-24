@@ -1,14 +1,15 @@
-# ShellFF `2026.12.7` ("NA-ShellFF") — User Guide & Feature Reference
+# ShellFF `2026.12.10` ("NA-ShellFF") — User Guide & Feature Reference
 
-ShellFF is a **zero-topology, polarizable, charge-transfer universal force field** implemented in pure Rust (`msp_core` / `microsolv_core`, zero external numerical crates) with Python and ASE bindings. It runs directly from raw atomic numbers and Cartesian coordinates (`.xyz` + optional total charge and optional 3×3 triclinic periodic `cell`) without requiring user-supplied bond tables, atom-type files, or topology setup.
+ShellFF is a **zero-topology, polarizable, charge-transfer universal force field** with a Rust core, optional CUDA acceleration, and Python and ASE bindings. It runs directly from raw atomic numbers and Cartesian coordinates (`.xyz` + optional total charge and optional 3×3 triclinic periodic `cell`) without requiring user-supplied bond tables, atom-type files, or topology setup.
 
 ---
 
-## 1. Key Capabilities & Physics (`2026.12.7`, `shellff-typing-3`)
+## 1. Key Capabilities & Physics (`2026.12.10`, `shellff-typing-4`)
 
 | Feature | Details |
 |---|---|
-| **Supported elements (21)** | `H, Li, B, C, N, O, F, Na, Mg, Si, P, S, Cl, K, Ca, Zn, Se, Br, Rb, I, Cs` (68 universal atom types) |
+| **General calculator** | 86 elements from H to Rn, 133 atom types in the default table |
+| **GPU-resident MD** | [Flexible water with optional Na⁺ and Cl⁻](#gpu-resident-md-for-water-and-nacl) in a fixed orthorhombic periodic cell |
 | **Zero-topology setup** | Automatic covalent fragment perception, valence-safe bond typing, formal charge assignment (including zwitterions, oxoanions, salts, divalent cations), and conformer-invariant `GraphReference` equilibria |
 | **Electrostatics & Polarization** | Split-charge equilibration (SSQE) with geometry-dependent charge flux + Thole-damped induced dipoles + local-frame permanent dipoles ($\mu_\parallel$), axial traceless quadrupoles ($Q_{zz}$), and `cn == 2` out-of-plane / lone-pair quadrupoles ($Q_{\text{oo}}$) with exact analytical torques |
 | **Intramolecular & Non-Bonded** | Unified 1–4 (`0.5`) / 1–5+ (`1.0`) Slater core penetration and 1–5+ Thole polarization; Morse bonds, Urey–Bradley/stretch-bend angles, Fourier torsions, out-of-plane wags; directional $\cos^4(\psi)$ halogen $\sigma$-hole CT (`Clc`/`Brc`/`Ic`); dispersion + exchange repulsion |
@@ -142,7 +143,7 @@ res = eng.compute(pos, warm_start_order=4, tcg_steps=3)
 
 ### CUDA backend for 3D periodic MD
 
-Build the optional backend on Linux with the CUDA Toolkit installed. Set `CUDA_HOME` if it lives outside `/usr/local/cuda`. For an RTX 3080, build with the following settings.
+Build the optional backend from the repository root on Linux with Rust, uv and the CUDA Toolkit installed. Set `CUDA_HOME` if the toolkit lives outside `/usr/local/cuda`. Activate a Python environment first. For a fresh checkout, `uv venv --python 3.12` followed by `source .venv/bin/activate` creates and activates one. The example targets an RTX 3080. Set `SHELLFF_CUDA_ARCH` for your GPU.
 
 ```bash
 SHELLFF_CUDA_ARCH=sm_86 uv pip install --config-setting 'build-args=--features python,rayon,cuda-skip-miri' '.[ase]'
@@ -162,7 +163,9 @@ atoms.calc = ShellffCalculator(
 
 `pbc_backend="cuda"` uses FP64. `"cuda-mixed"` evaluates the radial exchange and dispersion functions in FP32. Geometry, accumulation, electrostatics and the PCG solve stay in FP64. Direct Ewald keeps electrostatics on the CPU and only offloads exchange and dispersion.
 
-With `pbc_method="spme"`, the GPU builds the real-space Ewald pair table and packs its coefficients into contiguous rows for the coupled split-charge and induced-dipole solve. Spline construction, spreading, cuFFT convolution, gathering and electrostatic force and stress derivatives run on the GPU. The mesh stays on the device. The same thread reuses CUDA buffers and FFT plans across steps. This retains GPU memory between evaluations. The CPU handles local frames, charge-transfer edges, hydrogen bonds, bonded terms and ASE integration.
+With `pbc_method="spme"`, the GPU builds the real-space Ewald pair table and packs its coefficients into contiguous rows for the coupled PCG solve. Spline construction, spreading, cuFFT convolution, gathering and electrostatic force and stress derivatives run on the GPU. The mesh stays on the device. The same thread reuses CUDA buffers, FFT plans and the mesh influence function across steps. A change of cell, damping, grid dimensions or spline order invalidates the influence function. The CPU handles local frames, charge-transfer edges, hydrogen bonds, bonded terms and ASE integration.
+
+CUDA SPME automatically fuses pair evaluation, charge and dipole fields, forces and virial for a propagated XL candidate with induced dipoles. This skips the global real-space pair table and reuses the force grid for the reciprocal fields. The host evaluates independent short-range and intramolecular terms while CUDA runs. A failed residual check discards the speculative electrostatics and rebuilds the full PCG operator.
 
 Fixed cells with at least 128 atoms can reuse Verlet lists when every perpendicular cell width exceeds twice the corresponding cutoff plus twice the 1.5 bohr skin. The code rebuilds a list when any atom moves at least 0.75 bohr from its reference position or the cell or cutoff changes. Every step still applies the physical cutoffs. Smaller cells use explicit periodic images.
 
@@ -173,7 +176,7 @@ RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python benchmarks/periodic_md.py --si
 RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python benchmarks/periodic_md.py --side 16 --block 8 --blocks 12
 ```
 
-The two runs measure 3,000 and 12,288 atoms. Each follows one continuous ASE trajectory. The first block includes setup and is reported separately. Throughput uses the total elapsed time for all subsequent blocks, including integration and energy checks. The median and range describe block averages. Use `--backend cpu` or `--backend cuda` to compare with the mixed-precision default. The initial water lattice is a timing fixture. Validate energy drift and observables on your equilibrated system before a long run.
+The two runs measure 3,000 and 12,288 atoms. Each follows one continuous ASE trajectory. The warmup includes setup and is reported separately. Throughput uses the total elapsed time for all subsequent blocks, including integration and energy checks. The median and range describe block averages. Use `--backend cpu` or `--backend cuda` to compare with the mixed-precision default. The initial water lattice is a timing fixture. Validate energy drift and observables on your equilibrated system before a long run.
 
 ### Experimental charge predictor for periodic MD
 
@@ -238,6 +241,160 @@ Forces and virials include the derivatives of the reconstructed transfers at fix
 RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python benchmarks/periodic_md.py --xl-charge-tol 1e-3
 RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python examples/nacl_field_md.py --backend cuda --xl-charge-tol 1e-3 --out runs/nacl-xl
 ```
+
+### GPU-resident MD for water and NaCl
+
+`shellff.md.ShellffCudaMD` runs one continuous, fixed-step trajectory. It uses the default ShellFF parameter table and the v3 water and ion interaction model. Enable it explicitly with a CUDA build. Standard ASE integrators keep using the calculator path.
+
+The supported system is flexible water, optionally with Na⁺ and Cl⁻ in a neutral solution. Use an unconstrained, fully periodic cell aligned with the Cartesian axes, with each side longer than twice the charge-transfer cutoff (9 Å for this table). The cell, applied field, masses and molecular topology are fixed for the run. The engine copies the input structure, ignores its attached calculator and reads the `fragment_id` and `formal_q` arrays if present. You can also supply `fragment_ids` and `formal_charges` explicitly.
+
+```python
+from ase import units
+from shellff.md import ShellffCudaMD
+
+md = ShellffCudaMD(
+    atoms, 0.25 * units.fs, mixed=True,
+    electric_field=(0.0, 0.0, 0.01),  # V/Å
+    temperature_K=300, friction=0.01 / units.fs, seed=10,
+    spme_grid_spacing=0.45, pcg_tol=1e-10, xl_charge_tol=1e-3, xl_kappa=0.8,
+)
+frame = md.run(100)
+print(frame["step"], frame["max_residual"], frame["fallbacks"])
+snapshot = md.get_atoms()       # read the same frame
+q = snapshot.get_charges()      # instantaneous per-atom partial charges in e
+next_frame = md.get_atoms(100)  # continue the same trajectory to step 200
+```
+
+Omit friction and temperature for velocity Verlet. Positive friction enables BAOAB Langevin with a counter-based Philox thermostat. This thermostat has a different splitting and random stream from ASE Langevin. `run(steps)` returns unwrapped positions in Å, ASE velocities, forces in eV/Å, charges in e, the current charge residual and cumulative diagnostics. `run(0)` reads the current state. The ASE snapshot caches forces and charges. Use a separate strict calculator on a copy for energy, stress and reference comparisons. Restarting from a snapshot initializes a new charge history and random stream.
+
+* The first two configurations use the full periodic solver. Subsequent steps use the guarded XL recurrence described above, with one force evaluation per 0.25 fs step in this example. A failed residual check discards the trial, repeats its drift and thermostat kick, solves with full PCG and restarts the history. `propagated` counts accepted XL steps. `fallbacks` counts rejected trials. `max_residual` covers returned states including initialization.
+* A CUDA Graph runs the integrator, water geometry, charge transfer, hydrogen bonds, Ewald, dispersion, multipole derivatives and auxiliary updates. The GPU maintains the neighbor lists and checks their displacement skin at every full force evaluation. Host code checks a status record at least every 64 steps. Full frames cross the device boundary on startup, recovery and requested snapshots. The current lists allow 2,048 real-space neighbors and 128 donor contacts per atom. Exceeding capacity raises an error.
+* `mixed=False` uses double-precision analytic pair functions and SPME. `mixed=True` uses four-point interpolation on 16 ordered type-pair tables sampled every 1/64 bohr, a warp per directed neighbor row and a batched single-precision cuFFT for four sixth-order SPME sources. State, intramolecular interactions, charge propagation and residual reductions remain double precision. The XL residual measures the active operator. Validate interpolation and grid precision independently against the double-precision path.
+
+#### Sparse evaluation in the water engine
+
+The CUDA engine selects these optimizations automatically. The ShellFF table, charge-transfer cutoff, electrostatic cutoffs and XL acceptance test stay fixed.
+
+* The GPU builds two compressed sparse row (CSR) views of the transfer graph. Each active donor contact has one edge record. The hydrogen's covalent O–H transfer occupies its first outgoing entry. Incoming rows point back to the same records. A warp sums signed transfers and their force gradients per atom, conserving the charge exchanged along each edge. The candidate list includes a skin. Contact weights and biases are recomputed at the current geometry, and contacts outside the physical cutoff contribute zero.
+* The spatial grid uses bins at least half the neighbor search radius wide and visits up to two bins on either side of each atom. Short axes are collapsed to avoid duplicate periodic images. If all axes collapse, rebuilding scans the atoms directly. For compact single-image mixed cells with up to 4,096 sites, each warp scans packed positions in groups of 32 and uses ballot masks to compact the inner, outer and charge-transfer lists. Both paths rebuild at half the 1.5 bohr skin.
+* With mixed precision and box lengths from 44 to 1,024 bohr, the engine packs the three wrapped fractional coordinates and the site type into 16 bytes. A cell spans 2³² ticks per axis. Subtracting integer coordinates before converting to float gives the nearest image. The MD state, list construction and cutoff decisions near a boundary use the original double-precision coordinates. The inner list extends to 16 + 1.5 bohr. Pairs farther away at rebuild can only contribute repulsion and dispersion before the next rebuild. A separate kernel uses a compact radial table for them. Smaller or very long boxes use the general image enumeration path.
+* The packed pair kernel accumulates a partial sum in float per lane, then sums the 32 lanes in double precision. Each donor's O–H direction and stretch response are evaluated once per step. Hydrogen-bond gradients share the charge-transfer edge list, including one accumulated contribution on the covalent edge.
+* The mixed SPME path computes a grid offset and four Cartesian spline coefficients per knot once per step. It uses them for both spreading and gathering. Gathering first contracts the six points of each x column, then combines 36 columns along y and z. This retains all 216 stencil points and all four reciprocal sources.
+* The mixed kernel applies each 3 × 3 dipole interaction block as a diagonal term and an outer product. It reuses the block for the current and reference states. It stores six independent quadrupole coefficients per atom. No dense atom-by-atom matrix or numerical threshold for dropping small interactions is needed.
+
+Generate a small example with atomic charges in `trajectory.extxyz` and fragment charges in `charges.csv`. The example uses the general solver for initial relaxation and warmup. Its three field branches use the resident engine. The output stride controls frame transfers and file writes.
+
+```bash
+python examples/nacl_field_md.py --backend cuda-mixed --cuda-md --steps 400 --stride 40 --out runs/nacl-device
+```
+
+For a like-for-like timing, use the same initial frame, field, mesh, time step and velocity Verlet settings. The benchmark replicates the example into a 3,168-atom cell. The first command uses ASE XL. The second uses GPU-resident XL. Both include one warmup block before timing.
+
+```bash
+frame=runs/nacl-device/plus/trajectory.extxyz
+python benchmarks/periodic_md.py --nacl-frame "$frame" --backend cuda-mixed --nve --pcg-tol 1e-10 --xl-charge-tol 1e-3 --block 32 --blocks 6
+python benchmarks/periodic_md.py --nacl-frame "$frame" --backend cuda-mixed --nve --pcg-tol 1e-10 --xl-charge-tol 1e-3 --block 32 --blocks 6 --cuda-md
+```
+
+Both commands and the NaCl field example accept `--spme-grid-spacing` in Å. The NaCl default is 0.45. Try 0.65 for a smaller mesh and check the extra error in forces and ion charges against converged calculations on the same frames. In Python, pass `spme_grid_spacing=0.65` to `ShellffCudaMD`. Short timing runs cannot establish long-time transport or nucleation accuracy. Check strict force and charge errors, integration drift and sensitivity to the timestep and residual threshold before interpreting a long trajectory.
+
+#### Experimental CUDA r-RESPA for water and NaCl
+
+The default `inner_steps=1` updates all forces at every step. To keep the water vibrations at 0.25 fs while evaluating intermolecular forces less often, pass the **outer** interval and the number of substeps. Start with two and compare against one. The following example simulates 1 ps in a single continuous trajectory.
+
+```python
+from ase import units
+from shellff.md import ShellffCudaMD
+
+md = ShellffCudaMD(
+    atoms, timestep=0.50 * units.fs, inner_steps=2, water_predictor=True,
+    mixed=True, spme_grid_spacing=0.65, electric_field=(0, 0, 0.01),
+    xl_charge_tol=1e-3, xl_kappa=0.8, pcg_tol=1e-10,
+)
+frame = md.run(2000)
+print(frame["step"], frame["inner_step"], frame["force_evaluations"])
+print(frame["max_residual"], frame["fallbacks"])
+ion_charges = md.get_atoms().get_charges()[atoms.numbers > 8]
+```
+
+* One CUDA thread advances each O–H–H triplet using bond, bend, stretch–bend and reference charge corrections. The first and last inner kicks remove the overlap with the full outer kicks. A successful endpoint supplies the next initial fast gradient. Positive friction applies a BAOAB bath on every inner step. Rejected trials repeat the same Philox draws.
+* The field, intermolecular charge transfer, polarization, mesh and other intermolecular forces update once per outer interval. Only outer frames have full forces and charges. Snapshot strides, `run(n)` and `step` count outer intervals. `inner_step` counts accepted integration substeps. `force_evaluations` includes the initial evaluation, all submitted full trials, discarded graphs after a rejection and full PCG recovery frames. The example gives 2,000 outer intervals, 4,000 inner steps and 2,001 full evaluations if there are no retries.
+* With `water_predictor=True`, each water solves a local two-variable problem for its isolated covalent transfers. The resulting potential is subtracted from both PCG seed frames and added back at each trial geometry. XL propagates the remainder. The dipole update multiplies `xl_kappa` by 3 during the first three XL updates and by 2.25 thereafter. The six-frame damping coefficient is 0.009. These are experimental integration settings for this water system. They leave the parameter table, full-system residual test, field response and PCG recovery intact. The option defaults to false and requires at least two substeps.
+* Three substeps use a 0.75 fs outer timestep. This can increase drift and change individual ion charges and forces even if the residual guard accepts every step. A four-step interval showed substantial drift in preliminary tests with the original XL scheme. Check the trajectory at smaller intervals before relying on transport or aggregation results.
+
+The CLI keeps the inner timestep at 0.25 fs. The field example counts `--steps` and `--stride` in outer steps. A stride of 40 saves every 20 fs with two substeps. Read `atoms.arrays["partial_q"]` from saved extended XYZ frames. The live `md.get_atoms()` snapshot exposes the same atomic values through `get_charges()`. The CSV also records `inner_step`, `force_evaluations`, `fallbacks` and residuals. If recoveries grow rapidly, shorten the outer interval and check the result against PCG.
+
+To inspect the last saved frame from the positive-field example above, select Na and Cl by atomic number. The fragment sums in the CSV include any charge transferred between fragments.
+
+```python
+from ase.io import read
+
+saved = read("runs/nacl-device/plus/trajectory.extxyz", index=-1)
+q = saved.arrays["partial_q"]
+print(saved.info["time_fs"], q[saved.numbers == 11], q[saved.numbers == 17])
+```
+
+Use `--cuda-md --respa-inner 2 --water-predictor` with the field example or benchmark. To measure a 0.75 fs outer interval and compare with tighter same-frame PCG calculations, run the following with the CUDA wheel installed.
+
+```bash
+frame=benchmarks/cuda_water/start.extxyz
+python benchmarks/periodic_md.py --nacl-frame "$frame" --cuda-md --nve \
+  --respa-inner 3 --water-predictor --spme-grid-spacing 0.65 \
+  --pcg-tol 1e-10 --xl-charge-tol 1e-3 --block 128 --blocks 8
+python benchmarks/validate_cuda_respa.py "$frame" --inner 1 2 3
+```
+
+The validation script measures charge and force errors against double-precision PCG on a 0.35 Å mesh at the same positions. It recomputes total energy using converged PCG on the production grid, including the applied field. Keep ion positions unwrapped. These short tests can detect drift and numerical failures. Long-time observables need separate convergence checks.
+
+#### CUDA r-RESPA measurements
+
+The [benchmark record](../benchmarks/cuda_water/README.md) includes the starting structure, raw timings, commands and longer temperature checks, including a run with frequent PCG recovery.
+
+On an RTX 3080, a single 3,168-atom PBC trajectory with 1,008 waters and 72 NaCl pairs was timed in eight alternating 96 fs blocks after 12 fs warmup. All builds used the same starting frame, 300 K velocity seed, +0.01 V/Å field, no bath, mixed precision, 0.65 Å mesh, XL tolerance 0.001, kappa 0.8 and PCG tolerance 1e-10. The split runs used the water predictor. Errors are maxima over 13 samples in a separate 1.152 ps trajectory for each configuration.
+
+| Path | Inner steps/s | Full evaluations/s | ns/day | Max ion error (e) | Force RMSE (eV/Å) | Final ΔE (meV/atom) |
+|---|---:|---:|---:|---:|---:|---:|
+| Prior CUDA build | 1,557 | 1,557 | 33.63 | 0.00000924 | 0.000959 | −0.00422 |
+| One substep | 1,653 | 1,653 | 35.71 | 0.00000924 | 0.000959 | −0.00456 |
+| Two substeps | 3,149 | 1,575 | 68.02 | 0.0000715 | 0.000766 | +0.0522 |
+| Three substeps | 4,567 | 1,522 | 98.65 | 0.000310 | 0.00203 | +0.171 |
+
+With 300 K Langevin dynamics, friction 0.01/fs and seed 10, two substeps completed 10.08 ps without retries. Three substeps with kappa 0.8 triggered 196 recoveries by 3.024 ps. A second run with `xl_kappa=0.84` and more frequent snapshots completed 10.08 ps without retries. The maximum residual reached 0.000976, close to the 0.001 guard. For ion studies start with two substeps, check individual ion charges, and monitor the cumulative recovery count. No thermostat was used for the timing table. The three-substep run without a bath reached 379 K and an energy change of +1.17 meV/atom at 10.08 ps.
+
+### Experimental multiple-time-step MD with ASE
+
+`ShellffRESPA` splits the existing ShellFF forces into the intramolecular terms from `IntraParams` and the remaining forces. Rust integrates the intramolecular terms at short intervals. At each outer boundary the calculator evaluates the full system, including charge transfer, polarization and the electric field. The endpoint kicks subtract the part of the intramolecular impulse already applied by the inner integrator. The same force-field parameters are used throughout.
+
+Use a fixed 3D periodic cell, positive fixed masses, an unconstrained system and one calculator per trajectory. The following trial uses four 0.25 fs inner steps per 1 fs outer interval. Use the existing per-atom fragment IDs and formal charges.
+
+```python
+from ase import units
+from shellff import ShellffCalculator
+from shellff.md import ShellffRESPA
+
+atoms.calc = ShellffCalculator(
+    fragment_ids=ids, formal_charges=formal,
+    pbc_backend="cuda", pbc_method="spme", spme_grid_spacing=0.45,
+    pcg_tol=1e-10, charge_predict_tol=1e-5, electric_field=(0.0, 0.0, 0.01),
+)
+dyn = ShellffRESPA(atoms, timestep=1.0 * units.fs, inner_steps=4)
+dyn.run(20)
+q = atoms.get_charges()
+```
+
+The Python timestep is the **outer** interval. ASE counts one step per outer interval. Observers, force evaluations and charge history advance at that cadence. Repeated charge queries use the cached endpoint. With no thermostat, one inner step gives velocity Verlet. Positive `friction` and `temperature_K` enable symmetric Langevin half steps around the deterministic integrator. Supply a seeded NumPy generator as `rng` for repeatable noise. This thermostat leaves center-of-mass motion free and has a different noise sequence from ASE Langevin.
+
+The command-line tools keep an inner interval of 0.25 fs. For example, `--respa-inner 4` makes `--steps 100` cover 100 fs per field branch. Relaxation and initial thermalization keep their original integrators. The benchmark repeats the first saved solution frame 3×3×2, assigns independent fragment IDs and starts a single 300 K trajectory at +0.01 V/Å. Each timing includes all measured steps after warmup, with trajectory output disabled.
+
+```bash
+python examples/nacl_field_md.py --backend cuda --out runs/nacl-respa \
+  --respa-inner 4 --charge-predict-tol 1e-5
+python benchmarks/periodic_md.py --backend cuda --pcg-tol 1e-10 \
+  --nacl-frame runs/nacl-respa/plus/trajectory.extxyz \
+  --respa-inner 4 --charge-predict-tol 1e-5
+```
+
+Start with small outer intervals. Increasing the outer interval can introduce resonances and energy drift even with a tight charge residual. For a new system, compare against full PCG on the same coordinates and check energy conservation without a thermostat. Repeat transport and field-response measurements at smaller outer intervals. XL is sensitive to the outer interval because its auxiliary state advances just once per outer step. The examples above use the predictor with corrections.
 
 ### Uniform electric field and charge tracking in periodic NaCl solution
 
@@ -347,5 +504,5 @@ See [benchmarks/README.md](../benchmarks/README.md) for full tables and vector P
 
 **Outside current scope:**
 - **Bond breaking / chemical reactions**: ShellFF uses a fixed covalent graph per `setup()` call (non-reactive).
-- **Open-shell / multi-spin chemistry**: Radical spin densities and transition-metal d-orbital ligand fields (elements outside the 21 supported elements, or open-shell spin states) are not parameterized.
+- **Open-shell / multi-spin chemistry**: Element coverage does not imply explicit modeling of radical spin densities, spin-state changes or d-orbital occupations.
 - **Periodic covalent-network solids**: 3D PBC supports molecular crystals, liquids, and ionic solutions whose covalent fragments are finite molecules; infinite covalent chains/sheets/frameworks spanning periodic boundaries (e.g., diamond, quartz, MOFs, metals) are intentionally rejected at setup.

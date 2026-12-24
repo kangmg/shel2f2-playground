@@ -2,6 +2,8 @@
 
 Zero-shot evaluations on identical structures, charges, and reference energies across all methods. Zero structures or labels from `Wiggle150`, `TorsionNet500`, `GMTKN55`, `NCIAtlas`, `X23b`, `DMC-ICE13`, `CCCBDB`, or the 56 tmQM / 17 catalysis holdout complexes appear in training. ShellFF `2026.12.10` covers the full periodic table (`Z = 1..86`, `H..Rn`, 133 atom types) trained on ~19k OrbMol v2 FP64 frames including stratified tmQM CSD transition-metal complexes (29 metals) and exact 2nd-derivative vibrational curvature (`vib_forces / vib_dipole / vib_charges`) with positive-definite intramolecular bounds (`ub_k >= 0`), while remaining bit-identical (`|dE| = 0`) to `2026.12.7` on all 21-element organic/electrolyte benchmarks.
 
+For single-trajectory MD, see the [CUDA water and NaCl benchmark](cuda_water/README.md). It includes the starting coordinates, commands, measured integration and full force rates, and same-frame charge and force errors.
+
 ## 1. Accuracy & Speed vs Existing Potentials
 
 *MAE in kcal/mol (`2,262` core structures + `TorsionNet500`).*

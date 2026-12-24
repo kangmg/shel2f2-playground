@@ -1,6 +1,6 @@
 # ShellFF (`microsolvation-playground`)
 
-**ShellFF `2026.12.8`** is a zero-topology, polarizable, charge-transfer universal force field in pure Rust (`msp_core`) covering **the entire periodic table (`Z = 1..86`, `H..Rn`)** with first-class **ASE `Calculator`**, **native Python**, and **local web playground** interfaces.
+**ShellFF `2026.12.10`** is a zero-topology, polarizable, charge-transfer force field with a Rust core (`msp_core`), an ASE calculator, a native Python API and a local web playground. The general calculator supports H through Rn. The optional GPU-resident MD engine specializes in water and aqueous NaCl.
 
 - **All 86 elements (`H..Rn`)**: `Z = 1..86` (133 universal atom types: 68 organic/electrolyte types + all transition metals, main-group metals, lanthanides, and noble gases including `Pd, Al, Cu, Sn, Cr, Os, Fe, Pt, Au, He..Rn`)
 - **Zero-topology**: runs directly from raw `.xyz` coordinates (+ optional total charge and 3×3 triclinic `cell`)
@@ -75,6 +75,19 @@ opt = eng.optimize(eng.pos, fmax=0.01)  # native Rust LBFGSLineSearch
 ```
 
 See [docs/shellff_guide.md](docs/shellff_guide.md) for the complete option table, NVE/Langevin MD, DACF IR spectra, and scope/limitations.
+
+### 3. CUDA MD for water and NaCl
+
+[Build the CUDA backend](docs/shellff_guide.md#cuda-backend-for-3d-periodic-md) on Linux, then run this example from the repository root. It writes atomic partial charges to `trajectory.extxyz` and fragment charges to `charges.csv` for zero and ±0.01 V/Å fields. Use a new output directory for each run.
+
+```bash
+python examples/nacl_field_md.py --backend cuda-mixed --cuda-md \
+  --respa-inner 2 --water-predictor --steps 400 --stride 40 --out runs/nacl-cuda
+```
+
+This example advances water vibrations every 0.25 fs and updates the full forces, charge transfer and polarization every 0.50 fs. Each field branch covers 200 fs after warmup. Omit `--respa-inner 2 --water-predictor` to evaluate all forces every 0.25 fs. The GPU engine is opt-in. Regular ASE dynamics keep using the attached calculator.
+
+See the [Python API and supported systems](docs/shellff_guide.md#gpu-resident-md-for-water-and-nacl), [charge tracking](docs/shellff_guide.md#uniform-electric-field-and-charge-tracking-in-periodic-nacl-solution) and [3,168-atom timing, accuracy and stability checks](benchmarks/cuda_water/README.md).
 
 ---
 

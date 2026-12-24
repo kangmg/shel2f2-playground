@@ -1,6 +1,7 @@
 //! Per-atom parameter container, evaluation options and input validation (atomic units).
 
 use std::fmt;
+use std::sync::Arc;
 
 use super::topology::{check_fragments_connected, neighbour_lists, pairs_within};
 use super::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
@@ -172,6 +173,8 @@ pub struct ShellSystem {
     pub sigma_c: Vec<f64>,
     /// 1-coordinate halogen sigma-hole bonds `(parent_r, halogen_x)` eligible for directional CT.
     pub sigma_holes: Vec<(usize, usize)>,
+    /// Optional compiled solid-state / interface overlay (Damped Buckingham + Morse + 3-body SW + EAM).
+    pub solid_overlay: Option<Arc<super::solid::CompiledSolidOverlay>>,
 }
 
 /// Evaluation options (atomic units).
@@ -401,6 +404,7 @@ impl ShellSystem {
             q_oo: pick_opt(&self.q_oo),
             sigma_c: pick_opt(&self.sigma_c),
             sigma_holes: sub_sigma_holes,
+            solid_overlay: None,
         };
         if sub.v3_physics {
             sub.rebuild_intra_near();
@@ -499,6 +503,7 @@ impl ShellSystem {
                     q_oo: pick_opt(&self.q_oo),
                     sigma_c: pick_opt(&self.sigma_c),
                     sigma_holes,
+                    solid_overlay: None,
                 };
                 if sub.v3_physics {
                     sub.rebuild_intra_near();

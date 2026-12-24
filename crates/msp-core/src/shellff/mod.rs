@@ -31,6 +31,7 @@ pub(crate) mod water_md;
 mod pbc_cuda_solve;
 pub mod provisional;
 pub mod reference;
+pub mod solid;
 mod spme;
 mod xl;
 pub mod ssqe;
@@ -55,6 +56,7 @@ pub use pbc::{
 };
 pub use provisional::{ParameterTable, TypeParams};
 pub use reference::IsolatedReference;
+pub use solid::{CompiledSolidOverlay, SolidOverlaySpec};
 pub use ssqe::{SolveStats, SsqeSolution, WarmGuess};
 pub use typed::{
     AngleTypeParams, BondTypeParams, ImproperTypeParams, TorsionTypeParams, TypedTable,
@@ -159,11 +161,16 @@ fn interaction_unchecked_cached(
             gradient: iso_grad,
             charges: solution.q.clone(),
         };
+        let mut ov_e = 0.0;
+        let mut ov_grad = vec![[0.0; 3]; sys.n_atoms()];
+        if let Some(ov) = &sys.solid_overlay {
+            ov_e = ov.eval_nonperiodic(sys, pos, &mut ov_grad);
+        }
         return Ok(Interaction {
-            energy: 0.0,
-            gradient: vec![[0.0; 3]; sys.n_atoms()],
+            energy: ov_e,
+            gradient: ov_grad,
             charge_functional: 0.0,
-            exchange_repulsion: 0.0,
+            exchange_repulsion: ov_e,
             dispersion: 0.0,
             solution,
             isolated,
@@ -184,7 +191,10 @@ fn interaction_unchecked_cached(
             }
         }
     }
-    let pair = pairwise::pair_terms(sys, pos, opts, &mut gradient);
+    let mut pair = pairwise::pair_terms(sys, pos, opts, &mut gradient);
+    if let Some(ov) = &sys.solid_overlay {
+        pair.exchange_repulsion += ov.eval_nonperiodic(sys, pos, &mut gradient);
+    }
     let charge_functional = solution.energy - isolated.energy;
     Ok(Interaction {
         energy: charge_functional + pair.exchange_repulsion + pair.dispersion,
@@ -505,6 +515,68 @@ impl ShellffModel {
             table,
             graph,
         )?;
+        Self::assemble(
+            z,
+            &typed.geom,
+            typed.built,
+            Some(typed.atom_types),
+            options,
+            intra,
+            Some(table),
+            typed.gnn_residuals.as_ref(),
+        )
+    }
+
+    /// [`ShellffModel::build_with_typed_table_graph`] with an optional [`SolidOverlaySpec`]
+    /// (custom solid atom types, Damped Buckingham + Morse pair cross-terms, 3-body SW, EAM)
+    /// and optional per-atom solid type names (`None` keeps the built-in molecular type).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_typed_table_overlay(
+        z: &[i32],
+        ref_pos_ang: &[[f64; 3]],
+        fragment_ids: &[u32],
+        formal_charges: &[f64],
+        ref_charges: Option<&[f64]>,
+        bonds: Option<&[(usize, usize)]>,
+        options: ShellOptions,
+        intra: Option<IntraOptions>,
+        table: &TypedTable,
+        graph: Option<&GraphReference>,
+        overlay: Option<&SolidOverlaySpec>,
+        atom_solid_types: Option<&[Option<String>]>,
+    ) -> Result<Self, ShellffError> {
+        let mut typed = typed::system_with_typed_table(
+            z,
+            ref_pos_ang,
+            fragment_ids,
+            formal_charges,
+            ref_charges,
+            bonds,
+            &options,
+            table,
+            graph,
+        )?;
+        if let Some(ov) = overlay {
+            solid::attach_solid_overlay(
+                &mut typed.built.system,
+                z,
+                &typed.atom_types,
+                ov,
+                atom_solid_types,
+                options.kernel,
+            )?;
+            // Sync ref_charges on bond-free 1-atom solid fragments to their overridden q_formal
+            let mut frag_count = std::collections::HashMap::<u32, usize>::new();
+            for &f in &typed.built.system.frag {
+                *frag_count.entry(f).or_insert(0) += 1;
+            }
+            for i in 0..z.len() {
+                if frag_count.get(&typed.built.system.frag[i]).copied().unwrap_or(0) == 1 {
+                    typed.built.ref_charges[i] = typed.built.system.q_formal[i];
+                }
+            }
+            typed.built.system.validate(&options)?;
+        }
         Self::assemble(
             z,
             &typed.geom,

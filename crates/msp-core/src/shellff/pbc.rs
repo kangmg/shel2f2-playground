@@ -2440,6 +2440,7 @@ enum ShortRangeJob {
     Cuda(super::pbc_cuda::Job),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pairwise_pbc(
     sys: &ShellSystem,
     unwrapped: &[[f64; 3]],
@@ -2453,13 +2454,17 @@ fn pairwise_pbc(
     short_range: ShortRangeJob,
     contacts: Option<&FrameContacts>,
 ) -> Result<(f64, f64), ShellffError> {
-    let (e_xr, mut e_disp) = match short_range {
+    let (mut e_xr, mut e_disp) = match short_range {
         ShortRangeJob::Cpu => {
             short_range_cpu(sys, p_box, shifts, cell, opts, r_cut_disp, grad, virial)
         }
         #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
         ShortRangeJob::Cuda(job) => job.accumulate(grad, virial)?,
     };
+
+    if let Some(ov) = &sys.solid_overlay {
+        e_xr += ov.eval_pbc(sys, p_box, shifts, cell, grad, virial);
+    }
 
     // Intermolecular H-bond donor-stretch softening across all periodic images
     if opts.inter_ct && sys.inter_hb_soft_k2 > 0.0 && !sys.donor_bonds.is_empty() {

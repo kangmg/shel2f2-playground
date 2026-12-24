@@ -147,14 +147,92 @@ def prepare_topology(z, pos, charge=0, fragment_ids=None, formal_charges=None, c
     return frag, fc
 
 
+def _load_overlay_spec(overlay) -> tuple[str, dict] | None:
+    """Normalize an overlay argument (path, JSON text, or dict) into `(json_text, parsed_dict)`."""
+    import json
+
+    if overlay is None:
+        return None
+    if isinstance(overlay, dict):
+        return json.dumps(overlay), overlay
+    if isinstance(overlay, Path) or (isinstance(overlay, str) and "\n" not in overlay and Path(overlay).is_file()):
+        text = Path(overlay).read_text(encoding="utf-8")
+        return text, json.loads(text)
+    text = str(overlay)
+    return text, json.loads(text)
+
+
+def _prepare_mixed_solid_topology(z, pos, charge, fragment_ids, formal_charges, cell, overlay_dict, atom_solid_types):
+    """Build fragment_ids, formal_charges, and resolved `atom_solid_types` for pure solids and
+    mixed solid+liquid interfaces. Bond-free solid atoms become individual 1-atom fragments
+    carrying their overlay `q_formal`, while molecular/solvent atoms use the exact existing
+    covalent perception untouched."""
+    z_arr = np.asarray(z, dtype=np.int64)
+    pos_arr = np.asarray(pos, dtype=np.float64).reshape(-1, 3)
+    n = len(z_arr)
+    st_map = overlay_dict.get("solid_types", {}) if overlay_dict else {}
+    el_map = {int(k): str(v) for k, v in (overlay_dict.get("element_map", {}) if overlay_dict else {}).items()}
+
+    if atom_solid_types is not None:
+        resolved = [None if (x is None or x == "") else str(x) for x in atom_solid_types]
+        if len(resolved) != n:
+            raise ValueError(f"atom_solid_types length {len(resolved)} != n_atoms {n}")
+    else:
+        resolved = [el_map.get(int(zi)) for zi in z_arr]
+
+    bond_free_mask = np.array(
+        [bool(r is not None and r in st_map and st_map[r].get("bond_free", True)) for r in resolved],
+        dtype=bool,
+    )
+    if fragment_ids is not None and formal_charges is not None:
+        frag = np.asarray(fragment_ids, dtype=np.int64)
+        fc = np.asarray(formal_charges, dtype=np.float64)
+        return frag, fc, resolved, bond_free_mask
+
+    if not np.any(bond_free_mask):
+        frag, fc = prepare_topology(z_arr, pos_arr, charge, fragment_ids, formal_charges, cell=cell)
+        return frag, fc, resolved, bond_free_mask
+
+    solid_idx = np.flatnonzero(bond_free_mask)
+    mol_idx = np.flatnonzero(~bond_free_mask)
+    frag = np.empty(n, dtype=np.int64)
+    fc = np.empty(n, dtype=np.float64)
+    for k, i in enumerate(solid_idx):
+        frag[i] = k
+        fc[i] = float(st_map[resolved[i]].get("q_formal", 0.0))
+    solid_q = float(fc[solid_idx].sum()) if len(solid_idx) else 0.0
+
+    if len(mol_idx) > 0:
+        mol_charge = int(round(float(charge) - solid_q))
+        m_frag_in = None if fragment_ids is None else np.asarray(fragment_ids, dtype=np.int64)[mol_idx]
+        m_fc_in = None if formal_charges is None else np.asarray(formal_charges, dtype=np.float64)[mol_idx]
+        m_frag, m_fc = prepare_topology(z_arr[mol_idx], pos_arr[mol_idx], mol_charge, m_frag_in, m_fc_in, cell=cell)
+        # Re-index molecular fragments strictly after solid fragments
+        uniq = {int(u): idx for idx, u in enumerate(dict.fromkeys(m_frag.tolist()))}
+        offset = len(solid_idx)
+        for pos_k, i in enumerate(mol_idx):
+            frag[i] = offset + uniq[int(m_frag[pos_k])]
+            fc[i] = float(m_fc[pos_k])
+    if formal_charges is not None:
+        fc = np.asarray(formal_charges, dtype=np.float64)
+    if fragment_ids is not None:
+        frag = np.asarray(fragment_ids, dtype=np.int64)
+    return frag, fc, resolved, bond_free_mask
+
+
 class ShellffEngine(Engine):
     name = "shellff"
 
-    def __init__(self, device: str = "cpu"):
+    def __init__(self, device: str = "cpu", overlay=None):
         import msp_core  # noqa: F401  (fail early when the extension is missing)
 
         self.device = "cpu"
         self.table = load_table()
+        self._overlay_dict = None
+        if overlay is not None:
+            ov_text, ov_dict = _load_overlay_spec(overlay)
+            self.table = self.table.with_solid_overlay(ov_text)
+            self._overlay_dict = ov_dict
 
     @classmethod
     def from_xyz(cls, xyz_text_or_path: str | Path, charge: int | None = None, spin: int | None = None) -> "ShellffEngine":
@@ -184,11 +262,14 @@ class ShellffEngine(Engine):
         graph_bonds=None,
         graph_angles=None,
         cell=None,
+        atom_solid_types=None,
         **_ignored,
     ):
         """``ref_pos``: the intramolecular reference geometry (resolved per covalent fragment when
         omitted). ``cell``: optional (3, 3) triclinic lattice matrix in Angstrom (rows = a, b, c)
-        enabling 3D Periodic Boundary Conditions (Ewald + multi-image short-range + exact stress)."""
+        enabling 3D Periodic Boundary Conditions (Ewald + multi-image short-range + exact stress).
+        ``atom_solid_types``: optional per-atom solid overlay type names (``None`` keeps built-in
+        molecular ShellFF typing for that atom)."""
         import msp_core
 
         from .. import refgeom
@@ -198,7 +279,32 @@ class ShellffEngine(Engine):
         if len(pos_a) != len(z):
             raise ValueError("pos must have one row per atom")
         cell_a = None if cell is None else np.asarray(cell, dtype=np.float64).reshape(3, 3)
-        if ref_pos is None:
+        resolved_solid = None
+        if self._overlay_dict is not None or atom_solid_types is not None:
+            frag, fc, resolved_solid, bf_mask = _prepare_mixed_solid_topology(
+                z, pos_a if ref_pos is None else ref_pos, charge, fragment_ids, formal_charges,
+                cell=cell_a if ref_pos is None else None,
+                overlay_dict=self._overlay_dict,
+                atom_solid_types=atom_solid_types,
+            )
+            if ref_pos is None:
+                pos_ref_in = _unwrap_fragments_pbc(z, pos_a, frag, cell_a) if cell_a is not None else pos_a
+                ref = pos_ref_in.copy()
+                # Only resolve molecular refgeom for non-bond-free fragments
+                mol_idx = np.flatnonzero(~bf_mask)
+                if len(mol_idx) > 0:
+                    m_ref, gb, ga = refgeom.resolve_model_reference(
+                        np.asarray(z, dtype=np.int64)[mol_idx], pos_ref_in[mol_idx], frag[mol_idx], fc[mol_idx]
+                    )
+                    ref[mol_idx] = m_ref
+                    if graph_bonds is None and graph_angles is None and (gb or ga):
+                        graph_bonds = [(int(mol_idx[a]), int(mol_idx[b]), float(r0)) for a, b, r0 in gb]
+                        graph_angles = [(int(mol_idx[a]), int(mol_idx[b]), int(mol_idx[c]), float(th)) for a, b, c, th in ga]
+            else:
+                ref = np.asarray(ref_pos, dtype=np.float64).reshape(-1, 3)
+                if len(ref) != len(z):
+                    raise ValueError("ref_pos must have one row per atom")
+        elif ref_pos is None:
             frag, fc = prepare_topology(z, pos_a, charge, fragment_ids, formal_charges, cell=cell_a)
             pos_ref_in = _unwrap_fragments_pbc(z, pos_a, frag, cell_a) if cell_a is not None else pos_a
             ref, gb, ga = refgeom.resolve_model_reference(z, pos_ref_in, frag, fc)
@@ -215,6 +321,7 @@ class ShellffEngine(Engine):
         self.cell = cell_a
         self.graph_bonds = graph_bonds
         self.graph_angles = graph_angles
+        self.atom_solid_types = resolved_solid
         self.model = msp_core.ShellffModel(
             self.table,
             self.z,
@@ -223,6 +330,7 @@ class ShellffEngine(Engine):
             fc,
             graph_bonds=graph_bonds,
             graph_angles=graph_angles,
+            atom_solid_types=resolved_solid,
         )
         return self
 
@@ -333,6 +441,8 @@ class ShellffCalculator(_ASECalculator):
         charge: int = 0,
         fragment_ids=None,
         formal_charges=None,
+        overlay=None,
+        atom_solid_types=None,
         **eval_kwargs,
     ):
         if _ASECalculator is object:
@@ -342,6 +452,8 @@ class ShellffCalculator(_ASECalculator):
         self._charge = int(charge)
         self._fragment_ids = fragment_ids
         self._formal_charges = formal_charges
+        self._overlay = overlay
+        self._atom_solid_types = atom_solid_types
         self._eval_kwargs = dict(eval_kwargs)
         self._engine: ShellffEngine | None = None
         self._sig: tuple | None = None
@@ -371,20 +483,24 @@ class ShellffCalculator(_ASECalculator):
         is_pbc = bool(pbc.all())
         cell = np.asarray(self.atoms.get_cell().array, dtype=np.float64) if is_pbc else None
         q = int(self.atoms.info.get("charge", self._charge))
-        sig = (z.tobytes(), q, is_pbc)
+        ast = self._atom_solid_types
+        if ast is None and "shellff_type" in self.atoms.arrays:
+            ast = [None if (x is None or str(x) == "") else str(x) for x in self.atoms.arrays["shellff_type"]]
+        sig = (z.tobytes(), q, is_pbc, tuple(ast) if ast is not None else None)
         if (
             self._engine is None
             or self._sig != sig
             or "numbers" in system_changes
             or not same_atoms
         ):
-            self._engine = ShellffEngine().setup(
+            self._engine = ShellffEngine(overlay=self._overlay).setup(
                 z,
                 pos,
                 charge=q,
                 fragment_ids=self._fragment_ids,
                 formal_charges=self._formal_charges,
                 cell=cell,
+                atom_solid_types=ast,
             )
             self._sig = sig
             self._atoms_ref = weakref.ref(atoms) if atoms is not None else None
@@ -409,12 +525,21 @@ class ShellffCalculator(_ASECalculator):
             self.results["dipole"] = np.asarray(res["dipole"], dtype=np.float64)
 
 
-def make_ase_calculator(charge: int = 0, fragment_ids=None, formal_charges=None, **eval_kwargs) -> ShellffCalculator:
+def make_ase_calculator(
+    charge: int = 0,
+    fragment_ids=None,
+    formal_charges=None,
+    overlay=None,
+    atom_solid_types=None,
+    **eval_kwargs,
+) -> ShellffCalculator:
     """Backward-compatible alias returning :class:`ShellffCalculator`."""
     return ShellffCalculator(
         charge=charge,
         fragment_ids=fragment_ids,
         formal_charges=formal_charges,
+        overlay=overlay,
+        atom_solid_types=atom_solid_types,
         **eval_kwargs,
     )
 

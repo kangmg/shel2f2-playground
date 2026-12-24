@@ -30,6 +30,20 @@ pub fn build_model_with_graph(
     formal_charges: &[f64],
     graph: Option<&GraphReference>,
 ) -> Result<ShellffModel, String> {
+    build_model_with_overlay(table, z, ref_pos, fragment_ids, formal_charges, graph, None)
+}
+
+/// [`build_model_with_graph`] with optional per-atom solid overlay type names (`None` keeps the
+/// built-in molecular ShellFF type for that atom).
+pub fn build_model_with_overlay(
+    table: &LoadedTable,
+    z: &[i32],
+    ref_pos: &[[f64; 3]],
+    fragment_ids: &[u32],
+    formal_charges: &[f64],
+    graph: Option<&GraphReference>,
+    atom_solid_types: Option<&[Option<String>]>,
+) -> Result<ShellffModel, String> {
     let n = z.len();
     if ref_pos.len() != n || fragment_ids.len() != n || formal_charges.len() != n {
         return Err(format!(
@@ -39,7 +53,7 @@ pub fn build_model_with_graph(
     if ref_pos.iter().flatten().any(|x| !x.is_finite()) {
         return Err("positions must be finite".into());
     }
-    ShellffModel::build_with_typed_table_graph(
+    ShellffModel::build_with_typed_table_overlay(
         z,
         ref_pos,
         fragment_ids,
@@ -50,6 +64,8 @@ pub fn build_model_with_graph(
         Some(IntraOptions::default()),
         &table.table,
         graph,
+        table.solid_overlay.as_ref(),
+        atom_solid_types,
     )
     .map_err(|e| e.to_string())
 }

@@ -9,13 +9,15 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::microsolv::{self, MicrosolvOptions, Progress};
-use crate::model::{build_model_with_graph, energy_forces, isolated_charges, total_dipole};
+use crate::model::{
+    build_model_with_overlay, energy_forces, isolated_charges, total_dipole,
+};
 use crate::optimize::{Eval, Lbfgs, LbfgsOptions};
 use crate::shellff::pbc::{eval_model_pbc_with_dynamics, ChargeDynamics, PbcBackend};
 use crate::shellff::units::ANGSTROM_TO_BOHR;
 use crate::shellff::{
     detect_fragments_pbc, unwrap_positions_pbc, FarFieldMode, GraphReference, PbcOptions,
-    PbcRecipMethod, ShellOptions, ShellffModel,
+    PbcRecipMethod, ShellOptions, ShellffModel, SolidOverlaySpec,
 };
 use crate::table_json::{typed_table_from_json, LoadedTable, DEFAULT_TABLE_JSON};
 use crate::topo::{assign_formal_charges, detect_fragments};
@@ -88,8 +90,33 @@ impl PyShellffTable {
         self.inner.status.clone()
     }
 
+    #[getter]
+    fn has_solid_overlay(&self) -> bool {
+        self.inner.solid_overlay.is_some()
+    }
+
+    #[getter]
+    fn solid_overlay_name(&self) -> Option<String> {
+        self.inner.solid_overlay.as_ref().map(|o| o.name.clone())
+    }
+
+    /// Return a new table with a `shellff-solid-overlay-1` JSON attached (all base molecular
+    /// parameters remain frozen and bit-identical).
+    fn with_solid_overlay(&self, overlay_json: &str) -> PyResult<Self> {
+        let ov = SolidOverlaySpec::from_json(overlay_json).map_err(verr)?;
+        Ok(Self {
+            inner: Arc::new(self.inner.with_solid_overlay(ov)),
+        })
+    }
+
     fn __repr__(&self) -> String {
-        format!("ShellffTable(table_version={:?})", self.inner.table_version)
+        match &self.inner.solid_overlay {
+            Some(ov) => format!(
+                "ShellffTable(table_version={:?}, solid_overlay={:?})",
+                self.inner.table_version, ov.name
+            ),
+            None => format!("ShellffTable(table_version={:?})", self.inner.table_version),
+        }
     }
 }
 
@@ -430,7 +457,7 @@ impl PyWaterMd {
 #[pymethods]
 impl PyShellffModel {
     #[new]
-    #[pyo3(signature = (table, z, pos, fragment_ids=None, formal_charges=None, *, graph_bonds=None, graph_angles=None))]
+    #[pyo3(signature = (table, z, pos, fragment_ids=None, formal_charges=None, *, graph_bonds=None, graph_angles=None, atom_solid_types=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         table: &PyShellffTable,
@@ -440,14 +467,23 @@ impl PyShellffModel {
         formal_charges: Option<&Bound<'_, PyAny>>,
         graph_bonds: Option<&Bound<'_, PyAny>>,
         graph_angles: Option<&Bound<'_, PyAny>>,
+        atom_solid_types: Option<Vec<Option<String>>>,
     ) -> PyResult<Self> {
         let z = parse_z(z)?;
         let pos = points(&pos, Some(z.len()), "pos")?;
         let frag = parse_fragments(fragment_ids, &z, &pos)?;
         let qf = parse_formal(formal_charges, &z, &pos, &frag)?;
         let graph = parse_graph_reference(graph_bonds, graph_angles)?;
-        let inner =
-            build_model_with_graph(&table.inner, &z, &pos, &frag, &qf, graph.as_ref()).map_err(verr)?;
+        let inner = build_model_with_overlay(
+            &table.inner,
+            &z,
+            &pos,
+            &frag,
+            &qf,
+            graph.as_ref(),
+            atom_solid_types.as_deref(),
+        )
+        .map_err(verr)?;
         Ok(Self {
             inner: Arc::new(inner),
             z,

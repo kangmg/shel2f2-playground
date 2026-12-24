@@ -14,8 +14,8 @@ use crate::shellff::typing::{
     is_supported_typing_version, is_v3_physics, type_index, TYPING_VERSION,
 };
 use crate::shellff::{
-    AngleTypeParams, BondTypeParams, ImproperTypeParams, ShellOptions, TorsionTypeParams,
-    TypeParams, TypedTable,
+    AngleTypeParams, BondTypeParams, ImproperTypeParams, ShellOptions, SolidOverlaySpec,
+    TorsionTypeParams, TypeParams, TypedTable,
 };
 
 /// Field order of an atom-type row (`shellff_params.TYPED_FIELDS` / `TYPED_FIELDS_V3`).
@@ -47,9 +47,17 @@ pub struct LoadedTable {
     pub s8: f64,
     pub table_version: String,
     pub status: String,
+    pub solid_overlay: Option<SolidOverlaySpec>,
 }
 
 impl LoadedTable {
+    /// Return a copy of this table with a [`SolidOverlaySpec`] attached (base parameters frozen).
+    pub fn with_solid_overlay(&self, overlay: SolidOverlaySpec) -> Self {
+        let mut out = self.clone();
+        out.solid_overlay = Some(overlay);
+        out
+    }
+
     /// Default evaluation options with this table's globals.
     pub fn options(&self) -> ShellOptions {
         ShellOptions {
@@ -367,6 +375,10 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
         return Err("ct_gap is below the 12 eV floor of the charge-transfer bias".into());
     }
     out.validate().map_err(|e| e.to_string())?;
+    let solid_overlay = match root.get("solid_overlay") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(SolidOverlaySpec::from_json(&v.to_string())?),
+    };
     Ok(LoadedTable {
         table: out,
         a_thole: opts.a_thole,
@@ -382,6 +394,7 @@ pub fn typed_table_from_json(text: &str) -> Result<LoadedTable, String> {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string(),
+        solid_overlay,
     })
 }
 

@@ -2322,6 +2322,7 @@ mod large_fast_tests {
             q_oo: if v3 { vec![0.0; n] } else { Vec::new() },
             sigma_c: Vec::new(),
             sigma_holes: Vec::new(),
+            solid_overlay: None,
         }
     }
 

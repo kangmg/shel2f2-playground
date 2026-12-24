@@ -486,7 +486,40 @@ RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4 python your_script.py
 
 ---
 
-## 7. Benchmark & Scaling Summary
+## 7. Solid & Solid–Liquid Interface Overlays (`shellff-solid-overlay-1`)
+
+To model crystalline solids (ionic halides/oxides, solid electrolytes, zeolites, metallic slabs) and **solid–liquid interfaces** without modifying any built-in molecular ShellFF (`2026.12.10`) parameters, attach a lightweight JSON overlay (`overlay="my_solid.json"` or `dict`). When no overlay is attached, the hot path has zero overhead.
+
+### What an overlay provides (all with exact analytical forces & 3×3 stress/virial)
+1. **`solid_types`**: Custom bond-free (or bonded) solid atom types with ShellFF dynamic SQE charges (`q_formal, ct_class, chi, eta_extra, ct_c`) and Thole polarizability (`alpha`).
+2. **`pair_overrides`**: Singularity-free **Damped Buckingham + optional shifted Morse** pair cross-terms for both solid–solid (`Mg_s–O_s`) and solid–solvent (`Mg_s–Ow`) pairs:
+   $$E_{\text{pair}}(r) = s(r; r_{\text{on}}, r_{\text{cut}})\!\left[A e^{-r/\rho} - \frac{C_6}{r^6 + R_0^6} + D\!\left((1 - e^{-\beta(r - r_e)})^2 - 1\right)\right]$$
+3. **`three_body`**: Screened Stillinger-Weber 3-body angular stiffness $\lambda\,g(r_{ij})g(r_{ik})(\cos\theta_{jik} - \cos\theta_0)^2$ ($\lambda \ge 0$).
+4. **`eam`**: Optional Finnis-Sinclair density embedding $c_1(\sqrt{\rho_i + \epsilon^2} - \epsilon) + c_2 \rho_i + c_3 \rho_i^2$ ($c_3 \ge 0$) for metallic slabs/bulk metals.
+
+### On-the-fly fitting & ASE usage
+
+```python
+from ase.io import read
+from shellff import ShellffCalculator, SolidFrame, fit_solid_overlay, save_overlay
+
+# 1. Load 20–200 DFT/MLIP periodic frames (energy, forces, stress[, charges])
+frames = [SolidFrame.from_ase(a) for a in read("mgo_dft.extxyz", index=":")]
+
+# 2. Fit ONLY the solid/interface overlay (base 2026.12.10 molecular params stay 100% frozen)
+fit = fit_solid_overlay(frames, overlay_template, fit_c6=True, fit_morse=False)
+save_overlay(fit["overlay"], "mgo_water_overlay.json")
+
+# 3. Run fast SPME MD or cell optimization via ASE (tag solid atoms via `shellff_type`)
+atoms.arrays["shellff_type"] = ["Mg_s"] * n_mg + ["O_s"] * n_o + [""] * n_water_atoms
+atoms.calc = ShellffCalculator(overlay="mgo_water_overlay.json", pbc_method="spme", pcg_tol=1e-9)
+```
+
+See [examples/fit_solid_overlay_demo.py](../examples/fit_solid_overlay_demo.py) for a complete runnable script.
+
+---
+
+## 8. Benchmark & Scaling Summary
 
 See [benchmarks/README.md](../benchmarks/README.md) for full tables and vector PDFs.
 
@@ -496,13 +529,13 @@ See [benchmarks/README.md](../benchmarks/README.md) for full tables and vector P
 
 ---
 
-## 8. Scope & Honest Limitations
+## 9. Scope & Honest Limitations
 
 **Well-suited for:**
-- Closed-shell neutral & ionic organic molecules, microsolvation clusters, electrolytes (`Li+`, `Na+`, `K+`, `Mg2+`, `Ca2+`, `Zn2+`, `Cl-`, `Br-`, `I-`, `ClO4-`, `BF4-`, `PF6-`, etc.), H-bonded networks, halogen-bond ($\sigma$-hole) complexes, molecular crystals, and 3D periodic bulk liquids/solutions.
-- Fast CPU geometry optimization, conformer ranking, harmonic & DACF anharmonic IR spectra, and picosecond–nanosecond CPU MD.
+- Closed-shell neutral & ionic organic molecules, microsolvation clusters, electrolytes (`Li+`, `Na+`, `K+`, `Mg2+`, `Ca2+`, `Zn2+`, `Cl-`, `Br-`, `I-`, `ClO4-`, `BF4-`, `PF6-`, etc.), H-bonded networks, halogen-bond ($\sigma$-hole) complexes, molecular crystals, 3D periodic bulk liquids/solutions, and **bond-free crystalline solids & solid–liquid interfaces via `shellff-solid-overlay-1`**.
+- Fast CPU geometry optimization, conformer ranking, harmonic & DACF anharmonic IR spectra, and picosecond–nanosecond CPU/CUDA MD.
 
 **Outside current scope:**
 - **Bond breaking / chemical reactions**: ShellFF uses a fixed covalent graph per `setup()` call (non-reactive).
 - **Open-shell / multi-spin chemistry**: Element coverage does not imply explicit modeling of radical spin densities, spin-state changes or d-orbital occupations.
-- **Periodic covalent-network solids**: 3D PBC supports molecular crystals, liquids, and ionic solutions whose covalent fragments are finite molecules; infinite covalent chains/sheets/frameworks spanning periodic boundaries (e.g., diamond, quartz, MOFs, metals) are intentionally rejected at setup.
+- **Periodic covalent-network solids without an overlay**: Default covalent bond detection rejects infinite covalent chains spanning periodic boundaries; model crystalline frameworks, oxides, or metals using bond-free `solid_types` in a `shellff-solid-overlay-1` overlay.

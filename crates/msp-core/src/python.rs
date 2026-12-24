@@ -11,7 +11,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::microsolv::{self, MicrosolvOptions, Progress};
 use crate::model::{build_model_with_graph, energy_forces, isolated_charges, total_dipole};
 use crate::optimize::{Eval, Lbfgs, LbfgsOptions};
-use crate::shellff::pbc::{eval_model_pbc_with_backend, PbcBackend};
+use crate::shellff::pbc::{eval_model_pbc_in_field, PbcBackend};
 use crate::shellff::units::ANGSTROM_TO_BOHR;
 use crate::shellff::{
     detect_fragments_pbc, unwrap_positions_pbc, FarFieldMode, GraphReference, PbcOptions,
@@ -283,6 +283,7 @@ fn parse_shell_options_override(
 }
 
 impl PyShellffModel {
+    #[allow(clippy::too_many_arguments)]
     fn eval_pbc_dict<'py>(
         &self,
         py: Python<'py>,
@@ -291,11 +292,12 @@ impl PyShellffModel {
         pbc_opts: PbcOptions,
         shell_opts: ShellOptions,
         backend: PbcBackend,
+        electric_field: [f64; 3],
     ) -> PyResult<Bound<'py, PyDict>> {
         let model = &self.inner;
         let r = py
             .allow_threads(|| {
-                eval_model_pbc_with_backend(model, pos, cell, pbc_opts, shell_opts, backend)
+                eval_model_pbc_in_field(model, pos, cell, pbc_opts, shell_opts, backend, electric_field)
             })
             .map_err(verr)?;
         let d = PyDict::new_bound(py);
@@ -451,6 +453,8 @@ impl PyShellffModel {
     /// When `cell` (3x3 lattice vectors in A, rows = a, b, c) is given, evaluates under 3D
     /// Periodic Boundary Conditions (`pbc_method="direct"` default, or `"spme"` for `O(N log N)` FFT)
     /// and also returns `virial` (3x3, eV) and `stress` (3x3, eV/A^3).
+    /// `electric_field` sets a uniform Cartesian field in V/A under PBC.
+    /// Keep mobile ions unwrapped for continuous field energy.
     /// Opt-in non-periodic linear-scaling modes: `far_field="fmm"` (`O(N)` symmetric Cartesian FMM)
     /// or `far_field="cutoff"` (`O(N)` Wolf/DSF cutoff). Opt-in MD acceleration: `warm_start_order=4`
     /// (ASPC extrapolation), `pcg_tol`, and `tcg_steps`.
@@ -473,6 +477,7 @@ impl PyShellffModel {
         pcg_tol=None,
         tcg_steps=None,
         pbc_backend="cpu",
+        electric_field=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn eval<'py>(
@@ -495,6 +500,7 @@ impl PyShellffModel {
         pcg_tol: Option<f64>,
         tcg_steps: Option<usize>,
         pbc_backend: &str,
+        electric_field: Option<[f64; 3]>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let backend = match pbc_backend {
             "cpu" => PbcBackend::Cpu,
@@ -523,7 +529,12 @@ impl PyShellffModel {
                 spme_grid_spacing,
                 spme_order,
             )?;
-            return self.eval_pbc_dict(py, &pos, &cell_mat, pbc_opts, shell_opts, backend);
+            return self.eval_pbc_dict(
+                py, &pos, &cell_mat, pbc_opts, shell_opts, backend, electric_field.unwrap_or([0.0; 3]),
+            );
+        }
+        if electric_field.is_some() {
+            return Err(verr("electric_field requires a periodic cell"));
         }
         if backend != PbcBackend::Cpu {
             return Err(verr("a CUDA pbc_backend requires a periodic cell"));
@@ -674,7 +685,7 @@ fn optimize<'py>(
     }
     let fm = opt.fmax();
     let d = if let Some(c) = cell_mat {
-        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts, model.inner.options, PbcBackend::Cpu)?
+        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts, model.inner.options, PbcBackend::Cpu, [0.0; 3])?
     } else {
         model.eval_dict(py, &opt.pos, model.inner.options)?
     };

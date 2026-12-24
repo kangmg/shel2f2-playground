@@ -175,6 +175,35 @@ RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python benchmarks/periodic_md.py --si
 
 The two runs measure 3,000 and 12,288 atoms. Each follows one continuous ASE trajectory. The first block includes setup and is reported separately. Throughput uses the total elapsed time for all subsequent blocks, including integration and energy checks. The median and range describe block averages. Use `--backend cpu` or `--backend cuda` to compare with the mixed-precision default. The initial water lattice is a timing fixture. Validate energy drift and observables on your equilibrated system before a long run.
 
+### Uniform electric field and charge tracking in periodic NaCl solution
+
+Set `electric_field=(Ex, Ey, Ez)` in V/Å on the calculator. For example, a positive field of 0.1 V/nm along z is `(0, 0, 0.01)`. This setting is available for periodic CPU and CUDA calculations. The default field is zero.
+
+Give each water molecule and each monatomic ion a separate fragment ID. The `formal_charges` argument has one entry per **atom**. For neutral water use three zeros, for Na⁺ use +1 and for Cl⁻ use −1. ShellFF solves for atomic partial charges and induced dipoles at each geometry. Intermolecular charge transfer can change each fragment's net charge while preserving total cell charge. These partial charges are model observables and do not establish oxidation or reduction.
+
+```python
+import numpy as np
+from shellff import ShellffCalculator
+
+atoms.calc = ShellffCalculator(
+    charge=0, fragment_ids=ids, formal_charges=formal,
+    pbc_method="spme", pbc_backend="cuda", spme_grid_spacing=0.45,
+    electric_field=(0.0, 0.0, 0.01), warm_start_order=4, pcg_tol=1e-10,
+)
+q_atom = atoms.get_charges()
+q_fragment = np.bincount(ids, weights=q_atom)  # IDs start at zero
+```
+
+The field couples to the formal charges, split-charge transfers and total atomic dipoles. Each transfer uses the displacement to the interacting periodic image. **Keep mobile ions unwrapped during integration.** Moving a formal ion by a lattice vector changes its field energy by the work term `−q_formal E·L`. A net charged cell also has an origin-dependent field energy and a net driving force. Use neutral cells and a fixed box for the transport example. The input describes a prescribed uniform field without explicit electrodes or electrode reactions. See the [finite-field MD review](https://iopscience.iop.org/article/10.1088/2515-7655/ab9d8c) for background on polarization branches.
+
+Run the [NaCl example](../examples/nacl_field_md.py) with a new output directory.
+
+```bash
+RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python examples/nacl_field_md.py --backend cuda --out runs/ion-test
+```
+
+The example relaxes 56 waters and four NaCl pairs in a 13.8 Å cubic cell. It runs Langevin dynamics with a 300 K bath, then starts three trajectories with identical starting coordinates, velocities and noise seeds. The fields are zero and ±0.01 V/Å along z. Each `trajectory.extxyz` stores `fragment_id`, `formal_q` and `partial_q`. Each `charges.csv` stores fragment charges, temperature, mean ion displacements and Na–Cl contacts under 3.5 Å. The largest cluster is the largest connected component in that contact graph. The short defaults test the workflow. Longer sampling and independent initial conditions are needed to study aggregation or transport.
+
 ### 5.2 Built-In NVE / Langevin MD & DACF IR Spectrum
 
 ```python
@@ -206,6 +235,7 @@ spec = md.dacf_ir_spectrum(traj["dipoles"], dt_fs=0.5, max_cm1=4200.0)
 | `cell` | `None` | `(3, 3)` Å | Periodic lattice matrix (rows = $\mathbf{a}, \mathbf{b}, \mathbf{c}$). Overrides `setup(cell=...)` for this call. |
 | `pbc_method` | `"direct"` | `"direct"` \| `"spme"` | Reciprocal-space Ewald algorithm for 3D PBC. |
 | `pbc_backend` | `"cpu"` | `"cpu"` \| `"cuda"` \| `"cuda-mixed"` | CUDA requires a CUDA-enabled build and a periodic cell. Use `"spme"` to offload electrostatics. |
+| `electric_field` | `None` | 3 floats in V/Å | Uniform Cartesian electric field in 3D periodic calculations. |
 | `r_cut_ewald` | `9.525` | Å | PBC real-space Ewald / Slater / Thole cutoff (`18.0` bohr). |
 | `r_cut_disp` | `12.700` | Å | PBC real-space smooth-switched dispersion / XR cutoff (`24.0` bohr). |
 | `ewald_tol` | `1e-10` | dimensionless | Target Ewald splitting accuracy (determines $\kappa$ and $k_{\text{cut}}$). |

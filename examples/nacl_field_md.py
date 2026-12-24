@@ -1,0 +1,153 @@
+"""Compare three fields from one initial NaCl(aq) configuration and velocity set.
+
+The short defaults exercise analysis and charge conservation. They do not
+establish equilibration, crystallization or a steady-state mobility.
+"""
+
+import argparse
+import csv
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+from ase import Atoms, units
+from ase.build import molecule
+from ase.io import write
+from ase.md.langevin import Langevin
+from ase.optimize import FIRE
+from microsolvation_playground import chem, md
+from shellff import ShellffCalculator
+
+
+DT_FS = 0.25
+TEMPERATURE_K = 300
+PAIRS = 4
+CONTACT_A = 3.5  # Geometric Na-Cl contact criterion for this example.
+
+
+def make_solution(seed):
+    rng = np.random.default_rng(seed)
+    side = 13.8
+    sites = (np.indices((4, 4, 4)).reshape(3, -1).T + 0.5) * (side / 4)
+    rng.shuffle(sites)
+    n_water = len(sites) - 2 * PAIRS
+    water = molecule("H2O").positions
+    atoms = Atoms(cell=[side] * 3, pbc=True)
+    for oxygen in sites[:n_water]:
+        # Random rigid orientation of each water about O.
+        axes, r = np.linalg.qr(rng.normal(size=(3, 3)))
+        axes *= np.sign(np.diag(r))
+        axes[:, 0] *= np.linalg.det(axes)
+        atoms.extend(Atoms("OH2", positions=oxygen + (water - water[0]) @ axes))
+    atoms.extend(Atoms(["Na"] * PAIRS + ["Cl"] * PAIRS, positions=sites[n_water:]))
+    atoms.set_masses(chem.masses(atoms.numbers))
+    fragments = np.r_[np.repeat(np.arange(n_water), 3), np.arange(n_water, len(sites))]
+    formal = np.r_[np.zeros(3 * n_water), np.ones(PAIRS), -np.ones(PAIRS)]
+    atoms.new_array("fragment_id", fragments)
+    atoms.new_array("formal_q", formal)
+    return atoms
+
+
+def calculator(atoms, field, backend):
+    return ShellffCalculator(
+        charge=0, fragment_ids=atoms.arrays["fragment_id"], formal_charges=atoms.arrays["formal_q"],
+        pbc_method="spme", pbc_backend=backend, spme_grid_spacing=0.45,
+        pcg_tol=1e-10, warm_start_order=4, electric_field=[0.0, 0.0, field],
+    )
+
+
+def dynamics(atoms, seed, friction=0.01):
+    return Langevin(atoms, timestep=DT_FS * units.fs, temperature_K=TEMPERATURE_K,
+                    friction=friction / units.fs, fixcm=False, rng=np.random.default_rng(seed))
+
+
+def contacts(positions, length):
+    # Minimum images in this cubic box. A connected component counts ions.
+    na, cl = np.split(positions, 2)
+    delta = na[:, None, :] - cl[None, :, :]
+    delta -= length * np.rint(delta / length)
+    distances = np.linalg.norm(delta, axis=2)
+    pairs = np.argwhere(distances < CONTACT_A)
+    labels = np.arange(len(positions))
+    for i, j in pairs:
+        labels[labels == labels[len(na) + j]] = labels[i]
+    return distances.min(), len(pairs), np.bincount(labels).max()
+
+
+def run_branch(start, field, args, destination):
+    atoms = start.copy()
+    atoms.calc = calculator(atoms, field, args.backend)
+    dyn = dynamics(atoms, args.seed + 3)
+    ids = atoms.arrays["fragment_id"]
+    waters = (len(atoms) - 2 * PAIRS) // 3
+    names = [f"{species}_{i + 1}_e" for species, count in
+             (("H2O", waters), ("Na", PAIRS), ("Cl", PAIRS)) for i in range(count)]
+    destination.mkdir()
+    started = perf_counter()
+    with (destination / "trajectory.extxyz").open("w") as xyz, (destination / "charges.csv").open(
+        "w", newline=""
+    ) as data:
+        rows = csv.writer(data)
+        rows.writerow(["time_fs", "Ez_V_per_A", "temperature_K", "total_e", "min_NaCl_A",
+                       "contacts", "largest_cluster_ions", "mean_Na_dz_A", "mean_Cl_dz_A", *names])
+
+        def sample():
+            q = atoms.get_charges()
+            if not np.all(np.isfinite(q)) or abs(q.sum()) > 1e-9:
+                raise RuntimeError(f"Invalid total charge at step {dyn.nsteps}")
+            fragment_q = np.bincount(ids, weights=q)
+            time_fs = dyn.nsteps * DT_FS
+            # Keep transport coordinates unwrapped. Only contacts use minimum images.
+            ions = atoms.positions[-2 * PAIRS:]
+            dz = ions[:, 2] - start.positions[-2 * PAIRS:, 2]
+            rows.writerow([time_fs, field, atoms.get_temperature(), q.sum(),
+                           *contacts(ions, atoms.cell[0, 0]), dz[:PAIRS].mean(), dz[PAIRS:].mean(),
+                           *fragment_q])
+            frame = atoms.copy()
+            frame.info.update(time_fs=time_fs, Ez_V_per_A=field)
+            frame.new_array("partial_q", q)
+            write(xyz, frame, format="extxyz", write_results=False,
+                  columns=["symbols", "positions", "fragment_id", "formal_q", "partial_q"])
+
+        dyn.attach(sample, interval=args.stride)
+        dyn.run(args.steps)
+        if dyn.nsteps % args.stride:
+            sample()
+    elapsed = perf_counter() - started
+    print(
+        f"{destination}  Ez={field:+g} V/Å  t={dyn.nsteps * DT_FS:g} fs  "
+        f"{dyn.nsteps} steps in {elapsed:.3f} s  {dyn.nsteps / elapsed:.2f} steps/s including output",
+        flush=True,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="new output directory")
+    parser.add_argument("--backend", choices=("cpu", "cuda", "cuda-mixed"), default="cpu")
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--warmup", type=int, default=1200)
+    parser.add_argument("--steps", type=int, default=400)
+    parser.add_argument("--stride", type=int, default=4)
+    parser.add_argument("--field", type=float, default=0.01, help="magnitude in V/Å")
+    args = parser.parse_args()
+    if args.warmup < 0 or min(args.steps, args.stride) < 1 or not 0 < args.field < np.inf:
+        parser.error("Use nonnegative warmup, positive steps and stride, and a finite positive field.")
+    args.out.mkdir(parents=True, exist_ok=False)
+    start = make_solution(args.seed)
+    start.calc = calculator(start, 0.0, args.backend)
+    # Reduce initial packing forces before assigning thermal velocities.
+    FIRE(start, logfile=None, maxstep=0.08).run(fmax=0.15, steps=120)
+    start.calc.reset_warm_start()
+    start.set_velocities(md.maxwell_boltzmann_velocities(
+        start.numbers, start.positions, temp_k=TEMPERATURE_K, seed=args.seed + 1
+    ) / units.fs)
+    if args.warmup:
+        dynamics(start, args.seed + 2, friction=0.03).run(args.warmup)
+    print(f"Initial branch temperature {start.get_temperature():.1f} K", flush=True)
+    for name, field in [("zero", 0.0), ("plus", args.field), ("minus", -args.field)]:
+        run_branch(start, field, args, args.out / name)
+
+
+if __name__ == "__main__":
+    main()

@@ -2599,6 +2599,25 @@ pub fn eval_model_pbc_with_backend(
     shell_opts: ShellOptions,
     backend: PbcBackend,
 ) -> Result<ShellffPbcResult, ShellffError> {
+    eval_model_pbc_in_field(model, pos_ang, cell_ang, pbc_opts, shell_opts, backend, [0.0; 3])
+}
+
+/// Uniform Cartesian field in V/Å, held fixed under strain. Keep input
+/// coordinates continuous to track the work done on mobile formal charges.
+pub fn eval_model_pbc_in_field(
+    model: &ShellffModel,
+    pos_ang: &[[f64; 3]],
+    cell_ang: &[[f64; 3]; 3],
+    pbc_opts: PbcOptions,
+    shell_opts: ShellOptions,
+    backend: PbcBackend,
+    field_v_per_ang: [f64; 3],
+) -> Result<ShellffPbcResult, ShellffError> {
+    if !field_v_per_ang.iter().all(|x| x.is_finite()) {
+        return Err(ShellffError::InvalidInput("electric_field must be finite".into()));
+    }
+    let field = field_v_per_ang.map(|e| e * BOHR_TO_ANGSTROM / HARTREE_TO_EV);
+    let field_on = field != [0.0; 3];
     #[cfg(not(all(feature = "cuda-skip-miri", not(miri))))]
     if matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed) {
         return Err(cuda_unavailable());
@@ -2685,8 +2704,15 @@ pub fn eval_model_pbc_with_backend(
     };
     // This geometry-only work can overlap the CUDA Ewald and SPME kernels.
     let contacts = ContactList::for_frame(model, &cell, &p_box, opts);
-    let (pbc_edges, angle_grads, sigma_grads) =
+    let (mut pbc_edges, angle_grads, sigma_grads) =
         build_pbc_edges(sys, &unwrapped, &p_box, &shifts, &cell, opts, contacts.as_ref());
+    if field_on {
+        // Split p transfers +p to i and -p to j. Its dipole uses the actual
+        // interacting image, even for a charge transfer across a cell face.
+        for pe in &mut pbc_edges {
+            pe.edge.bias -= dot3(field, pe.d);
+        }
+    }
 
     // Solve coupled periodic (p, mu_ind) stationarity equations via Jacobi-preconditioned CG
     let ne = pbc_edges.len();
@@ -2866,6 +2892,13 @@ pub fn eval_model_pbc_with_backend(
     if opts.dipoles && has_mp {
         for k in 0..nd {
             rhs[ne + k] += field_mu_perm[k];
+        }
+    }
+    if field_on {
+        for component in rhs[ne..].chunks_exact_mut(3) {
+            for a in 0..3 {
+                component[a] += field[a];
+            }
         }
     }
 
@@ -3211,6 +3244,33 @@ pub fn eval_model_pbc_with_backend(
         }
     }
 
+    if field_on {
+        // The split-charge energy is already included via the edge biases.
+        // The formal charge branch follows the caller's unwrapped coordinates.
+        let mut charge_moment = [0.0; 3];
+        for i in 0..n {
+            e_full -= sys.q_formal[i] * dot3(field, pos[i]) + dot3(field, mu_tot[i]);
+            for a in 0..3 {
+                grad[i][a] -= q[i] * field[a];
+                charge_moment[a] += sys.q_formal[i] * pos[i][a];
+                if has_mp {
+                    g_mu_perm[i][a] -= field[a];
+                }
+            }
+        }
+        for (b, pe) in pbc_edges.iter().enumerate() {
+            let split = root[b] * x[b];
+            for a in 0..3 {
+                charge_moment[a] += split * pe.d[a];
+            }
+        }
+        for a in 0..3 {
+            for b in 0..3 {
+                virial[a][b] -= field[a] * charge_moment[b];
+            }
+        }
+    }
+
     // Self-dipole permanent derivative: E_self = -(2 kappa^3 / (3 sqrt(pi))) |mu_tot|^2
     // Wait: d/dmu_perm of (-0.5 * self_mu * |mu_tot|^2) = -self_mu * mu_tot!
     if has_mp {
@@ -3378,7 +3438,8 @@ pub fn eval_model_pbc_with_backend(
         terms.intra = e_intra;
     }
 
-    // Symmetrize virial (analytic virial is already symmetric to machine precision; enforce exact symmetry)
+    // Return the derivative with respect to symmetric strain. A fixed
+    // external field can also exert a torque under rigid rotations.
     let mut virial_ev = [[0.0; 3]; 3];
     let vol_a3 = cell.volume * (BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM);
     let mut stress_ev_a3 = [[0.0; 3]; 3];

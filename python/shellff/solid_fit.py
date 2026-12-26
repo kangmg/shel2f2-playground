@@ -964,7 +964,7 @@ def _assemble_linear_columns(
                 sw, dsw = _switch_vec(r, ron, rc)
                 return sw * e0, dsw * e0 + sw * de0
 
-            add_col(("pair", pidx, "c6_ev_a6", 0.0, 2000.0, 1e-5), *_pair_term_col(pidx, _c6))
+            add_col(("pair", pidx, "c6_ev_a6", 0.0, 250.0, 1e-3), *_pair_term_col(pidx, _c6))
 
         # Shifted Morse D [dynamic: depends on morse_beta, morse_r0]
         if include_dynamic and (fit_morse or float(p.get("morse_d_ev", 0.0)) > 0.0):
@@ -1121,10 +1121,10 @@ def _assemble_linear_columns(
             ]
             if use_ch1:
                 fields.extend([
-                    ("d1_ev", -40.0, 20.0, 1e-3, (1,)),
-                    ("d2_ev", -20.0, 20.0, 1e-3, (1,)),
-                    ("d3_ev", 0.0, 20.0, 1e-3, (1,)),
-                    ("c12_ev", -20.0, 20.0, 1e-3, (0, 1)),
+                    ("d1_ev", -15.0, 10.0, 1e-2, (1,)),
+                    ("d2_ev", -5.0, 10.0, 1e-2, (1,)),
+                    ("d3_ev", 0.0, 20.0, 1e-2, (1,)),
+                    ("c12_ev", -5.0, 5.0, 1e-2, (0, 1)),
                 ])
 
             for fld, lo, hi, rsc, active_chs in fields:
@@ -2335,8 +2335,8 @@ def fit_solid_overlay(
 
     for idx, p in enumerate(ov["pair_overrides"]):
         nl_spec.append(("pair", idx, "rho_ang", True))
-        nl_x0.append(math.log(max(float(p["rho_ang"]), 0.12)))
-        nl_bounds.append((math.log(0.10), math.log(0.85)))
+        nl_x0.append(math.log(max(float(p["rho_ang"]), 0.20)))
+        nl_bounds.append((math.log(0.20), math.log(0.60)))
         if fit_morse or float(p.get("morse_d_ev", 0.0)) > 0.0:
             nl_spec.append(("pair", idx, "morse_beta_inv_ang", True))
             nl_x0.append(math.log(max(float(p["morse_beta_inv_ang"]), 0.4)))
@@ -2350,12 +2350,12 @@ def fit_solid_overlay(
         # First density in each channel sets the overall scale (absorbed into linear c1..c12)
         if ch in seen_eam_ch:
             nl_spec.append(("eam_dens", idx, "weight", True))
-            nl_x0.append(math.log(max(float(d["weight"]), 1e-3)))
-            nl_bounds.append((math.log(1e-3), math.log(50.0)))
+            nl_x0.append(math.log(min(max(float(d["weight"]), 1e-3), 10.0)))
+            nl_bounds.append((math.log(1e-3), math.log(10.0)))
         seen_eam_ch.add(ch)
         nl_spec.append(("eam_dens", idx, "gamma_ang", True))
-        nl_x0.append(math.log(max(float(d["gamma_ang"]), 0.3)))
-        nl_bounds.append((math.log(0.3), math.log(5.0)))
+        nl_x0.append(math.log(min(max(float(d["gamma_ang"]), 0.3), 3.0)))
+        nl_bounds.append((math.log(0.3), math.log(3.0)))
 
     w_sum = max(float(np.sum(weights_arr)), 1e-12)
     sw_f = math.sqrt(w_forces / w_sum)

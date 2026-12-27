@@ -52,11 +52,12 @@ struct Config {
     unsigned long long seed;
     int n, waters, mixed, capacity, inner_steps, water_predictor;
     int n_species, table_size, fast_reciprocal, slab_axis;
+    int mol_active, corrector_steps;
 };
 struct Site {
     double mass, formal, core, slater, chi, eta, alpha, ct, bias;
     double rep, sqrt_c6, sqrt_q, mu, qz, qoo, ref, donor_r0;
-    int fragment, kind, oxygen, species, fixed, pad;
+    int fragment, kind, oxygen, species, fixed, mono_anion;
 };
 struct Bond {
     double sigma, flux, r0, angle_sign, k, de, r_eq, counter;
@@ -147,7 +148,8 @@ struct Data {
     Particle *state, *trial;
     V* fast;
     double* local;
-    Aux *aux, *recent, *response;
+    Aux *aux, *corr, *recent, *response;
+    double* diag_a;
     Status* status;
     Scratch* scratch;
     V* reference;
@@ -172,7 +174,7 @@ struct Data {
     double* mesh_fields;
     Vector *mu, *total;
 };
-static_assert(sizeof(Config) == 280 && sizeof(Site) == 160 && sizeof(Bond) == 64);
+static_assert(sizeof(Config) == 288 && sizeof(Site) == 160 && sizeof(Bond) == 64);
 static_assert(sizeof(Water) == 200 && sizeof(Aux) == 32 && sizeof(Particle) == 80 && sizeof(Status) == 32);
 
 __device__ inline void pair_gradient(Data d, int i, int j, V g) {
@@ -243,7 +245,7 @@ __device__ inline void multipoles(Data d, int i, V s, V b, V t, bool oxygen, dou
 }
 
 __device__ inline double trial_potential(Data d, int i) {
-    return d.aux[i].a + (d.local ? d.local[i] : 0.);
+    return d.corr[i].a + (d.local ? d.local[i] : 0.);
 }
 
 __device__ inline double transfer(Data d, int i, const Edge& e) {
@@ -351,7 +353,8 @@ __global__ void contacts(Data d, Config c) {
     const int i = blockIdx.x, lane = threadIdx.x;
     const auto& donor = d.sites[i];
     if (donor.kind != 1) return;
-    const int start = d.rows[i].send + (donor.oxygen >= 0);
+    const bool water_cov = !c.mol_active && donor.oxygen >= 0;
+    const int start = d.rows[i].send + water_cov;
     const int end = d.rows[i + 1].send;
     const Real r_on = Real(c.r_on), r_off = Real(c.r_off);
     const Real inv_w = Real(1) / (r_off - r_on);
@@ -397,7 +400,7 @@ __global__ void contacts(Data d, Config c) {
         const Real r_amp = amp * (Real(1) / Real(0.12));
         const Real cc = amp / (Mixed ? Real(sqrtf(1.0f + float(r_amp * r_amp))) : Real(sqrt(1.0 + double(r_amp * r_amp))));
         Real term = cc * overlap, slope = cc * deriv;
-        if (acceptor.formal < 0 && c.ion_amp > 0) {
+        if (acceptor.mono_anion && acceptor.formal < 0 && c.ion_amp > 0) {
             const Real rr = r * (Real(1) / Real(4.6)), rr3 = rr * rr * rr, den = Real(1) + rr3 * rr;
             const Real ion = Real(-c.ion_amp * acceptor.formal);
             term += ion / den;
@@ -419,7 +422,12 @@ __global__ void contacts(Data d, Config c) {
     }
     if (donor.oxygen >= 0) {
         oh = {reduce(oh.x), reduce(oh.y), reduce(oh.z)};
-        if (!lane) d.edge_force[start - 1] = oh;
+        if (!lane) {
+            if (c.mol_active)
+                pair_gradient(d, i, donor.oxygen, oh);
+            else
+                d.edge_force[start - 1] = oh;
+        }
     }
 }
 
@@ -460,6 +468,7 @@ template <bool Multiple> __global__ void pairs(Data d, Config c, EwaldGeometry g
                     double delta[3] = {v[0] - x * L[0], v[1] - y * L[1], v[2] - z * L[2]};
                     const double r2 = distance_squared(delta);
                     const bool home = a.fragment == b.fragment && x == 0 && y == 0 && z == 0;
+                    if (c.mol_active && home) continue;
                     if (r2 == 0) {
                         atomicExch(&d.scratch->invalid, 1);
                         continue;

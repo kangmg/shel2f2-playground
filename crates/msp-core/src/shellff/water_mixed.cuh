@@ -5,7 +5,7 @@
 // Keep the home molecule exact: its exclusions change the polarization tensor.
 namespace water_md {
 constexpr int samples_per_bohr = 64;
-constexpr int max_species = 16;
+constexpr int max_species = 64;
 struct TableEntry {
     float4 coulomb, tensor;
     float4 penetration;
@@ -197,7 +197,7 @@ __global__ void packed_neighbors(Data d, Config c) {
         d.degree[i] = overflow ? 0 : inner;
         d.outer[i] = overflow ? 0 : outer;
         if (donor) {
-            const int o = d.sites[i].oxygen;
+            const int o = c.mol_active ? -1 : d.sites[i].oxygen;
             d.ct_count[i] = min(contacts, ct_capacity) + (o >= 0);
             if (o >= 0) atomicAdd(d.ct_count + o, 1);
         }

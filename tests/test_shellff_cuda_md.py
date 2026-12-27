@@ -111,8 +111,9 @@ def test_unsupported_input_and_step_validation():
     a.cell[1, 0] = 0.5
     with pytest.raises(ValueError, match="diagonal"):
         ShellffCudaMD(a, DT)
-    a = molecule("CH4", cell=[14.] * 3, pbc=True)
-    with pytest.raises(ValueError, match="H2O"):
+    # Halogen sigma-hole CT edges are not yet GPU-resident
+    a = molecule("CH3Cl", cell=[14.] * 3, pbc=True)
+    with pytest.raises(ValueError, match="H2O|CUDA"):
         ShellffCudaMD(a, DT)
     with pytest.raises(ValueError, match="nonnegative"):
         ShellffCudaMD(solution(), DT).run(-1)
@@ -396,3 +397,86 @@ def test_fast_reciprocal_single_grid():
     assert r["fallbacks"] == 0 and r["max_residual"] <= 1e-3
     assert abs(r["charges"].sum()) < 1e-12
     assert np.all(np.isfinite(r["forces"]))
+
+
+@pytest.mark.parametrize("mol_name", ["CH3CH2OH", "CH3COCH3"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_general_organic_parity_and_nve(mol_name, mixed):
+    """General organic molecules (ethanol / acetone) match exact CUDA PCG and conserve NVE energy."""
+    mol = molecule(mol_name)
+    mol.positions -= mol.positions.mean(axis=0)
+    a = Atoms(cell=[16.0, 16.0, 16.0], pbc=True)
+    frags = []
+    rng = np.random.default_rng(23)
+    fid = 0
+    for ix in range(2):
+        for iy in range(2):
+            for iz in range(2):
+                m = mol.copy()
+                m.rotate(rng.uniform(0, 360), "x")
+                m.rotate(rng.uniform(0, 360), "y")
+                m.translate([(ix + 0.5) * 8.0, (iy + 0.5) * 8.0, (iz + 0.5) * 8.0])
+                a += m
+                frags.extend([fid] * len(m))
+                fid += 1
+    a.new_array("fragment_id", np.array(frags, dtype=np.int64))
+    a.new_array("formal_q", np.zeros(len(a)))
+    a.set_velocities(rng.normal(0.0, 0.015, (len(a), 3)))
+    masses = a.get_masses()
+
+    sim = ShellffCudaMD(
+        a, DT, inner_steps=1, mixed=mixed, electric_field=FIELD,
+        spme_grid_spacing=0.45, spme_order=6, pcg_tol=1e-10, xl_charge_tol=2e-3, xl_kappa=0.8,
+    )
+    r0 = sim.run(4)
+    r1 = sim.run(30)
+    assert r1["fallbacks"] == 0 and r1["max_residual"] <= 2e-3
+    assert abs(r1["charges"].sum()) < 1e-11
+    calc = ShellffCalculator(
+        fragment_ids=a.arrays["fragment_id"], formal_charges=a.arrays["formal_q"],
+        pbc_method="spme", pbc_backend="cuda", spme_grid_spacing=0.45, spme_order=6,
+        electric_field=FIELD, pcg_tol=1e-10,
+    )
+    a0 = a.copy(); a0.calc = calc; _ = a0.get_forces()
+    a0.set_positions(r0["positions"])
+    e0 = a0.get_potential_energy() + 0.5 * float(np.sum(masses[:, None] * r0["velocities"] ** 2))
+    a0.set_positions(r1["positions"])
+    f_ref = a0.get_forces(); q_ref = a0.get_charges()
+    e1 = a0.get_potential_energy() + 0.5 * float(np.sum(masses[:, None] * r1["velocities"] ** 2))
+    assert float(np.sqrt(np.mean((r1["forces"] - f_ref) ** 2))) < 1.5e-3
+    assert float(np.max(np.abs(r1["charges"] - q_ref))) < 1e-3
+    assert abs((e1 - e0) * 1000.0 / len(a)) < 0.2
+
+
+def test_organic_shake_xh_hmr_and_corrector():
+    """GPU SHAKE/RATTLE X-H constraints + HMR + SC-XL corrector preserve X-H bond lengths at 2.0 fs."""
+    mol = molecule("CH3CH2OH")
+    mol.positions -= mol.positions.mean(axis=0)
+    a = Atoms(cell=[16.0, 16.0, 16.0], pbc=True)
+    frags = []
+    fid = 0
+    for ix in range(2):
+        for iy in range(2):
+            for iz in range(2):
+                m = mol.copy()
+                m.translate([(ix + 0.5) * 8.0, (iy + 0.5) * 8.0, (iz + 0.5) * 8.0])
+                a += m
+                frags.extend([fid] * len(m))
+                fid += 1
+    a.new_array("fragment_id", np.array(frags, dtype=np.int64))
+    a.new_array("formal_q", np.zeros(len(a)))
+    a.set_velocities(np.random.default_rng(31).normal(0.0, 0.02, (len(a), 3)))
+    sim = ShellffCudaMD(
+        a, 2.0 * units.fs, inner_steps=1, mixed=True,
+        electric_field=FIELD, spme_grid_spacing=0.65, spme_order=4,
+        r_cut_ewald=6.35, r_cut_disp=8.47, constrain_xh=True, hmr_mass=3.0,
+        corrector_steps=2, xl_charge_tol=6e-3, xl_kappa=0.8,
+        temperature_K=280.0, friction=0.005 / units.fs, seed=5,
+    )
+    r0 = sim.run(0)
+    r1 = sim.run(40)
+    assert r1["fallbacks"] == 0 and np.all(np.isfinite(r1["forces"]))
+    # Verify O-H bond length on molecule 0 stayed constrained to < 1e-6 A
+    d0 = np.linalg.norm(r0["positions"][2] - r0["positions"][3])
+    d1 = np.linalg.norm(r1["positions"][2] - r1["positions"][3])
+    assert abs(d1 - d0) < 1e-6

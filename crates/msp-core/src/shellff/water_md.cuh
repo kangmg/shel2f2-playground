@@ -4,6 +4,7 @@
 #include "water_neighbors.cuh"
 #include "water_mixed.cuh"
 #include "water_solid.cuh"
+#include "water_organic.cuh"
 
 namespace water_md {
 
@@ -225,8 +226,9 @@ __global__ void prepare(Data d, Config c) {
     }
     d.ct_count[i] = 0;
     if (i < d.grid.size) d.grid.counts[i] = 0;
-    d.aux[i].mu.store(d.mu[i]);
-    d.aux[i].mu.store(d.total[i]);
+    if (c.corrector_steps > 0) d.corr[i] = d.aux[i];
+    d.corr[i].mu.store(d.mu[i]);
+    d.corr[i].mu.store(d.total[i]);
 }
 
 __global__ void validate(Data d, Config c) {
@@ -267,14 +269,23 @@ __global__ void commit(Data d, Config c) {
     a.q = d.q[i];
     d.state[i] = a;
 
-    // Same six-frame dissipative Verlet recurrence as xl::History.
+    // Same six-frame dissipative Verlet recurrence as xl::History (or SC-XL-BOMD when corrector_steps > 0).
     const Aux y = d.aux[i], prev = d.recent[i], response = d.response[i];
-    // The local reference removes the stiff OH charge response. Give the
-    // dipoles a separate auxiliary frequency. During the three unfiltered
-    // startup steps compensate for missing curvature in the PCG seed.
-    const double mu_gain = c.xl * (d.local ? (d.status->age < 5 ? 3.0 : 2.25) : 1.0);
-    Aux next{y.a + (y.a - prev.a) + c.xl * (response.a - trial_potential(d, i)),
-             y.mu + (y.mu - prev.mu) - response.mu * (mu_gain * d.sites[i].alpha)};
+    Aux next;
+    if (c.corrector_steps > 0) {
+        const double omega_a = 0.85 / d.diag_a[i];
+        const double a_star = d.corr[i].a + omega_a * (response.a - trial_potential(d, i));
+        const V mu_star = d.corr[i].mu - response.mu * (0.85 * d.sites[i].alpha);
+        next = {y.a + (y.a - prev.a) + c.xl * (a_star - y.a),
+                y.mu + (y.mu - prev.mu) + (mu_star - y.mu) * c.xl};
+    } else {
+        // The local reference removes the stiff OH charge response. Give the
+        // dipoles a separate auxiliary frequency. During the three unfiltered
+        // startup steps compensate for missing curvature in the PCG seed.
+        const double mu_gain = c.xl * (d.local ? (d.status->age < 5 ? 3.0 : 2.25) : 1.0);
+        next = {y.a + (y.a - prev.a) + c.xl * (response.a - trial_potential(d, i)),
+                y.mu + (y.mu - prev.mu) - response.mu * (mu_gain * d.sites[i].alpha)};
+    }
     if (d.status->age == 5) {
         const Aux u = d.recent[c.n + i], v = d.recent[2 * c.n + i], w = d.recent[3 * c.n + i],
                   x = d.recent[4 * c.n + i];
@@ -313,7 +324,9 @@ struct Engine {
     Geometry disp{};
     Buffer<Water> water;
     Buffer<Particle> state, trial;
-    Buffer<Aux> aux, recent, resp;
+    Buffer<Aux> aux, corr_buf, recent, resp;
+    Buffer<double> diag_a_buf;
+    Buffer<EwaldDerivatives> corr_deriv;
     Buffer<Status> stat;
     Buffer<Scratch> scratch;
     Buffer<V> reference, fast;
@@ -341,6 +354,28 @@ struct Engine {
     Buffer<OverlayEmbed> ov_embed;
     Buffer<OverlayDensity> ov_densities;
     Buffer<double2> ov_fp;
+    // Optional GPU-resident general covalent/organic molecule buffers
+    MolExtension mol{};
+    MolScratch ms{};
+    Buffer<int> m_adj_off, m_adj_nbr;
+    Buffer<CovEdge> m_cov_edges;
+    Buffer<AngleFlux> m_angle_fluxes;
+    Buffer<MolEwaldPair> m_ewald_pairs;
+    Buffer<MolBond> m_bonds;
+    Buffer<MolAngle> m_angles;
+    Buffer<MolUB> m_ub;
+    Buffer<MolSB> m_sb;
+    Buffer<MolTorsion> m_torsions;
+    Buffer<MolImproper> m_impropers;
+    Buffer<MolWeightedPair> m_nb_pairs, m_es_excl;
+    Buffer<MolPair> m_hb_pairs;
+    Buffer<MolCfExcl> m_cf_excl;
+    Buffer<MolAfExcl> m_af_excl;
+    Buffer<MolDonor> m_donors;
+    Buffer<MolXhCluster> m_xh;
+    Buffer<MolFrameState> m_frame;
+    Buffer<V> m_cov_d;
+    Buffer<double> m_cov_r, m_cov_bias, m_cov_split;
 
     int check_device() const {
         int dev;
@@ -349,7 +384,7 @@ struct Engine {
     }
 
     int init(const Site* s, const Water* w, const double* moduli, const Particle* start,
-             const Extension* host_ext) {
+             const Extension* host_ext, const MolExtension* host_mol) {
         CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         CUDA_OK(cudaStreamCreateWithFlags(&mesh_stream, cudaStreamNonBlocking));
         CUDA_OK(cudaEventCreateWithFlags(&ev_ready, cudaEventDisableTiming));
@@ -371,6 +406,15 @@ struct Engine {
             CUDA_OK(cudaMemsetAsync(d.local, 0, 2 * n * sizeof(double), stream));
         }
         ALLOC(aux, aux, n);
+        if (c.corrector_steps > 0) {
+            ALLOC(corr, corr_buf, n);
+            ALLOC(diag_a, diag_a_buf, n);
+            if (int rc = corr_deriv.reserve(n)) return rc;
+            CUDA_OK(cudaMemsetAsync(corr_deriv.data, 0, n * sizeof(EwaldDerivatives), stream));
+        } else {
+            d.corr = d.aux;
+            d.diag_a = nullptr;
+        }
         ALLOC(recent, recent, 5 * n);
         ALLOC(response, resp, n);
         ALLOC(status, stat, 1);
@@ -464,6 +508,58 @@ struct Engine {
                 }
             }
         }
+        if (host_mol && host_mol->active) {
+            mol = *host_mol;
+#define UP_MOL(field, buf, count)                                                                              \
+    do {                                                                                                       \
+        if ((count) > 0) {                                                                                     \
+            if (int rc = buf.reserve(size_t(count))) return rc;                                                \
+            CUDA_OK(buf.upload(host_mol->field, size_t(count), stream));                                       \
+            mol.field = buf.data;                                                                              \
+        } else {                                                                                               \
+            mol.field = nullptr;                                                                               \
+        }                                                                                                      \
+    } while (0)
+            UP_MOL(adj_off, m_adj_off, n + 1);
+            UP_MOL(adj_nbr, m_adj_nbr, mol.n_adj);
+            UP_MOL(cov_edges, m_cov_edges, mol.n_cov);
+            UP_MOL(angle_fluxes, m_angle_fluxes, mol.n_af);
+            UP_MOL(ewald_pairs, m_ewald_pairs, mol.n_ewald);
+            UP_MOL(bonds, m_bonds, mol.n_bonds);
+            UP_MOL(angles, m_angles, mol.n_angles);
+            UP_MOL(ub, m_ub, mol.n_ub);
+            UP_MOL(sb, m_sb, mol.n_sb);
+            UP_MOL(torsions, m_torsions, mol.n_torsions);
+            UP_MOL(impropers, m_impropers, mol.n_impropers);
+            UP_MOL(nb_pairs, m_nb_pairs, mol.n_nb);
+            UP_MOL(hb_pairs, m_hb_pairs, mol.n_hb);
+            UP_MOL(es_excl, m_es_excl, mol.n_es_excl);
+            UP_MOL(cf_excl, m_cf_excl, mol.n_cf_excl);
+            UP_MOL(af_excl, m_af_excl, mol.n_af_excl);
+            UP_MOL(donors, m_donors, mol.n_donors);
+            UP_MOL(xh_clusters, m_xh, mol.n_xh);
+#undef UP_MOL
+            if (int rc = m_frame.reserve(n)) return rc;
+            ms.frame = m_frame.data;
+            if (mol.n_cov > 0) {
+                if (int rc = m_cov_d.reserve(mol.n_cov)) return rc;
+                if (int rc = m_cov_r.reserve(mol.n_cov)) return rc;
+                if (int rc = m_cov_bias.reserve(mol.n_cov)) return rc;
+                if (int rc = m_cov_split.reserve(mol.n_cov)) return rc;
+                ms.cov_d = m_cov_d.data;
+                ms.cov_r = m_cov_r.data;
+                ms.cov_bias = m_cov_bias.data;
+                ms.cov_split = m_cov_split.data;
+            }
+        }
+        if (c.corrector_steps > 0) {
+            init_diag_a_zero<<<(c.n + 127) / 128, 128, 0, stream>>>(d, c);
+            if (mol.active && mol.n_cov > 0)
+                init_diag_a_cov<<<(mol.n_cov + 127) / 128, 128, 0, stream>>>(d, mol);
+            else if (c.waters > 0)
+                init_diag_a_water<<<(c.waters + 127) / 128, 128, 0, stream>>>(d, c);
+            CUDA_OK(cudaGetLastError());
+        }
         geo.cutoff2 = c.rc * c.rc;
         geo.kappa = c.kappa;
         geo.thole = c.thole;
@@ -509,9 +605,43 @@ struct Engine {
         return 0;
     }
 
+    template <bool ToFast>
+    void launch_mol_intra() {
+        const int nb = max(mol.n_bonds, max(mol.n_cf_excl, mol.n_ub));
+        if (nb > 0) mol_intra_bonds<ToFast><<<(nb + 127) / 128, 128, 0, stream>>>(d, c, mol);
+        const int na = max(mol.n_angles, max(mol.n_sb, mol.n_af_excl));
+        if (na > 0) mol_intra_angles<ToFast><<<(na + 127) / 128, 128, 0, stream>>>(d, c, mol);
+        const int nt = max(mol.n_torsions, mol.n_impropers);
+        if (nt > 0) mol_intra_torsions<ToFast><<<(nt + 127) / 128, 128, 0, stream>>>(d, c, mol);
+        const int np = max(mol.n_es_excl, max(mol.n_nb, mol.n_hb));
+        if (np > 0) mol_intra_pairs<ToFast><<<(np + 127) / 128, 128, 0, stream>>>(d, c, mol);
+    }
+
     void launch_drift() {
-        drift<<<(c.n + 127) / 128, 128, 0, stream>>>(d, c);
-        if (c.inner_steps == 1 || c.waters == 0) return;
+        const int blocks = (c.n + 127) / 128;
+        if (mol.active) {
+            if (c.inner_steps == 1) {
+                drift<<<blocks, 128, 0, stream>>>(d, c);
+                if (mol.n_xh > 0) mol_shake<<<(mol.n_xh + 127) / 128, 128, 0, stream>>>(d, c, mol, c.dt);
+            } else {
+                mol_respa_init<<<blocks, 128, 0, stream>>>(d, c);
+                for (int k = 0; k <= c.inner_steps; ++k) {
+                    const bool is_end = k == c.inner_steps;
+                    mol_zero_fast<<<blocks, 128, 0, stream>>>(d, c);
+                    launch_mol_intra<true>();
+                    if (c.decay == 1)
+                        mol_respa_kick_drift<false><<<blocks, 128, 0, stream>>>(d, c, k, is_end);
+                    else
+                        mol_respa_kick_drift<true><<<blocks, 128, 0, stream>>>(d, c, k, is_end);
+                }
+            }
+            return;
+        }
+        drift<<<blocks, 128, 0, stream>>>(d, c);
+        if (c.inner_steps == 1 || c.waters == 0) {
+            if (mol.n_xh > 0) mol_shake<<<(mol.n_xh + 127) / 128, 128, 0, stream>>>(d, c, mol, c.dt);
+            return;
+        }
         // Spread FP64 water integration across all SMs (Ada has 142 SMs × 2 FP64 pipes each).
         const int tp = c.waters <= 2048 ? 8 : 32;
         const int nw = (c.waters + tp - 1) / tp;
@@ -549,17 +679,73 @@ struct Engine {
         }
         if (x.kinds > 0) overlay_list<<<n, 32, 0, stream>>>(d, c, x, ov_list.data, ov_degree.data);
         row_offsets<false><<<1, scan_threads, 0, stream>>>(d, c);
-        index_contacts<<<n, 32, 0, stream>>>(d);
-        if (c.waters > 0) water_geometry<<<nw, wtp, 0, stream>>>(d, c);
+        index_contacts<<<n, 32, 0, stream>>>(d, c);
+        if (mol.active) {
+            mol_frames<<<blocks, 128, 0, stream>>>(d, c, mol, ms);
+            if (mol.n_donors > 0) mol_donor_bonds<<<(mol.n_donors + 127) / 128, 128, 0, stream>>>(d, c, mol);
+            if (mol.n_cov > 0) mol_cov_bonds<<<(mol.n_cov + 127) / 128, 128, 0, stream>>>(d, c, mol, ms);
+            if (mol.n_af > 0) mol_angle_flux_bias<<<(mol.n_af + 127) / 128, 128, 0, stream>>>(d, c, mol, ms);
+        } else if (c.waters > 0) {
+            water_geometry<<<nw, wtp, 0, stream>>>(d, c);
+        }
         if (c.mixed)
             contacts<true><<<n, 32, 0, stream>>>(d, c);
         else
             contacts<false><<<n, 32, 0, stream>>>(d, c);
         gather_transfers<false><<<n, 32, 0, stream>>>(d);
+        if (mol.active) {
+            if (mol.n_cov > 0) mol_cov_transfers<<<(mol.n_cov + 127) / 128, 128, 0, stream>>>(d, c, mol, ms);
+            if (d.moments) mol_pack_moments<<<blocks, 128, 0, stream>>>(d, c);
+        }
         if (c.slab_axis >= 0) slab_moment<<<1, 256, 0, stream>>>(d, c);
         const bool multi = fmin(c.box.x, fmin(c.box.y, c.box.z)) < 2 * fmax(c.rc, c.rd);
+        // Optional GPU-resident SC-XL-BOMD corrector iterations (100% inside CUDA Graph).
+        if (c.corrector_steps > 0) {
+            Data dc = d;
+            dc.deriv = corr_deriv.data;
+            for (int it = 0; it < c.corrector_steps; ++it) {
+                if (c.mixed) {
+                    CUDA_OK(cudaEventRecord(ev_ready, stream));
+                    CUDA_OK(cudaStreamWaitEvent(mesh_stream, ev_ready, 0));
+                    if (int rc = mesh.water_forces(input, d.atoms, n, d.q, d.total, d.mesh_summary,
+                                                   d.mesh_deriv, d.mesh_fields, c.fast_reciprocal != 0))
+                        return rc;
+                    CUDA_OK(cudaEventRecord(ev_mesh_done, mesh_stream));
+                    if (!d.packed)
+                        directed<true><<<n, 32, 0, stream>>>(dc, c, table.data);
+                    else
+                        directed<false><<<n, 32, 0, stream>>>(dc, c, table.data);
+                    if (mol.active) {
+                        if (mol.n_ewald > 0)
+                            mol_ewald_pairs<<<(mol.n_ewald + 31) / 32, 32, 0, stream>>>(dc, c, mol, geo);
+                    } else if (c.waters > 0) {
+                        home_pairs<<<nhp, htp, 0, stream>>>(dc, c, geo);
+                    }
+                    CUDA_OK(cudaStreamWaitEvent(stream, ev_mesh_done, 0));
+                } else {
+                    if (multi)
+                        pairs<true><<<n, 64, 0, stream>>>(dc, c, geo, disp);
+                    else
+                        pairs<false><<<n, 64, 0, stream>>>(dc, c, geo, disp);
+                    if (mol.active && mol.n_ewald > 0)
+                        mol_ewald_pairs<<<(mol.n_ewald + 31) / 32, 32, 0, stream>>>(dc, c, mol, geo);
+                    if (int rc = mesh.prepare(input, d.atoms, n, d.summary)) return rc;
+                    if (int rc = mesh.gradients(d.atoms, n, d.q, d.total, true, corr_deriv.data, nullptr))
+                        return rc;
+                }
+                xl_relax_step<<<blocks, 128, 0, stream>>>(d, c, corr_deriv.data);
+                recompute_ct_split<<<n, 32, 0, stream>>>(d, c);
+                gather_transfers<false><<<n, 32, 0, stream>>>(d);
+                if (mol.active) {
+                    if (mol.n_cov > 0)
+                        mol_cov_transfers<<<(mol.n_cov + 127) / 128, 128, 0, stream>>>(d, c, mol, ms);
+                    if (d.moments) mol_pack_moments<<<blocks, 128, 0, stream>>>(d, c);
+                }
+                if (c.slab_axis >= 0) slab_moment<<<1, 256, 0, stream>>>(d, c);
+            }
+        }
         if (c.mixed) {
-            // Fork reciprocal SPME onto mesh_stream to execute concurrently with real-space + overlay!
+            // Fork reciprocal SPME onto mesh_stream to execute concurrently with real-space + intra + overlay!
             CUDA_OK(cudaEventRecord(ev_ready, stream));
             CUDA_OK(cudaStreamWaitEvent(mesh_stream, ev_ready, 0));
             if (int rc = mesh.water_forces(input, d.atoms, n, d.q, d.total, d.mesh_summary, d.mesh_deriv,
@@ -573,7 +759,16 @@ struct Engine {
                 directed<false><<<n, 32, 0, stream>>>(d, c, table.data);
                 if (c.rd > c.rc) outer_forces<<<n, 32, 0, stream>>>(d, c, dispersion.data);
             }
-            if (c.waters > 0) home_pairs<<<nhp, htp, 0, stream>>>(d, c, geo);
+            if (mol.active) {
+                if (mol.n_ewald > 0)
+                    mol_ewald_pairs<<<(mol.n_ewald + 31) / 32, 32, 0, stream>>>(d, c, mol, geo);
+                if (c.inner_steps > 1)
+                    mol_add_fast<<<blocks, 128, 0, stream>>>(d, c);
+                else
+                    launch_mol_intra<false>();
+            } else if (c.waters > 0) {
+                home_pairs<<<nhp, htp, 0, stream>>>(d, c, geo);
+            }
             if (x.kinds > 0) {
                 if (x.has_eam)
                     overlay_density<true><<<n, 32, 0, stream>>>(d, c, x, ov_list.data, ov_degree.data, ov_fp.data);
@@ -585,6 +780,14 @@ struct Engine {
                 pairs<true><<<n, 64, 0, stream>>>(d, c, geo, disp);
             else
                 pairs<false><<<n, 64, 0, stream>>>(d, c, geo, disp);
+            if (mol.active) {
+                if (mol.n_ewald > 0)
+                    mol_ewald_pairs<<<(mol.n_ewald + 31) / 32, 32, 0, stream>>>(d, c, mol, geo);
+                if (c.inner_steps > 1)
+                    mol_add_fast<<<blocks, 128, 0, stream>>>(d, c);
+                else
+                    launch_mol_intra<false>();
+            }
             if (x.kinds > 0) {
                 if (x.has_eam)
                     overlay_density<false><<<n, 32, 0, stream>>>(d, c, x, ov_list.data, ov_degree.data, ov_fp.data);
@@ -597,10 +800,17 @@ struct Engine {
         response<<<blocks, 128, 0, stream>>>(d, c);
         edge_gradients<<<n, 32, 0, stream>>>(d, c);
         gather_transfers<true><<<n, 32, 0, stream>>>(d);
-        if (c.waters > 0) water_gradients<<<nw, wtp, 0, stream>>>(d, c);
+        if (mol.active) {
+            if (mol.n_cov > 0) mol_cov_gradients<<<(mol.n_cov + 127) / 128, 128, 0, stream>>>(d, c, mol, ms);
+            if (mol.n_af > 0) mol_angle_flux_gradients<<<(mol.n_af + 127) / 128, 128, 0, stream>>>(d, c, mol, ms);
+            mol_frame_torques<<<blocks, 128, 0, stream>>>(d, c, mol, ms);
+        } else if (c.waters > 0) {
+            water_gradients<<<nw, wtp, 0, stream>>>(d, c);
+        }
         validate<<<blocks, 128, 0, stream>>>(d, c);
         decide<<<1, 1, 0, stream>>>(d, c);
         commit<<<blocks, 128, 0, stream>>>(d, c);
+        if (mol.n_xh > 0) mol_rattle<<<(mol.n_xh + 127) / 128, 128, 0, stream>>>(d, c, mol);
         finish<<<1, 1, 0, stream>>>(d);
         CUDA_OK(cudaGetLastError());
         return 0;
@@ -656,7 +866,7 @@ struct Release {
 
 extern "C" int shellff_water_create(const Config* config, const Site* sites, const Water* water,
                                     const MeshInput* input, const double* moduli, const Particle* initial,
-                                    const Extension* ext, void** handle) {
+                                    const Extension* ext, const MolExtension* mol_ext, void** handle) {
     int dev;
     CUDA_OK(cudaGetDevice(&dev));
     std::unique_ptr<Engine, Release> e(new (std::nothrow) Engine);
@@ -664,7 +874,7 @@ extern "C" int shellff_water_create(const Config* config, const Site* sites, con
     e->device = dev;
     e->c = *config;
     e->input = *input;
-    if (int rc = e->init(sites, water, moduli, initial, ext)) return rc;
+    if (int rc = e->init(sites, water, moduli, initial, ext, mol_ext)) return rc;
     *handle = e.release();
     return 0;
 }

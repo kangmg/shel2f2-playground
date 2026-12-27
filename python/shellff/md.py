@@ -102,7 +102,8 @@ class ShellffCudaMD:
                  xl_charge_tol=1e-3, xl_kappa=0.8, pcg_tol=1e-10,
                  friction=0., temperature_K=None, seed=0, inner_steps=1, water_predictor=False,
                  overlay=None, atom_solid_types=None, slab_axis=None,
-                 r_cut_ewald=None, r_cut_disp=None, spme_order=6, fast_reciprocal=False):
+                 r_cut_ewald=None, r_cut_disp=None, spme_order=6, fast_reciprocal=False,
+                 constrain_xh=False, hmr_mass=None, corrector_steps=0):
         from ase.constraints import FixAtoms
         from . import ShellffEngine
 
@@ -153,6 +154,7 @@ class ShellffCudaMD:
             fixed=fixed_mask.tolist(), slab_axis=slab_axis,
             r_cut_ewald=r_cut_ewald, r_cut_disp=r_cut_disp,
             spme_order=index(spme_order), fast_reciprocal=bool(fast_reciprocal),
+            constrain_xh=bool(constrain_xh), hmr_mass=hmr_mass, corrector_steps=index(corrector_steps),
         )
         self._template = atoms.copy()
         self.nsteps = 0

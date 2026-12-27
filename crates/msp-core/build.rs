@@ -13,6 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "water_mixed.cuh",
         "water_mesh.cuh",
         "water_solid.cuh",
+        "water_organic.cuh",
         "pbc_ewald.cu",
         "pbc_ewald_types.cuh",
         "pbc_ewald_setup.cuh",

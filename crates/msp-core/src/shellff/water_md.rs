@@ -2,6 +2,7 @@
 //! solid/interface overlay `shellff-solid-overlay-1` + 2D Yeh-Berkowitz `slab_axis` +
 //! `FixAtoms`). Only PCG startup and rejected XL states go through the general periodic
 //! evaluator; all accepted steps run GPU-resident inside a captured dual-stream CUDA Graph.
+use super::intra::{INTRA_HB_SIGMA, INTRA_HB_X0};
 use super::params::{CoulombKernel, ANGLE_FLUX_WIDTH, CHARGE_FLUX_WIDTH};
 use super::pbc::{self, Cell, ChargeDynamics, PbcBackend, PbcOptions, PbcRecipMethod};
 use super::pbc_cuda_ewald::{mesh_data, Mesh};
@@ -16,7 +17,7 @@ use std::ptr::{null, null_mut, NonNull};
 type V = [f64; 3];
 type Result<T> = std::result::Result<T, ShellffError>;
 
-const MAX_MIXED_SPECIES: usize = 16;
+const MAX_MIXED_SPECIES: usize = 64;
 const SAMPLES_PER_BOHR: usize = 64;
 const OVERLAY_SKIN_BOHR: f64 = 1.5;
 
@@ -58,6 +59,8 @@ struct Config {
     table_size: i32,
     fast_reciprocal: i32,
     slab_axis: i32,
+    mol_active: i32,
+    corrector_steps: i32,
 }
 #[repr(C)]
 struct Site {
@@ -83,7 +86,7 @@ struct Site {
     oxygen: i32,
     species: i32,
     fixed: i32,
-    pad: i32,
+    mono_anion: i32,
 }
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -208,13 +211,194 @@ struct Extension {
     density_ranges: *const Range,
     densities: *const OverlayDensity,
 }
+#[repr(C)]
+struct CovEdge {
+    i: i32,
+    j: i32,
+    sigma: f64,
+    flux: f64,
+    r0: f64,
+}
+#[repr(C)]
+struct AngleFlux {
+    i: i32,
+    j: i32,
+    k: i32,
+    bond_ij: i32,
+    bond_kj: i32,
+    pad: i32,
+    sin0: f64,
+    cos0: f64,
+    flux: f64,
+    bb_flux: f64,
+    sign_ij: f64,
+    sign_kj: f64,
+}
+#[repr(C)]
+struct MolEwaldPair {
+    i: i32,
+    j: i32,
+    excluded: i32,
+    pad: i32,
+    pen_w: f64,
+}
+#[repr(C)]
+struct MolBond {
+    i: i32,
+    j: i32,
+    r0: f64,
+    k: f64,
+    de: f64,
+}
+#[repr(C)]
+struct MolAngle {
+    i: i32,
+    j: i32,
+    k: i32,
+    linear: i32,
+    sin0: f64,
+    cos0: f64,
+    k_theta: f64,
+}
+#[repr(C)]
+struct MolUB {
+    i: i32,
+    k: i32,
+    r0: f64,
+    k_ub: f64,
+}
+#[repr(C)]
+struct MolSB {
+    i: i32,
+    j: i32,
+    k: i32,
+    pad: i32,
+    r_ij0: f64,
+    r_kj0: f64,
+    sin0: f64,
+    cos0: f64,
+    k_sb: f64,
+}
+#[repr(C)]
+struct MolTorsion {
+    i: i32,
+    j: i32,
+    k: i32,
+    l: i32,
+    n: i32,
+    pad: i32,
+    v: f64,
+    sign: f64,
+}
+#[repr(C)]
+struct MolImproper {
+    centre: i32,
+    a: i32,
+    b: i32,
+    c: i32,
+    k: f64,
+    wag_k: f64,
+}
+#[repr(C)]
+struct MolWeightedPair {
+    i: i32,
+    j: i32,
+    weight: f64,
+}
+#[repr(C)]
+struct MolPair {
+    i: i32,
+    j: i32,
+}
+#[repr(C)]
+struct MolCfExcl {
+    i: i32,
+    j: i32,
+    r0: f64,
+    flux: f64,
+    p0: f64,
+}
+#[repr(C)]
+struct MolAfExcl {
+    i: i32,
+    j: i32,
+    k: i32,
+    pad: i32,
+    sin0: f64,
+    cos0: f64,
+    flux: f64,
+    p0_sum: f64,
+}
+#[repr(C)]
+struct MolDonor {
+    d: i32,
+    h: i32,
+    r0: f64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MolXhCluster {
+    heavy: i32,
+    n_h: i32,
+    h: [i32; 4],
+    r0: [f64; 4],
+}
+#[repr(C)]
+struct MolExtension {
+    active: i32,
+    n_adj: i32,
+    n_cov: i32,
+    n_af: i32,
+    n_ewald: i32,
+    n_bonds: i32,
+    n_angles: i32,
+    n_ub: i32,
+    n_sb: i32,
+    n_torsions: i32,
+    n_impropers: i32,
+    n_nb: i32,
+    n_hb: i32,
+    n_es_excl: i32,
+    n_cf_excl: i32,
+    n_af_excl: i32,
+    n_donors: i32,
+    n_xh: i32,
+    ub_anharm: f64,
+    intra_hb_amp: f64,
+    intra_hb_x0: f64,
+    intra_hb_sigma: f64,
+    adj_off: *const i32,
+    adj_nbr: *const i32,
+    cov_edges: *const CovEdge,
+    angle_fluxes: *const AngleFlux,
+    ewald_pairs: *const MolEwaldPair,
+    bonds: *const MolBond,
+    angles: *const MolAngle,
+    ub: *const MolUB,
+    sb: *const MolSB,
+    torsions: *const MolTorsion,
+    impropers: *const MolImproper,
+    nb_pairs: *const MolWeightedPair,
+    hb_pairs: *const MolPair,
+    es_excl: *const MolWeightedPair,
+    cf_excl: *const MolCfExcl,
+    af_excl: *const MolAfExcl,
+    donors: *const MolDonor,
+    xh_clusters: *const MolXhCluster,
+}
 const _: () = {
-    assert!(size_of::<Config>() == 280 && size_of::<Site>() == 160);
+    assert!(size_of::<Config>() == 288 && size_of::<Site>() == 160);
     assert!(size_of::<Bond>() == 64 && size_of::<Water>() == 200);
     assert!(size_of::<Aux>() == 32 && size_of::<Particle>() == 80 && size_of::<Status>() == 32);
     assert!(size_of::<OverlayPair>() == 192 && size_of::<OverlaySw3>() == 104);
     assert!(size_of::<OverlayEmbed>() == 72 && size_of::<OverlayDensity>() == 32);
     assert!(size_of::<Extension>() == 104);
+    assert!(size_of::<CovEdge>() == 32 && size_of::<AngleFlux>() == 72 && size_of::<MolEwaldPair>() == 24);
+    assert!(size_of::<MolBond>() == 32 && size_of::<MolAngle>() == 40 && size_of::<MolUB>() == 24);
+    assert!(size_of::<MolSB>() == 56 && size_of::<MolTorsion>() == 40 && size_of::<MolImproper>() == 32);
+    assert!(size_of::<MolWeightedPair>() == 16 && size_of::<MolPair>() == 8);
+    assert!(size_of::<MolCfExcl>() == 32 && size_of::<MolAfExcl>() == 48 && size_of::<MolDonor>() == 16);
+    assert!(size_of::<MolXhCluster>() == 56 && size_of::<MolExtension>() == 248);
 };
 
 unsafe extern "C" {
@@ -226,6 +410,7 @@ unsafe extern "C" {
         moduli: *const f64,
         state: *const Particle,
         ext: *const Extension,
+        mol_ext: *const MolExtension,
         handle: *mut *mut c_void,
     ) -> i32;
     fn shellff_water_destroy(handle: *mut c_void);
@@ -393,7 +578,7 @@ fn topology(
             oxygen: -1,
             species,
             fixed: i32::from(fixed[i] != 0),
-            pad: 0,
+            mono_anion: i32::from(fsize == 1 && sys.q_formal[i] < 0.0),
         });
     }
     let n_species = next_species as usize;
@@ -660,6 +845,417 @@ impl PackedOverlay {
     }
 }
 
+struct PackedOrganic {
+    adj_off: Vec<i32>,
+    adj_nbr: Vec<i32>,
+    cov_edges: Vec<CovEdge>,
+    angle_fluxes: Vec<AngleFlux>,
+    ewald_pairs: Vec<MolEwaldPair>,
+    bonds: Vec<MolBond>,
+    angles: Vec<MolAngle>,
+    ub: Vec<MolUB>,
+    sb: Vec<MolSB>,
+    torsions: Vec<MolTorsion>,
+    impropers: Vec<MolImproper>,
+    nb_pairs: Vec<MolWeightedPair>,
+    hb_pairs: Vec<MolPair>,
+    es_excl: Vec<MolWeightedPair>,
+    cf_excl: Vec<MolCfExcl>,
+    af_excl: Vec<MolAfExcl>,
+    donors: Vec<MolDonor>,
+    xh_clusters: Vec<MolXhCluster>,
+    ub_anharm: f64,
+    intra_hb_amp: f64,
+}
+
+impl PackedOrganic {
+    fn from_model(
+        model: &ShellffModel,
+        z: &[i32],
+        masses: &[f64],
+        fixed: &[u8],
+        constrain_xh: bool,
+    ) -> Result<(Vec<Site>, Self, usize)> {
+        let sys = &model.system;
+        let opts = &model.options;
+        let intra = model.intra.as_ref().ok_or_else(unsupported)?;
+        let n = z.len();
+        if n == 0
+            || !sys.v3_physics
+            || !opts.dipoles
+            || !opts.inter_ct
+            || !opts.core_penetration
+            || opts.kernel != CoulombKernel::Slater
+            || !sys.sigma_holes.is_empty()
+        {
+            return Err(unsupported());
+        }
+        let mut fragments = HashMap::new();
+        for &f in &sys.frag {
+            *fragments.entry(f).or_insert(0usize) += 1;
+        }
+        let mut species_map: HashMap<[u64; 6], i32> = HashMap::new();
+        let mut next_species: i32 = 0;
+        let mut sites = Vec::with_capacity(n);
+        for i in 0..n {
+            if sys.alpha[i] <= 0.0 || !(-1..=1).contains(&sys.ct_class[i]) {
+                return Err(unsupported());
+            }
+            let fsize = fragments[&sys.frag[i]];
+            let key = [
+                sys.slater_a[i].to_bits(),
+                sys.z_val[i].to_bits(),
+                sys.alpha[i].to_bits(),
+                sys.rep_k[i].to_bits(),
+                sys.c6[i].sqrt().to_bits(),
+                sys.sqrt_q[i].to_bits(),
+            ];
+            let species = *species_map.entry(key).or_insert_with(|| {
+                let s = next_species;
+                next_species += 1;
+                s
+            });
+            sites.push(Site {
+                mass: masses[i],
+                formal: sys.q_formal[i],
+                core: sys.z_val[i],
+                slater: sys.slater_a[i],
+                chi: sys.chi[i],
+                eta: sys.eta[i],
+                alpha: sys.alpha[i],
+                ct: sys.ct_c[i],
+                bias: sys.ct_delta[i] - sys.v0[i],
+                rep: sys.rep_k[i],
+                sqrt_c6: sys.c6[i].sqrt(),
+                sqrt_q: sys.sqrt_q[i],
+                mu: sys.mu_par.get(i).copied().unwrap_or(0.0),
+                qz: sys.q_zz.get(i).copied().unwrap_or(0.0),
+                qoo: sys.q_oo.get(i).copied().unwrap_or(0.0),
+                reference: intra.q_ref[i],
+                donor_r0: 0.0,
+                fragment: sys.frag[i],
+                kind: sys.ct_class[i].into(),
+                oxygen: -1,
+                species,
+                fixed: i32::from(fixed[i] != 0),
+                mono_anion: i32::from(fsize == 1 && sys.q_formal[i] < 0.0),
+            });
+        }
+        let n_species = next_species as usize;
+        if n_species == 0 || n_species > MAX_MIXED_SPECIES {
+            return Err(ShellffError::InvalidInput(format!(
+                "CUDA MD supports up to {MAX_MIXED_SPECIES} unique electronic species, got {n_species}"
+            )));
+        }
+
+        // Build flat CSR covalent adjacency matching ssqe.rs::build_local_frames verbatim.
+        let mut deg = vec![0usize; n];
+        for b in &sys.bonds {
+            deg[b.i] += 1;
+            deg[b.j] += 1;
+        }
+        let mut adj_off = vec![0i32; n + 1];
+        for i in 0..n {
+            adj_off[i + 1] = adj_off[i] + deg[i] as i32;
+        }
+        let mut adj_nbr = vec![0i32; adj_off[n] as usize];
+        let mut cur: Vec<usize> = adj_off[..n].iter().map(|&x| x as usize).collect();
+        for b in &sys.bonds {
+            adj_nbr[cur[b.i]] = b.j as i32;
+            cur[b.i] += 1;
+            adj_nbr[cur[b.j]] = b.i as i32;
+            cur[b.j] += 1;
+        }
+
+        // Polar H donor bonds for 3-body intermolecular H-bond softening
+        let mut donors = Vec::with_capacity(sys.donor_bonds.len());
+        for &(d_idx, h_idx, r0) in &sys.donor_bonds {
+            sites[h_idx].oxygen = d_idx as i32;
+            sites[h_idx].donor_r0 = r0;
+            donors.push(MolDonor { d: d_idx as i32, h: h_idx as i32, r0 });
+        }
+
+        let cov_edges: Vec<CovEdge> = sys
+            .bonds
+            .iter()
+            .map(|b| CovEdge {
+                i: b.i as i32,
+                j: b.j as i32,
+                sigma: b.sigma,
+                flux: b.flux,
+                r0: b.r0,
+            })
+            .collect();
+        let angle_fluxes: Vec<AngleFlux> = sys
+            .angle_fluxes
+            .iter()
+            .map(|a| {
+                let (sin0, cos0) = a.theta0.sin_cos();
+                AngleFlux {
+                    i: a.i as i32,
+                    j: a.j as i32,
+                    k: a.k as i32,
+                    bond_ij: a.bond_ij as i32,
+                    bond_kj: a.bond_kj as i32,
+                    pad: 0,
+                    sin0,
+                    cos0,
+                    flux: a.flux,
+                    bb_flux: a.bb_flux,
+                    sign_ij: a.sign_ij,
+                    sign_kj: a.sign_kj,
+                }
+            })
+            .collect();
+
+        // Same-fragment Ewald pairs (1-2, 1-3 excluded pen=0; 1-4 excluded pen=intra_pen_14; 1-5+ full pen=1)
+        let mut frag_atoms: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, &f) in sys.frag.iter().enumerate() {
+            frag_atoms.entry(f).or_default().push(i);
+        }
+        let mut ewald_pairs = Vec::new();
+        for atoms in frag_atoms.values() {
+            if atoms.len() < 2 {
+                continue;
+            }
+            for (idx_a, &i) in atoms.iter().enumerate() {
+                let near = sys.intra_near.get(i).map_or(&[][..], Vec::as_slice);
+                for &j in &atoms[idx_a + 1..] {
+                    let dist = near
+                        .binary_search_by_key(&(j as u32), |&(a, _)| a)
+                        .map(|pos| near[pos].1)
+                        .unwrap_or(4);
+                    let (excluded, pen_w) = if dist <= 2 {
+                        (1, 0.0)
+                    } else if dist == 3 {
+                        (1, sys.intra_pen_14)
+                    } else {
+                        (0, 1.0)
+                    };
+                    ewald_pairs.push(MolEwaldPair {
+                        i: i as i32,
+                        j: j as i32,
+                        excluded,
+                        pad: 0,
+                        pen_w,
+                    });
+                }
+            }
+        }
+
+        let bonds: Vec<MolBond> = intra
+            .bonds
+            .iter()
+            .map(|b| MolBond { i: b.i as i32, j: b.j as i32, r0: b.r0, k: b.k, de: b.de })
+            .collect();
+        let angles: Vec<MolAngle> = intra
+            .angles
+            .iter()
+            .map(|a| {
+                let (sin0, cos0) = a.theta0.sin_cos();
+                MolAngle {
+                    i: a.i as i32,
+                    j: a.j as i32,
+                    k: a.k as i32,
+                    linear: i32::from(a.linear),
+                    sin0,
+                    cos0,
+                    k_theta: a.k_theta,
+                }
+            })
+            .collect();
+        let ub: Vec<MolUB> = intra
+            .urey_bradley
+            .iter()
+            .map(|u| MolUB { i: u.i as i32, k: u.k as i32, r0: u.r0, k_ub: u.k_ub })
+            .collect();
+        let sb: Vec<MolSB> = intra
+            .stretch_bend
+            .iter()
+            .map(|s| {
+                let (sin0, cos0) = s.theta0.sin_cos();
+                MolSB {
+                    i: s.i as i32,
+                    j: s.j as i32,
+                    k: s.k as i32,
+                    pad: 0,
+                    r_ij0: s.r_ij0,
+                    r_kj0: s.r_kj0,
+                    sin0,
+                    cos0,
+                    k_sb: s.k_sb,
+                }
+            })
+            .collect();
+        let torsions: Vec<MolTorsion> = intra
+            .torsions
+            .iter()
+            .map(|t| MolTorsion {
+                i: t.i as i32,
+                j: t.j as i32,
+                k: t.k as i32,
+                l: t.l as i32,
+                n: t.n as i32,
+                pad: 0,
+                v: t.v,
+                sign: t.sign,
+            })
+            .collect();
+        let impropers: Vec<MolImproper> = intra
+            .impropers
+            .iter()
+            .map(|t| MolImproper {
+                centre: t.centre as i32,
+                a: t.a as i32,
+                b: t.b as i32,
+                c: t.c as i32,
+                k: t.k,
+                wag_k: t.wag_k,
+            })
+            .collect();
+        let nb_pairs: Vec<MolWeightedPair> = intra
+            .nb_pairs
+            .iter()
+            .map(|p| MolWeightedPair { i: p.i as i32, j: p.j as i32, weight: p.weight })
+            .collect();
+        let hb_pairs: Vec<MolPair> = intra
+            .hb_pairs
+            .iter()
+            .map(|&(i, j)| MolPair { i: i as i32, j: j as i32 })
+            .collect();
+        let es_excl: Vec<MolWeightedPair> = intra
+            .es_exclusions
+            .iter()
+            .map(|p| MolWeightedPair { i: p.i as i32, j: p.j as i32, weight: p.weight })
+            .collect();
+        let cf_excl: Vec<MolCfExcl> = intra
+            .cf_exclusions
+            .iter()
+            .map(|c| MolCfExcl { i: c.i as i32, j: c.j as i32, r0: c.r0, flux: c.flux, p0: c.p0 })
+            .collect();
+        let af_excl: Vec<MolAfExcl> = intra
+            .af_exclusions
+            .iter()
+            .map(|a| {
+                let (sin0, cos0) = a.theta0.sin_cos();
+                MolAfExcl {
+                    i: a.i as i32,
+                    j: a.j as i32,
+                    k: a.k as i32,
+                    pad: 0,
+                    sin0,
+                    cos0,
+                    flux: a.flux,
+                    p0_sum: a.p0_sum,
+                }
+            })
+            .collect();
+
+        // Optional independent X-H SHAKE/RATTLE constraint clusters (heavy atom + 1..4 bonded H's)
+        let mut xh_clusters = Vec::new();
+        if constrain_xh {
+            let mut by_heavy: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
+            for b in &intra.bonds {
+                if z[b.i] == 1 && z[b.j] > 1 {
+                    by_heavy.entry(b.j).or_default().push((b.i, b.r0 * BOHR_TO_ANGSTROM));
+                } else if z[b.j] == 1 && z[b.i] > 1 {
+                    by_heavy.entry(b.i).or_default().push((b.j, b.r0 * BOHR_TO_ANGSTROM));
+                }
+            }
+            for (heavy, hs) in by_heavy {
+                if hs.len() > 4 {
+                    return Err(ShellffError::InvalidInput(
+                        "constrain_xh supports at most 4 hydrogens per heavy atom".into(),
+                    ));
+                }
+                let mut cl = MolXhCluster {
+                    heavy: heavy as i32,
+                    n_h: hs.len() as i32,
+                    h: [0; 4],
+                    r0: [0.0; 4],
+                };
+                for (slot, &(hi, r0_a)) in hs.iter().enumerate() {
+                    cl.h[slot] = hi as i32;
+                    cl.r0[slot] = r0_a;
+                }
+                xh_clusters.push(cl);
+            }
+        }
+
+        Ok((
+            sites,
+            Self {
+                adj_off,
+                adj_nbr,
+                cov_edges,
+                angle_fluxes,
+                ewald_pairs,
+                bonds,
+                angles,
+                ub,
+                sb,
+                torsions,
+                impropers,
+                nb_pairs,
+                hb_pairs,
+                es_excl,
+                cf_excl,
+                af_excl,
+                donors,
+                xh_clusters,
+                ub_anharm: intra.ub_anharm,
+                intra_hb_amp: intra.intra_hb_amp,
+            },
+            n_species,
+        ))
+    }
+
+    fn as_ffi(&self) -> MolExtension {
+        MolExtension {
+            active: 1,
+            n_adj: self.adj_nbr.len() as i32,
+            n_cov: self.cov_edges.len() as i32,
+            n_af: self.angle_fluxes.len() as i32,
+            n_ewald: self.ewald_pairs.len() as i32,
+            n_bonds: self.bonds.len() as i32,
+            n_angles: self.angles.len() as i32,
+            n_ub: self.ub.len() as i32,
+            n_sb: self.sb.len() as i32,
+            n_torsions: self.torsions.len() as i32,
+            n_impropers: self.impropers.len() as i32,
+            n_nb: self.nb_pairs.len() as i32,
+            n_hb: self.hb_pairs.len() as i32,
+            n_es_excl: self.es_excl.len() as i32,
+            n_cf_excl: self.cf_excl.len() as i32,
+            n_af_excl: self.af_excl.len() as i32,
+            n_donors: self.donors.len() as i32,
+            n_xh: self.xh_clusters.len() as i32,
+            ub_anharm: self.ub_anharm,
+            intra_hb_amp: self.intra_hb_amp,
+            intra_hb_x0: INTRA_HB_X0,
+            intra_hb_sigma: INTRA_HB_SIGMA,
+            adj_off: self.adj_off.as_ptr(),
+            adj_nbr: if self.adj_nbr.is_empty() { null() } else { self.adj_nbr.as_ptr() },
+            cov_edges: if self.cov_edges.is_empty() { null() } else { self.cov_edges.as_ptr() },
+            angle_fluxes: if self.angle_fluxes.is_empty() { null() } else { self.angle_fluxes.as_ptr() },
+            ewald_pairs: if self.ewald_pairs.is_empty() { null() } else { self.ewald_pairs.as_ptr() },
+            bonds: if self.bonds.is_empty() { null() } else { self.bonds.as_ptr() },
+            angles: if self.angles.is_empty() { null() } else { self.angles.as_ptr() },
+            ub: if self.ub.is_empty() { null() } else { self.ub.as_ptr() },
+            sb: if self.sb.is_empty() { null() } else { self.sb.as_ptr() },
+            torsions: if self.torsions.is_empty() { null() } else { self.torsions.as_ptr() },
+            impropers: if self.impropers.is_empty() { null() } else { self.impropers.as_ptr() },
+            nb_pairs: if self.nb_pairs.is_empty() { null() } else { self.nb_pairs.as_ptr() },
+            hb_pairs: if self.hb_pairs.is_empty() { null() } else { self.hb_pairs.as_ptr() },
+            es_excl: if self.es_excl.is_empty() { null() } else { self.es_excl.as_ptr() },
+            cf_excl: if self.cf_excl.is_empty() { null() } else { self.cf_excl.as_ptr() },
+            af_excl: if self.af_excl.is_empty() { null() } else { self.af_excl.as_ptr() },
+            donors: if self.donors.is_empty() { null() } else { self.donors.as_ptr() },
+            xh_clusters: if self.xh_clusters.is_empty() { null() } else { self.xh_clusters.as_ptr() },
+        }
+    }
+}
+
 pub(crate) struct Settings {
     pub cell: [V; 3],
     pub pbc: PbcOptions,
@@ -669,6 +1265,9 @@ pub(crate) struct Settings {
     pub inner_steps: i32,
     pub water_predictor: bool,
     pub fast_reciprocal: bool,
+    pub constrain_xh: bool,
+    pub hmr_mass: Option<f64>,
+    pub corrector_steps: i32,
     pub tolerance: f64,
     pub xl: f64,
     pub decay: f64,
@@ -708,6 +1307,7 @@ pub(crate) struct Runner {
     settings: Settings,
     mass: Vec<f64>,
     fixed: Vec<u8>,
+    xh_clusters: Vec<MolXhCluster>,
     pub frame: Vec<Particle>,
     pub status: Status,
     pub fallbacks: u64,
@@ -737,9 +1337,9 @@ impl Runner {
     pub fn new(
         model: ShellffModel,
         z: &[i32],
-        pos: Vec<V>,
+        mut pos: Vec<V>,
         mut vel: Vec<V>,
-        mass: Vec<f64>,
+        mut mass: Vec<f64>,
         fixed: Vec<u8>,
         s: Settings,
     ) -> Result<Self> {
@@ -752,6 +1352,8 @@ impl Runner {
             || mass.iter().any(|&m| !(m > 0. && m.is_finite()))
             || pos.iter().chain(&vel).flatten().any(|v| !v.is_finite())
             || s.inner_steps < 1
+            || s.corrector_steps < 0
+            || (s.constrain_xh && s.inner_steps > 1)
             || (s.water_predictor && s.inner_steps == 1)
             || !(s.dt > 0.
                 && s.dt.is_finite()
@@ -762,6 +1364,32 @@ impl Runner {
             return Err(ShellffError::InvalidInput(
                 "invalid MD state, masses, thermostat or timestep".into(),
             ));
+        }
+        // Optional Hydrogen Mass Repartitioning (HMR): shift mass from bonded heavy atom to H.
+        if let Some(target_h) = s.hmr_mass {
+            if !(target_h > 0.0 && target_h.is_finite()) {
+                return Err(ShellffError::InvalidInput("hmr_mass must be positive".into()));
+            }
+            for b in &model.system.bonds {
+                let (heavy, hyd) = if z[b.i] == 1 && z[b.j] > 1 {
+                    (b.j, b.i)
+                } else if z[b.j] == 1 && z[b.i] > 1 {
+                    (b.i, b.j)
+                } else {
+                    continue;
+                };
+                if fixed[heavy] != 0 || fixed[hyd] != 0 {
+                    continue;
+                }
+                let delta = target_h - mass[hyd];
+                if mass[heavy] - delta <= 1.0 {
+                    return Err(ShellffError::InvalidInput(
+                        "hmr_mass too large for bonded heavy atom mass".into(),
+                    ));
+                }
+                mass[hyd] += delta;
+                mass[heavy] -= delta;
+            }
         }
         for i in 0..n {
             if fixed[i] != 0 {
@@ -776,11 +1404,91 @@ impl Runner {
                 return Err(ShellffError::InvalidInput("CUDA water MD requires a positive diagonal cell with each side longer than twice the charge-transfer cutoff".into()));
             }
         }
-        let (sites, waters, n_species) = topology(&model, z, &mass, &fixed)?;
-        if waters.is_empty() && s.inner_steps > 1 {
+        // Fast pure-water path when no organic molecules and no X-H constraints; otherwise general organic path.
+        let (sites, waters, packed_mol, n_species) = if !s.constrain_xh {
+            match topology(&model, z, &mass, &fixed) {
+                Ok((sites, waters, n_species)) => (sites, waters, None, n_species),
+                Err(_) => {
+                    let (sites, mol, n_species) =
+                        PackedOrganic::from_model(&model, z, &mass, &fixed, false)?;
+                    (sites, Vec::new(), Some(mol), n_species)
+                }
+            }
+        } else {
+            let (sites, mol, n_species) =
+                PackedOrganic::from_model(&model, z, &mass, &fixed, true)?;
+            (sites, Vec::new(), Some(mol), n_species)
+        };
+        let mol_active = packed_mol.is_some();
+        if !mol_active && waters.is_empty() && s.inner_steps > 1 {
             return Err(ShellffError::InvalidInput(
-                "r-RESPA inner_steps > 1 requires at least one water molecule".into(),
+                "r-RESPA inner_steps > 1 requires at least one molecule".into(),
             ));
+        }
+        let xh_clusters = packed_mol.as_ref().map_or_else(Vec::new, |m| m.xh_clusters.clone());
+        // Project initial positions and velocities onto X-H constraint manifold when constrain_xh is enabled.
+        if !xh_clusters.is_empty() {
+            let box_a = [s.cell[0][0], s.cell[1][1], s.cell[2][2]];
+            let wrap = |x: f64, l: f64| if x.abs() > 0.5 * l { x - l.copysign(x) } else { x };
+            for cl in &xh_clusters {
+                let hc = cl.heavy as usize;
+                let inv_mh = if fixed[hc] != 0 { 0.0 } else { 1.0 / mass[hc] };
+                for _ in 0..32 {
+                    let mut done = true;
+                    for k in 0..cl.n_h as usize {
+                        let hi = cl.h[k] as usize;
+                        let inv_m = if fixed[hi] != 0 { 0.0 } else { 1.0 / mass[hi] };
+                        let d = [
+                            wrap(pos[hi][0] - pos[hc][0], box_a[0]),
+                            wrap(pos[hi][1] - pos[hc][1], box_a[1]),
+                            wrap(pos[hi][2] - pos[hc][2], box_a[2]),
+                        ];
+                        let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                        let r02 = cl.r0[k] * cl.r0[k];
+                        let diff = r02 - r2;
+                        if diff.abs() <= 1e-12 * r02 {
+                            continue;
+                        }
+                        done = false;
+                        let g = diff / (2.0 * (inv_mh + inv_m) * r2);
+                        for ax in 0..3 {
+                            pos[hi][ax] += d[ax] * (g * inv_m);
+                            pos[hc][ax] -= d[ax] * (g * inv_mh);
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                for _ in 0..24 {
+                    let mut done = true;
+                    for k in 0..cl.n_h as usize {
+                        let hi = cl.h[k] as usize;
+                        let inv_m = if fixed[hi] != 0 { 0.0 } else { 1.0 / mass[hi] };
+                        let d = [
+                            wrap(pos[hi][0] - pos[hc][0], box_a[0]),
+                            wrap(pos[hi][1] - pos[hc][1], box_a[1]),
+                            wrap(pos[hi][2] - pos[hc][2], box_a[2]),
+                        ];
+                        let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                        let rv = (vel[hi][0] - vel[hc][0]) * d[0]
+                            + (vel[hi][1] - vel[hc][1]) * d[1]
+                            + (vel[hi][2] - vel[hc][2]) * d[2];
+                        if rv.abs() <= 1e-12 * r2 {
+                            continue;
+                        }
+                        done = false;
+                        let g = -rv / ((inv_mh + inv_m) * r2);
+                        for ax in 0..3 {
+                            vel[hi][ax] += d[ax] * (g * inv_m);
+                            vel[hc][ax] -= d[ax] * (g * inv_mh);
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            }
         }
         let packed_ov = PackedOverlay::from_model(&model, &cell, n)?;
         let sys = &model.system;
@@ -837,11 +1545,13 @@ impl Runner {
             mixed: (s.backend == PbcBackend::CudaMixed).into(),
             capacity: n.min(2048) as i32,
             inner_steps: s.inner_steps,
-            water_predictor: s.water_predictor.into(),
+            water_predictor: if mol_active { 0 } else { s.water_predictor.into() },
             n_species: n_species as i32,
             table_size: table_size as i32,
             fast_reciprocal: i32::from(s.fast_reciprocal),
             slab_axis,
+            mol_active: i32::from(mol_active),
+            corrector_steps: s.corrector_steps,
         };
         let frame: Vec<_> = (0..n)
             .map(|i| Particle {
@@ -852,8 +1562,9 @@ impl Runner {
             })
             .collect();
         let ext_ffi = packed_ov.as_ref().map(PackedOverlay::as_ffi);
+        let mol_ffi = packed_mol.as_ref().map(PackedOrganic::as_ffi);
         let mut handle = null_mut();
-        // SAFETY: all inputs have the lengths in config/mesh/ext and are copied before return.
+        // SAFETY: all inputs have the lengths in config/mesh/ext/mol_ext and are copied before return.
         check(unsafe {
             shellff_water_create(
                 &c,
@@ -863,6 +1574,7 @@ impl Runner {
                 moduli.as_ptr(),
                 frame.as_ptr(),
                 ext_ffi.as_ref().map_or(null(), |e| e as *const Extension),
+                mol_ffi.as_ref().map_or(null(), |m| m as *const MolExtension),
                 &mut handle,
             )
         })?;
@@ -875,6 +1587,7 @@ impl Runner {
             settings: s,
             mass,
             fixed,
+            xh_clusters,
             frame,
             status: Status {
                 last,
@@ -917,6 +1630,42 @@ impl Runner {
             } else {
                 for k in 0..3 {
                     p.v[k] += p.f[k] * (0.5 * self.settings.dt / self.mass[i]);
+                }
+            }
+        }
+        if !self.xh_clusters.is_empty() {
+            let box_a = [self.settings.cell[0][0], self.settings.cell[1][1], self.settings.cell[2][2]];
+            let wrap = |x: f64, l: f64| if x.abs() > 0.5 * l { x - l.copysign(x) } else { x };
+            for cl in &self.xh_clusters {
+                let hc = cl.heavy as usize;
+                let inv_mh = if self.fixed[hc] != 0 { 0.0 } else { 1.0 / self.mass[hc] };
+                for _ in 0..24 {
+                    let mut done = true;
+                    for k in 0..cl.n_h as usize {
+                        let hi = cl.h[k] as usize;
+                        let inv_m = if self.fixed[hi] != 0 { 0.0 } else { 1.0 / self.mass[hi] };
+                        let d = [
+                            wrap(self.frame[hi].r[0] - self.frame[hc].r[0], box_a[0]),
+                            wrap(self.frame[hi].r[1] - self.frame[hc].r[1], box_a[1]),
+                            wrap(self.frame[hi].r[2] - self.frame[hc].r[2], box_a[2]),
+                        ];
+                        let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                        let rv = (self.frame[hi].v[0] - self.frame[hc].v[0]) * d[0]
+                            + (self.frame[hi].v[1] - self.frame[hc].v[1]) * d[1]
+                            + (self.frame[hi].v[2] - self.frame[hc].v[2]) * d[2];
+                        if rv.abs() <= 1e-12 * r2 {
+                            continue;
+                        }
+                        done = false;
+                        let g = -rv / ((inv_mh + inv_m) * r2);
+                        for ax in 0..3 {
+                            self.frame[hi].v[ax] += d[ax] * (g * inv_m);
+                            self.frame[hc].v[ax] -= d[ax] * (g * inv_mh);
+                        }
+                    }
+                    if done {
+                        break;
+                    }
                 }
             }
         }

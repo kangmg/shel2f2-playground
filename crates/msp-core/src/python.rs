@@ -552,7 +552,8 @@ impl PyShellffModel {
     #[pyo3(signature = (
         pos, velocities, masses, cell, dt, field, mixed, spacing, pcg_tol, tolerance, xl,
         decay, noise, seed, inner_steps, water_predictor,
-        *, fixed=None, slab_axis=None, r_cut_ewald=None, r_cut_disp=None, spme_order=6, fast_reciprocal=false
+        *, fixed=None, slab_axis=None, r_cut_ewald=None, r_cut_disp=None, spme_order=6, fast_reciprocal=false,
+        constrain_xh=false, hmr_mass=None, corrector_steps=0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn _water_md(
@@ -563,6 +564,7 @@ impl PyShellffModel {
         decay: f64, noise: f64, seed: u64, inner_steps: i32, water_predictor: bool,
         fixed: Option<Vec<u8>>, slab_axis: Option<&Bound<'_, PyAny>>,
         r_cut_ewald: Option<f64>, r_cut_disp: Option<f64>, spme_order: usize, fast_reciprocal: bool,
+        constrain_xh: bool, hmr_mass: Option<f64>, corrector_steps: i32,
     ) -> PyResult<PyWaterMd> {
         use crate::shellff::water_md::{Runner, Settings};
         let pos = points(&pos, Some(self.z.len()), "positions")?;
@@ -576,7 +578,7 @@ impl PyShellffModel {
         let backend = if mixed { PbcBackend::CudaMixed } else { PbcBackend::Cuda };
         let settings = Settings {
             cell, pbc, backend, field, dt, tolerance, xl, decay, noise, seed,
-            inner_steps, water_predictor, fast_reciprocal,
+            inner_steps, water_predictor, fast_reciprocal, constrain_xh, hmr_mass, corrector_steps,
         };
         py.allow_threads(|| {
             let mut model = self.inner.as_ref().clone();

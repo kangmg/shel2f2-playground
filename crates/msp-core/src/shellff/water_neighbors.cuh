@@ -86,7 +86,7 @@ template <bool Binned> __global__ void neighbors(Data d, Config c) {
         d.degree[i] = min(np, c.capacity) - outer;
         d.outer[i] = outer;
         if (d.sites[i].kind == 1) {
-            const int oxygen = d.sites[i].oxygen;
+            const int oxygen = c.mol_active ? -1 : d.sites[i].oxygen;
             d.ct_count[i] = min(nc, ct_capacity) + (oxygen >= 0);
             if (oxygen >= 0) atomicAdd(d.ct_count + oxygen, 1);
         }
@@ -132,11 +132,11 @@ template <bool Bins> __global__ void row_offsets(Data d, Config c) {
     }
 }
 
-__global__ void index_contacts(Data d) {
+__global__ void index_contacts(Data d, Config c) {
     if (!d.scratch->rebuild) return;
     const int i = blockIdx.x;
     const int begin = d.rows[i].send, end = d.rows[i + 1].send;
-    const int oxygen = d.sites[i].oxygen;
+    const int oxygen = c.mol_active ? -1 : d.sites[i].oxygen;
     for (int k = threadIdx.x; k < end - begin; k += blockDim.x) {
         // Keep the covalent edge first so the water chain rule can find it.
         const int j = oxygen >= 0 && k == 0 ? oxygen : d.contacts[i * ct_capacity + k - (oxygen >= 0)];

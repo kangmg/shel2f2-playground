@@ -3,8 +3,22 @@
 #include "water_forces.cuh"
 #include "water_neighbors.cuh"
 #include "water_mixed.cuh"
+#include "water_solid.cuh"
 
 namespace water_md {
+
+// Fused per-step zeroing replaces 4 separate cudaMemsetAsync nodes in the CUDA graph.
+__global__ void zero_step(Data d, Config c) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i == 0) *d.scratch = {};
+    if (i >= c.n) return;
+    d.deriv[i] = {};
+    d.summary[i] = {};
+    d.fields[i] = 0;
+    d.fields[c.n + 3 * i] = 0;
+    d.fields[c.n + 3 * i + 1] = 0;
+    d.fields[c.n + 3 * i + 2] = 0;
+}
 
 // Philox is addressed by atom and accepted inner step. A PCG retry
 // reproduces every thermostat kick of the rejected outer interval.
@@ -23,11 +37,16 @@ __device__ inline void move_particle(Particle& a, Config c, int i, double m, dou
     }
 }
 
-// With r-RESPA, ions have no fast force. The water kernel owns O and H.
+// With r-RESPA, ions and solid sites have no fast force. The water kernel owns O and H.
 __global__ void drift(Data d, Config c) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= c.n || (c.inner_steps > 1 && d.sites[i].species < 2)) return;
     auto a = d.state[i];
+    if (d.sites[i].fixed) {
+        a.v = {};
+        d.trial[i] = a;
+        return;
+    }
     const double m = d.sites[i].mass;
     a.v = a.v + a.f * (0.5 * c.dt / m);
     if (c.decay == 1)
@@ -38,25 +57,56 @@ __global__ void drift(Data d, Config c) {
     d.trial[i] = a;
 }
 
+// Fast FP32 Slater Coulomb integral J0(r) matching slater_values() for local_potential in Mixed=true mode.
+__device__ inline float slater_j0_f(float a, float b, float r) {
+    const float inv_r = 1.0f / r;
+    const float mean = 0.5f * (a + b);
+    if (fabsf(a - b) < 1.0e-2f * mean) {
+        const float x = mean * r, e = expf(-x);
+        const float delta = (a - b) / (a + b), t = delta * delta;
+        const float p = 1.0f + x * (11.0f / 16.0f + x * (3.0f / 16.0f + x * (1.0f / 48.0f))) +
+            t * x * (3.0f / 8.0f + x * (3.0f / 8.0f + x * (5.0f / 32.0f + x * (1.0f / 32.0f + x * (1.0f / 480.0f)))));
+        return (1.0f - p * e) * inv_r;
+    }
+    const float xa = a * r, xb = b * r;
+    const float ea = expf(-xa), eb = expf(-xb);
+    const float a2 = a * a, b2 = b * b, d = a2 - b2;
+    const float ca = a2 / d, cb = -b2 / d;
+    const float ta = cb * cb * (1.0f + 2.0f * ca + 0.5f * xa);
+    const float tb = ca * ca * (1.0f + 2.0f * cb + 0.5f * xb);
+    return (1.0f - ta * ea - tb * eb) * inv_r;
+}
+
 // Solve the two covalent transfer equations of an isolated water at its
 // current geometry. This gives a coordinate-dependent reference potential,
 // not the charges used for forces. The full residual still includes all
 // neighbors, mutual polarization, the field and the periodic mesh.
+template <bool Mixed>
 __device__ inline void local_potential(Data d, Config c, const Water& w, const V* u, const V* b,
                                        const double* r, const double* t, double* out) {
     const Site& o = d.sites[w.o];
     const double angle = -(dot(b[0], b[1]) - w.cos0) / w.sin0;
-    const double bend = tanh(angle / c.angle_width);
+    const double bend = Mixed ? double(tanhf(float(angle / c.angle_width))) : tanh(angle / c.angle_width);
     const V hh = u[0] - u[1];
-    const double length = sqrt(dot(hh, hh));
-    double val[3], dv[3];
-    slater_values(d.sites[w.h[0]].slater, d.sites[w.h[1]].slater, length, 1 / length, val, dv);
-    const double vhh = val[0];
-    double v[2], diag[2], rhs[2];
+    double vhh, v[2];
+    if constexpr (Mixed) {
+        const float len = sqrtf(float(dot(hh, hh)));
+        vhh = double(slater_j0_f(float(d.sites[w.h[0]].slater), float(d.sites[w.h[1]].slater), len));
+        v[0] = double(slater_j0_f(float(o.slater), float(d.sites[w.h[0]].slater), float(r[0])));
+        v[1] = double(slater_j0_f(float(o.slater), float(d.sites[w.h[1]].slater), float(r[1])));
+    } else {
+        const double length = sqrt(dot(hh, hh));
+        double val[3], dv[3];
+        slater_values(d.sites[w.h[0]].slater, d.sites[w.h[1]].slater, length, 1 / length, val, dv);
+        vhh = val[0];
+        for (int k = 0; k < 2; ++k) {
+            slater_values(o.slater, d.sites[w.h[k]].slater, r[k], 1 / r[k], val, dv);
+            v[k] = val[0];
+        }
+    }
+    double diag[2], rhs[2];
     for (int k = 0; k < 2; ++k) {
         const Site& h = d.sites[w.h[k]];
-        slater_values(o.slater, h.slater, r[k], 1 / r[k], val, dv);
-        v[k] = val[0];
         diag[k] = 1 / w.b[k].sigma + h.eta + o.eta - 2 * v[k];
         rhs[k] = o.chi - h.chi - bond_bias(c, w, k, t, bend, u[k]);
     }
@@ -83,7 +133,7 @@ __global__ void seed_reference(Data d, Config c) {
 
 // A thread keeps the triplet local for the complete inner interval. Bond
 // displacements are periodic, while the original atom images never change.
-template <bool Bath> __global__ void respa_water(Data d, Config c) {
+template <bool Bath, bool Mixed> __global__ void respa_water(Data d, Config c) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= c.waters) return;
     const Water& w = d.water[idx];
@@ -125,7 +175,7 @@ template <bool Bath> __global__ void respa_water(Data d, Config c) {
                 break;
             }
             if (d.local && (end || (k == 0 && d.status->age < 2)))
-                local_potential(d, c, w, u, b, r, t, d.local + (end ? 0 : c.n));
+                local_potential<Mixed>(d, c, w, u, b, r, t, d.local + (end ? 0 : c.n));
         }
         // The outer full half kicks already include the fast endpoints.
         const double scale = ((k == 0 || end) ? 0.5 * (dt - c.dt) : dt) * c.force_scale;
@@ -190,10 +240,11 @@ __global__ void decide(Data d, Config c) {
     auto& s = *d.status;
     if (s.error) return;
     const auto& w = *d.scratch;
-    const double r = sqrt(w.r2 / (w.b2 == 0 ? 1 : w.b2));
+    const double denom = (c.fast_reciprocal && c.b2_ref > 0) ? c.b2_ref : (w.b2 == 0 ? 1 : w.b2);
+    const double r = sqrt(w.r2 / denom);
     if (w.invalid == 3)
         s.error = 1;
-    else if (w.invalid || !isfinite(r) || !isfinite(w.b2))
+    else if (w.invalid || !isfinite(r) || !isfinite(denom))
         s.error = w.invalid == 2 ? 3 : 2;
     else if (r > c.tolerance)
         s.error = 1;
@@ -208,7 +259,11 @@ __global__ void commit(Data d, Config c) {
     if (i >= c.n || d.status->error) return;
     auto a = d.trial[i];
     a.f = load(d.deriv[i].gradient) * c.force_scale;
-    a.v = a.v + a.f * (0.5 * c.dt / d.sites[i].mass);
+    if (d.sites[i].fixed) {
+        a.v = {};
+    } else {
+        a.v = a.v + a.f * (0.5 * c.dt / d.sites[i].mass);
+    }
     a.q = d.q[i];
     d.state[i] = a;
 
@@ -242,9 +297,13 @@ __global__ void finish(Data d) {
 struct Engine {
     int device = 0;
     cudaStream_t stream = nullptr;
+    cudaStream_t mesh_stream = nullptr;
+    cudaEvent_t ev_ready = nullptr;
+    cudaEvent_t ev_mesh_done = nullptr;
     cudaGraphExec_t graph = nullptr;
     Data d{};
     Config c{};
+    Extension x{};
     MeshInput input{};
     DeviceMesh mesh;
     Buffer<Site> sites;
@@ -270,10 +329,18 @@ struct Engine {
     Buffer<double> split, local;
     Buffer<V> edge_force;
     Buffer<EwaldAtom> atoms;
-    Buffer<EwaldSummary> summary;
-    Buffer<EwaldDerivatives> deriv;
-    Buffer<double> q, fields, rhs;
+    Buffer<EwaldSummary> summary, mesh_summary;
+    Buffer<EwaldDerivatives> deriv, mesh_deriv;
+    Buffer<double> q, fields, mesh_fields, rhs;
     Buffer<Vector> mu, total;
+    // Optional GPU-resident solid overlay buffers
+    Buffer<int> ov_atom_kind, ov_list, ov_degree;
+    Buffer<OverlayPair> ov_pairs;
+    Buffer<Range> ov_sw3_ranges, ov_density_ranges;
+    Buffer<OverlaySw3> ov_sw3_terms;
+    Buffer<OverlayEmbed> ov_embed;
+    Buffer<OverlayDensity> ov_densities;
+    Buffer<double2> ov_fp;
 
     int check_device() const {
         int dev;
@@ -281,8 +348,12 @@ struct Engine {
         return dev == device ? 0 : int(cudaErrorInvalidDevice);
     }
 
-    int init(const Site* s, const Water* w, const double* moduli, const Particle* start) {
+    int init(const Site* s, const Water* w, const double* moduli, const Particle* start,
+             const Extension* host_ext) {
         CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        CUDA_OK(cudaStreamCreateWithFlags(&mesh_stream, cudaStreamNonBlocking));
+        CUDA_OK(cudaEventCreateWithFlags(&ev_ready, cudaEventDisableTiming));
+        CUDA_OK(cudaEventCreateWithFlags(&ev_mesh_done, cudaEventDisableTiming));
         StreamGuard guard{stream};
         const size_t n = c.n;
 #define ALLOC(member, storage, count)                                                                          \
@@ -311,6 +382,9 @@ struct Engine {
         ALLOC(positions, positions, n);
         if (c.mixed) {
             ALLOC(moments, moments, n);
+            ALLOC(mesh_summary, mesh_summary, n);
+            ALLOC(mesh_deriv, mesh_deriv, n);
+            ALLOC(mesh_fields, mesh_fields, 4 * n);
             // Bound the coordinate quantization error to 2^-22 bohr per axis.
             if (fmin(c.box.x, fmin(c.box.y, c.box.z)) >= 2 * c.rd &&
                 fmax(c.box.x, fmax(c.box.y, c.box.z)) <= 1024)
@@ -352,6 +426,44 @@ struct Engine {
         CUDA_OK(sites.upload(s, n, stream));
         CUDA_OK(water.upload(w, c.waters, stream));
         CUDA_OK(state.upload(start, n, stream));
+        if (host_ext && host_ext->kinds > 0) {
+            x = *host_ext;
+            const size_t k = x.kinds;
+            if (int rc = ov_atom_kind.reserve(n)) return rc;
+            if (int rc = ov_list.reserve(n * size_t(x.capacity))) return rc;
+            if (int rc = ov_degree.reserve(n)) return rc;
+            CUDA_OK(ov_atom_kind.upload(host_ext->atom_kind, n, stream));
+            x.atom_kind = ov_atom_kind.data;
+            if (x.has_pairs) {
+                if (int rc = ov_pairs.reserve(k * k)) return rc;
+                CUDA_OK(ov_pairs.upload(host_ext->pairs, k * k, stream));
+                x.pairs = ov_pairs.data;
+            }
+            if (x.has_sw3) {
+                if (int rc = ov_sw3_ranges.reserve(k * k * k)) return rc;
+                CUDA_OK(ov_sw3_ranges.upload(host_ext->sw3_ranges, k * k * k, stream));
+                x.sw3_ranges = ov_sw3_ranges.data;
+                if (x.n_sw3_terms > 0) {
+                    if (int rc = ov_sw3_terms.reserve(x.n_sw3_terms)) return rc;
+                    CUDA_OK(ov_sw3_terms.upload(host_ext->sw3_terms, x.n_sw3_terms, stream));
+                    x.sw3_terms = ov_sw3_terms.data;
+                }
+            }
+            if (x.has_eam) {
+                if (int rc = ov_embed.reserve(k)) return rc;
+                if (int rc = ov_density_ranges.reserve(k * k)) return rc;
+                if (int rc = ov_fp.reserve(n)) return rc;
+                CUDA_OK(ov_embed.upload(host_ext->embed, k, stream));
+                CUDA_OK(ov_density_ranges.upload(host_ext->density_ranges, k * k, stream));
+                x.embed = ov_embed.data;
+                x.density_ranges = ov_density_ranges.data;
+                if (x.n_densities > 0) {
+                    if (int rc = ov_densities.reserve(x.n_densities)) return rc;
+                    CUDA_OK(ov_densities.upload(host_ext->densities, x.n_densities, stream));
+                    x.densities = ov_densities.data;
+                }
+            }
+        }
         geo.cutoff2 = c.rc * c.rc;
         geo.kappa = c.kappa;
         geo.thole = c.thole;
@@ -362,10 +474,13 @@ struct Engine {
         disp.s6 = c.s6;
         disp.s8 = c.s8;
         if (c.mixed) {
-            if (c.rd != 22 || c.rc != 16) return int(cudaErrorInvalidValue);
-            Examples types{{-1, -1, -1, -1}};
+            if (c.n_species < 1 || c.n_species > max_species || c.table_size < 16)
+                return int(cudaErrorInvalidValue);
+            Examples types{};
+            for (int t = 0; t < max_species; ++t) types.idx[t] = -1;
             for (int i = 0; i < c.n; ++i) {
                 const Site& a = s[i];
+                if (a.species < 0 || a.species >= c.n_species) return int(cudaErrorInvalidValue);
                 int& index = types.idx[a.species];
                 if (index < 0) index = i;
                 const Site& b = s[index];
@@ -373,40 +488,53 @@ struct Engine {
                     a.sqrt_c6 != b.sqrt_c6 || a.sqrt_q != b.sqrt_q)
                     return int(cudaErrorInvalidValue);
             }
-            if (int rc = table.reserve(16 * table_size)) return rc;
-            if (int rc = dispersion.reserve(16 * table_size)) return rc;
-            tabulate<<<dim3((table_size + 127) / 128, 16), 128, 0, stream>>>(d, types, geo, disp, table.data);
-            dispersion_table<<<dim3((table_size + 127) / 128, 16), 128, 0, stream>>>(types, table.data,
-                                                                                     dispersion.data);
+            const int n_pairs = c.n_species * c.n_species;
+            if (int rc = table.reserve(size_t(n_pairs) * c.table_size)) return rc;
+            if (int rc = dispersion.reserve(size_t(n_pairs) * c.table_size)) return rc;
+            tabulate<<<dim3((c.table_size + 127) / 128, n_pairs), 128, 0, stream>>>(
+                d, types, c.n_species, c.table_size, geo, disp, table.data);
+            dispersion_table<<<dim3((c.table_size + 127) / 128, n_pairs), 128, 0, stream>>>(
+                types, c.n_species, c.table_size, table.data, dispersion.data);
             CUDA_OK(cudaGetLastError());
         }
-        mesh.stream = stream;
+        mesh.stream = c.mixed ? mesh_stream : stream;
         mesh.trial_fields = d.fields;
         mesh.merge_reference = true;
         const auto& m = input.shape.dims;
         const size_t count = m[0] + m[1] + m[2];
         if (int rc = mesh.moduli.reserve(count)) return rc;
-        CUDA_OK(mesh.moduli.upload(moduli, count, stream));
+        CUDA_OK(mesh.moduli.upload(moduli, count, mesh.stream));
         CUDA_OK(cudaStreamSynchronize(stream));
+        CUDA_OK(cudaStreamSynchronize(mesh_stream));
         return 0;
     }
 
     void launch_drift() {
         drift<<<(c.n + 127) / 128, 128, 0, stream>>>(d, c);
-        if (c.inner_steps == 1) return;
-        const int nw = (c.waters + 31) / 32;
-        if (c.decay == 1)
-            respa_water<false><<<nw, 32, 0, stream>>>(d, c);
-        else
-            respa_water<true><<<nw, 32, 0, stream>>>(d, c);
+        if (c.inner_steps == 1 || c.waters == 0) return;
+        // Spread FP64 water integration across all SMs (Ada has 142 SMs × 2 FP64 pipes each).
+        const int tp = c.waters <= 2048 ? 8 : 32;
+        const int nw = (c.waters + tp - 1) / tp;
+        if (c.decay == 1) {
+            if (c.mixed)
+                respa_water<false, true><<<nw, tp, 0, stream>>>(d, c);
+            else
+                respa_water<false, false><<<nw, tp, 0, stream>>>(d, c);
+        } else {
+            if (c.mixed)
+                respa_water<true, true><<<nw, tp, 0, stream>>>(d, c);
+            else
+                respa_water<true, false><<<nw, tp, 0, stream>>>(d, c);
+        }
     }
 
     int record() {
-        const int n = c.n, blocks = (n + 127) / 128, nw = (c.waters + 127) / 128;
-        CUDA_OK(cudaMemsetAsync(d.scratch, 0, sizeof(Scratch), stream));
-        CUDA_OK(cudaMemsetAsync(d.deriv, 0, n * sizeof(EwaldDerivatives), stream));
-        CUDA_OK(cudaMemsetAsync(d.summary, 0, n * sizeof(EwaldSummary), stream));
-        CUDA_OK(cudaMemsetAsync(d.fields, 0, 4 * n * sizeof(double), stream));
+        const int n = c.n, blocks = (n + 127) / 128;
+        const int wtp = c.waters <= 2048 ? 8 : 32;
+        const int nw = (c.waters + wtp - 1) / wtp;
+        const int htp = (3 * c.waters) <= 2048 ? 8 : ((3 * c.waters) <= 4096 ? 16 : 32);
+        const int nhp = (3 * c.waters + htp - 1) / htp;
+        zero_step<<<blocks, 128, 0, stream>>>(d, c);
         launch_drift();
         prepare<<<blocks, 128, 0, stream>>>(d, c);
         if (d.packed && n <= 4096 && c.r_off <= c.rc) {
@@ -419,35 +547,57 @@ struct Engine {
         } else {
             neighbors<false><<<n, 64, 0, stream>>>(d, c);
         }
+        if (x.kinds > 0) overlay_list<<<n, 32, 0, stream>>>(d, c, x, ov_list.data, ov_degree.data);
         row_offsets<false><<<1, scan_threads, 0, stream>>>(d, c);
         index_contacts<<<n, 32, 0, stream>>>(d);
-        water_geometry<<<nw, 128, 0, stream>>>(d, c);
-        contacts<<<n, 32, 0, stream>>>(d, c);
+        if (c.waters > 0) water_geometry<<<nw, wtp, 0, stream>>>(d, c);
+        if (c.mixed)
+            contacts<true><<<n, 32, 0, stream>>>(d, c);
+        else
+            contacts<false><<<n, 32, 0, stream>>>(d, c);
         gather_transfers<false><<<n, 32, 0, stream>>>(d);
+        if (c.slab_axis >= 0) slab_moment<<<1, 256, 0, stream>>>(d, c);
         const bool multi = fmin(c.box.x, fmin(c.box.y, c.box.z)) < 2 * fmax(c.rc, c.rd);
         if (c.mixed) {
+            // Fork reciprocal SPME onto mesh_stream to execute concurrently with real-space + overlay!
+            CUDA_OK(cudaEventRecord(ev_ready, stream));
+            CUDA_OK(cudaStreamWaitEvent(mesh_stream, ev_ready, 0));
+            if (int rc = mesh.water_forces(input, d.atoms, n, d.q, d.total, d.mesh_summary, d.mesh_deriv,
+                                           d.mesh_fields, c.fast_reciprocal != 0))
+                return rc;
+            CUDA_OK(cudaEventRecord(ev_mesh_done, mesh_stream));
+
             if (!d.packed)
                 directed<true><<<n, 32, 0, stream>>>(d, c, table.data);
             else {
                 directed<false><<<n, 32, 0, stream>>>(d, c, table.data);
-                outer_forces<<<n, 32, 0, stream>>>(d, c, dispersion.data);
+                if (c.rd > c.rc) outer_forces<<<n, 32, 0, stream>>>(d, c, dispersion.data);
             }
-            home_pairs<<<(3 * c.waters + 127) / 128, 128, 0, stream>>>(d, c, geo);
-        } else if (multi)
-            pairs<true><<<n, 64, 0, stream>>>(d, c, geo, disp);
-        else
-            pairs<false><<<n, 64, 0, stream>>>(d, c, geo, disp);
-        CUDA_OK(cudaGetLastError());
-        if (c.mixed) {
-            if (int rc = mesh.water_forces(input, d.atoms, n, d.q, d.total, d.summary, d.deriv)) return rc;
+            if (c.waters > 0) home_pairs<<<nhp, htp, 0, stream>>>(d, c, geo);
+            if (x.kinds > 0) {
+                if (x.has_eam)
+                    overlay_density<true><<<n, 32, 0, stream>>>(d, c, x, ov_list.data, ov_degree.data, ov_fp.data);
+                overlay_forces<true><<<n, 32, 0, stream>>>(d, c, x, disp, ov_list.data, ov_degree.data, ov_fp.data);
+            }
+            CUDA_OK(cudaStreamWaitEvent(stream, ev_mesh_done, 0));
         } else {
+            if (multi)
+                pairs<true><<<n, 64, 0, stream>>>(d, c, geo, disp);
+            else
+                pairs<false><<<n, 64, 0, stream>>>(d, c, geo, disp);
+            if (x.kinds > 0) {
+                if (x.has_eam)
+                    overlay_density<false><<<n, 32, 0, stream>>>(d, c, x, ov_list.data, ov_degree.data, ov_fp.data);
+                overlay_forces<false><<<n, 32, 0, stream>>>(d, c, x, disp, ov_list.data, ov_degree.data, ov_fp.data);
+            }
+            CUDA_OK(cudaGetLastError());
             if (int rc = mesh.prepare(input, d.atoms, n, d.summary)) return rc;
             if (int rc = mesh.gradients(d.atoms, n, d.q, d.total, true, d.deriv, nullptr)) return rc;
         }
         response<<<blocks, 128, 0, stream>>>(d, c);
         edge_gradients<<<n, 32, 0, stream>>>(d, c);
         gather_transfers<true><<<n, 32, 0, stream>>>(d);
-        water_gradients<<<nw, 128, 0, stream>>>(d, c);
+        if (c.waters > 0) water_gradients<<<nw, wtp, 0, stream>>>(d, c);
         validate<<<blocks, 128, 0, stream>>>(d, c);
         decide<<<1, 1, 0, stream>>>(d, c);
         commit<<<blocks, 128, 0, stream>>>(d, c);
@@ -489,9 +639,16 @@ struct Release {
         cudaGetDevice(&dev);
         if (dev != e->device) cudaSetDevice(e->device);
         const auto stream = e->stream;
+        const auto mstream = e->mesh_stream;
+        const auto ev1 = e->ev_ready;
+        const auto ev2 = e->ev_mesh_done;
         if (stream) cudaStreamSynchronize(stream);
+        if (mstream) cudaStreamSynchronize(mstream);
         if (e->graph) cudaGraphExecDestroy(e->graph);
         delete e;
+        if (ev1) cudaEventDestroy(ev1);
+        if (ev2) cudaEventDestroy(ev2);
+        if (mstream) cudaStreamDestroy(mstream);
         if (stream) cudaStreamDestroy(stream);
         cudaSetDevice(dev);
     }
@@ -499,7 +656,7 @@ struct Release {
 
 extern "C" int shellff_water_create(const Config* config, const Site* sites, const Water* water,
                                     const MeshInput* input, const double* moduli, const Particle* initial,
-                                    void** handle) {
+                                    const Extension* ext, void** handle) {
     int dev;
     CUDA_OK(cudaGetDevice(&dev));
     std::unique_ptr<Engine, Release> e(new (std::nothrow) Engine);
@@ -507,7 +664,7 @@ extern "C" int shellff_water_create(const Config* config, const Site* sites, con
     e->device = dev;
     e->c = *config;
     e->input = *input;
-    if (int rc = e->init(sites, water, moduli, initial)) return rc;
+    if (int rc = e->init(sites, water, moduli, initial, ext)) return rc;
     *handle = e.release();
     return 0;
 }

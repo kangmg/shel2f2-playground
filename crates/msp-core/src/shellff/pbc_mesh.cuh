@@ -120,7 +120,8 @@ struct DeviceMesh {
     Buffer<float> water_grid;
     Buffer<cufftComplex> water_spectrum;
     int water_forces(const MeshInput& mesh, const EwaldAtom* atoms, int n, const double* q,
-                     const Vector* total, EwaldSummary* output, EwaldDerivatives* deriv);
+                     const Vector* total, EwaldSummary* output, EwaldDerivatives* deriv,
+                     double* out_fields, bool fast_reciprocal);
 
     ~DeviceMesh() {
         if (forward) cufftDestroy(forward);

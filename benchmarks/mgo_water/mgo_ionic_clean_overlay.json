@@ -1,0 +1,276 @@
+{
+  "format": "shellff-solid-overlay",
+  "format_version": 1,
+  "name": "solid_interface_overlay",
+  "solid_types": {
+    "Mg_s": {
+      "z": 12,
+      "q_formal": 1.15,
+      "ct_class": 1,
+      "bond_free": true,
+      "slater_a": 1.35,
+      "eta_extra": 0.2,
+      "alpha": 0.48,
+      "rep_k": 0.0,
+      "c6": 0.0,
+      "sqrt_q": 1.0,
+      "ct_c": 0.05,
+      "chi": -0.3
+    },
+    "O_s": {
+      "z": 8,
+      "q_formal": -1.15,
+      "ct_class": -1,
+      "bond_free": true,
+      "slater_a": 0.9,
+      "eta_extra": 0.18,
+      "alpha": 3.5,
+      "rep_k": 0.0,
+      "c6": 0.0,
+      "sqrt_q": 1.5,
+      "ct_c": 0.05,
+      "chi": 0.3
+    }
+  },
+  "element_map": {},
+  "pair_overrides": [
+    {
+      "types": [
+        "Mg_s",
+        "Mg_s"
+      ],
+      "a_ev": 873.264941179739,
+      "rho_ang": 0.3165367819481706,
+      "c6_ev_a6": 11.919578684783737,
+      "r0_damp_ang": 1.7,
+      "r_on_ang": 5.0,
+      "r_cut_ang": 6.5,
+      "replace_base": false,
+      "radial_alpha": 2.0,
+      "radial_coeffs_ev": [
+        -0.6807861665892521,
+        0.11802224014105611,
+        0.14846077862008888,
+        -0.1355399928691404
+      ],
+      "morse_d_ev": 0.0,
+      "morse_beta_inv_ang": 2.0,
+      "morse_r0_ang": 2.1
+    },
+    {
+      "types": [
+        "Mg_s",
+        "O_s"
+      ],
+      "a_ev": 1530.491663076656,
+      "rho_ang": 0.2741759621923175,
+      "c6_ev_a6": 166.34854363499227,
+      "r0_damp_ang": 1.7,
+      "r_on_ang": 5.0,
+      "r_cut_ang": 6.5,
+      "replace_base": false,
+      "radial_alpha": 2.0,
+      "radial_coeffs_ev": [
+        0.0800293031828456,
+        -0.40500232809937775,
+        0.2765525635334423,
+        0.04170771285900137
+      ],
+      "morse_d_ev": 0.0,
+      "morse_beta_inv_ang": 2.0,
+      "morse_r0_ang": 2.1
+    },
+    {
+      "types": [
+        "O_s",
+        "O_s"
+      ],
+      "a_ev": 249.9643533774137,
+      "rho_ang": 0.47335517400505017,
+      "c6_ev_a6": 33.00973361126735,
+      "r0_damp_ang": 1.7,
+      "r_on_ang": 5.0,
+      "r_cut_ang": 6.5,
+      "replace_base": false,
+      "radial_alpha": 2.0,
+      "radial_coeffs_ev": [
+        0.8350057376126107,
+        -0.3018806092239521,
+        -0.01595750437758205,
+        0.08499850485393155
+      ],
+      "morse_d_ev": 0.0,
+      "morse_beta_inv_ang": 2.0,
+      "morse_r0_ang": 2.1
+    },
+    {
+      "types": [
+        "Mg_s",
+        "Hw"
+      ],
+      "a_ev": 167.80873062820717,
+      "rho_ang": 0.373087772999655,
+      "c6_ev_a6": 36.916375238418226,
+      "r0_damp_ang": 1.4,
+      "r_on_ang": 5.0,
+      "r_cut_ang": 6.5,
+      "replace_base": false,
+      "radial_alpha": 2.0,
+      "radial_coeffs_ev": [
+        0.15791326396681288,
+        -0.12157742162255301,
+        0.06296601986476455,
+        0.005662810448956297
+      ],
+      "morse_d_ev": 0.0,
+      "morse_beta_inv_ang": 2.0,
+      "morse_r0_ang": 2.1
+    },
+    {
+      "types": [
+        "Mg_s",
+        "Ow"
+      ],
+      "a_ev": 1842.9069921672826,
+      "rho_ang": 0.24711109256158537,
+      "c6_ev_a6": 125.59538977088611,
+      "r0_damp_ang": 1.7,
+      "r_on_ang": 5.0,
+      "r_cut_ang": 6.5,
+      "replace_base": false,
+      "radial_alpha": 2.0,
+      "radial_coeffs_ev": [
+        -0.03630076902400846,
+        -0.010175072205936742,
+        -0.025353818327549366,
+        0.04557435818079422
+      ],
+      "morse_d_ev": 0.0,
+      "morse_beta_inv_ang": 2.0,
+      "morse_r0_ang": 2.1
+    },
+    {
+      "types": [
+        "O_s",
+        "Hw"
+      ],
+      "a_ev": 8.285203581589442e-06,
+      "rho_ang": 0.2600002362954049,
+      "c6_ev_a6": 6.431757949220043,
+      "r0_damp_ang": 1.4,
+      "r_on_ang": 5.0,
+      "r_cut_ang": 6.5,
+      "replace_base": false,
+      "radial_alpha": 2.0,
+      "radial_coeffs_ev": [
+        0.2672372780361732,
+        -0.3222348766784005,
+        0.09512208232086099,
+        -0.010283468874040755
+      ],
+      "morse_d_ev": 0.0,
+      "morse_beta_inv_ang": 2.0,
+      "morse_r0_ang": 2.1
+    },
+    {
+      "types": [
+        "O_s",
+        "Ow"
+      ],
+      "a_ev": 431.5259262724819,
+      "rho_ang": 0.38819564010143587,
+      "c6_ev_a6": 3.1092094671508575e-19,
+      "r0_damp_ang": 1.7,
+      "r_on_ang": 5.0,
+      "r_cut_ang": 6.5,
+      "replace_base": false,
+      "radial_alpha": 2.0,
+      "radial_coeffs_ev": [
+        -0.05793752165674782,
+        -0.15318521757264553,
+        0.18840033417362337,
+        -0.06394903924293785
+      ],
+      "morse_d_ev": 0.0,
+      "morse_beta_inv_ang": 2.0,
+      "morse_r0_ang": 2.1
+    }
+  ],
+  "three_body": [
+    {
+      "center": "Mg_s",
+      "nbr1": "O_s",
+      "nbr2": "O_s",
+      "lambda_ev": 5.154734910237041e-12,
+      "cos0": 0.0,
+      "ang_coeffs_ev": [
+        -0.2580772572660891,
+        -0.09798630211236638
+      ],
+      "gamma1_ang": 1.1,
+      "rcut1_ang": 3.4,
+      "gamma2_ang": 1.1,
+      "rcut2_ang": 3.4
+    },
+    {
+      "center": "O_s",
+      "nbr1": "Mg_s",
+      "nbr2": "Mg_s",
+      "lambda_ev": 1.113241601847145e-11,
+      "cos0": 0.0,
+      "ang_coeffs_ev": [
+        1.2041034015379375,
+        0.1290044541883902
+      ],
+      "gamma1_ang": 1.1,
+      "rcut1_ang": 3.4,
+      "gamma2_ang": 1.1,
+      "rcut2_ang": 3.4
+    },
+    {
+      "center": "Mg_s",
+      "nbr1": "O_s",
+      "nbr2": "Ow",
+      "lambda_ev": 1.3710223553399736,
+      "cos0": 0.0,
+      "ang_coeffs_ev": [
+        0.8130742564994372,
+        0.14977183707270778
+      ],
+      "gamma1_ang": 1.1,
+      "rcut1_ang": 3.4,
+      "gamma2_ang": 1.2,
+      "rcut2_ang": 3.8
+    },
+    {
+      "center": "O_s",
+      "nbr1": "Mg_s",
+      "nbr2": "Ow",
+      "lambda_ev": 5.421641443933488e-14,
+      "cos0": 0.0,
+      "ang_coeffs_ev": [
+        -0.21845273340784196,
+        -0.07823988690012652
+      ],
+      "gamma1_ang": 1.1,
+      "rcut1_ang": 3.4,
+      "gamma2_ang": 1.2,
+      "rcut2_ang": 3.8
+    },
+    {
+      "center": "O_s",
+      "nbr1": "Hw",
+      "nbr2": "Ow",
+      "lambda_ev": 3.688072640945029e-14,
+      "cos0": -1.0,
+      "ang_coeffs_ev": [
+        -0.23541126263025092,
+        0.6345597225251269
+      ],
+      "gamma1_ang": 1.0,
+      "rcut1_ang": 2.8,
+      "gamma2_ang": 1.2,
+      "rcut2_ang": 3.8
+    }
+  ]
+}

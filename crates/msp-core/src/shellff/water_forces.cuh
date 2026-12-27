@@ -48,14 +48,15 @@ struct Config {
     V box, field;
     double dt, decay, noise, tolerance, xl, ang_to_bohr, force_scale;
     double r_on, r_off, hb_k, ion_amp, thole, kappa, rc, rd, s6, s8;
-    double bond_width, angle_width, axis_eps, angle_anharm;
+    double bond_width, angle_width, axis_eps, angle_anharm, slab_alpha, b2_ref;
     unsigned long long seed;
     int n, waters, mixed, capacity, inner_steps, water_predictor;
+    int n_species, table_size, fast_reciprocal, slab_axis;
 };
 struct Site {
     double mass, formal, core, slater, chi, eta, alpha, ct, bias;
     double rep, sqrt_c6, sqrt_q, mu, qz, qoo, ref, donor_r0;
-    int fragment, kind, oxygen, species;
+    int fragment, kind, oxygen, species, fixed, pad;
 };
 struct Bond {
     double sigma, flux, r0, angle_sign, k, de, r_eq, counter;
@@ -83,7 +84,7 @@ struct Status {
     int error, age;
 };
 struct Scratch {
-    double r2, b2;
+    double r2, b2, moment, moment0;
     int invalid, rebuild;
 };
 struct Edge {
@@ -166,9 +167,12 @@ struct Data {
     EwaldSummary* summary;
     EwaldDerivatives* deriv;
     double *q, *fields, *rhs;
+    EwaldSummary* mesh_summary;
+    EwaldDerivatives* mesh_deriv;
+    double* mesh_fields;
     Vector *mu, *total;
 };
-static_assert(sizeof(Config) == 248 && sizeof(Site) == 152 && sizeof(Bond) == 64);
+static_assert(sizeof(Config) == 280 && sizeof(Site) == 160 && sizeof(Bond) == 64);
 static_assert(sizeof(Water) == 200 && sizeof(Aux) == 32 && sizeof(Particle) == 80 && sizeof(Status) == 32);
 
 __device__ inline void pair_gradient(Data d, int i, int j, V g) {
@@ -338,13 +342,23 @@ __global__ void water_geometry(Data d, Config c) {
     ((g[0] + g[1]) * -1).store(d.deriv[w.o].gradient);
 }
 
+// 1 warp per atom handles ~30..60 donor-acceptor contacts in parallel.
+// Compile-time Mixed specialization eliminates register spilling and computes
+// radial overlap, quintic switch, and H-bond angular terms in FP32 with FP64 accumulation.
+template <bool Mixed>
 __global__ void contacts(Data d, Config c) {
+    using Real = std::conditional_t<Mixed, float, double>;
     const int i = blockIdx.x, lane = threadIdx.x;
     const auto& donor = d.sites[i];
     if (donor.kind != 1) return;
     const int start = d.rows[i].send + (donor.oxygen >= 0);
+    const int end = d.rows[i + 1].send;
+    const Real r_on = Real(c.r_on), r_off = Real(c.r_off);
+    const Real inv_w = Real(1) / (r_off - r_on);
+    const bool has_hb = donor.oxygen >= 0 && c.hb_k > 0;
+    const auto bond = has_hb ? d.bond[i] : BondState{};
     V oh{};
-    for (int k = start + lane; k < d.rows[i + 1].send; k += blockDim.x) {
+    for (int k = start + lane; k < end; k += blockDim.x) {
         auto& edge = d.edges[k];
         d.edge_force[k] = {};
         const int j = edge.j;
@@ -356,43 +370,54 @@ __global__ void contacts(Data d, Config c) {
             d.split[k] = 0;
             continue;
         }
-        const double r = sqrt(r2), width = sqrt(donor.slater * acceptor.slater);
-        const double x = width * r, ex = exp(-x);
-        const double overlap = (1 + x + x * x / 3) * ex, deriv = -(x / 3) * (1 + x) * ex * width;
-        const double amp = donor.ct * acceptor.ct;
-        double sw = 1, dsw = 0;
-        if (r > c.r_on) {
-            const double t = (r - c.r_on) / (c.r_off - c.r_on), u = 1 - t;
-            sw = u * u * u * (1 + 3 * t + 6 * t * t);
-            dsw = -30 * t * t * u * u / (c.r_off - c.r_on);
+        const Real r = Mixed ? Real(sqrtf(float(r2))) : Real(sqrt(r2));
+        const Real inv_r = Real(1) / r;
+        const Real width = Mixed ? Real(sqrtf(float(donor.slater * acceptor.slater)))
+                                 : Real(sqrt(donor.slater * acceptor.slater));
+        const Real x = width * r;
+        const Real ex = exp(-x);
+        const Real overlap = (Real(1) + x + x * x * (Real(1) / Real(3))) * ex;
+        const Real deriv = -(x * (Real(1) / Real(3))) * (Real(1) + x) * ex * width;
+        Real sw = Real(1), dsw = Real(0);
+        if (r > r_on) {
+            const Real t = (r - r_on) * inv_w, u = Real(1) - t;
+            sw = u * u * u * (Real(1) + Real(3) * t + Real(6) * t * t);
+            dsw = Real(-30) * t * t * u * u * inv_w;
         }
-        edge = {j, amp * overlap * sw, amp * (deriv * sw + overlap * dsw),
+        const Real amp = Real(donor.ct * acceptor.ct);
+        edge = {j, double(amp * overlap * sw), double(amp * (deriv * sw + overlap * dsw)),
                 donor.bias - acceptor.bias - dot(c.field, delta), delta};
         d.split[k] = transfer(d, i, edge);
-        if (donor.oxygen < 0 || c.hb_k <= 0) continue;
-        const auto& bond = d.bond[i];
-        const V unit = bond.unit, v = delta * (-1 / r);
-        const double cos = dot(unit, v);
-        if (cos <= 0) continue;
-        const double chi = bond.chi;
-        const double cc = amp / sqrt(1 + (amp / 0.12) * (amp / 0.12));
-        double term = cc * overlap, slope = cc * deriv;
+        if (!has_hb) continue;
+        const Real ux = Real(bond.unit.x), uy = Real(bond.unit.y), uz = Real(bond.unit.z);
+        const Real vx = Real(-delta.x) * inv_r, vy = Real(-delta.y) * inv_r, vz = Real(-delta.z) * inv_r;
+        const Real cs = ux * vx + uy * vy + uz * vz;
+        if (cs <= Real(0)) continue;
+        const Real chi = Real(bond.chi);
+        const Real r_amp = amp * (Real(1) / Real(0.12));
+        const Real cc = amp / (Mixed ? Real(sqrtf(1.0f + float(r_amp * r_amp))) : Real(sqrt(1.0 + double(r_amp * r_amp))));
+        Real term = cc * overlap, slope = cc * deriv;
         if (acceptor.formal < 0 && c.ion_amp > 0) {
-            const double rr = r / 4.6, rr3 = rr * rr * rr, den = 1 + rr3 * rr;
-            const double ion = -c.ion_amp * acceptor.formal;
+            const Real rr = r * (Real(1) / Real(4.6)), rr3 = rr * rr * rr, den = Real(1) + rr3 * rr;
+            const Real ion = Real(-c.ion_amp * acceptor.formal);
             term += ion / den;
-            slope -= ion * 4 * rr3 / (4.6 * den * den);
+            slope -= ion * Real(4) * rr3 / (Real(4.6) * den * den);
         }
-        const double rad = sw * term, dr = dsw * term + sw * slope;
-        const double cos3 = cos * cos * cos, cos4 = cos3 * cos, dc = -4 * chi * rad * cos3;
-        // Stage both hydrogen-bond derivatives on the existing transfer graph.
-        // The CSR gather adds to the donor, subtracts from the acceptor.
-        d.edge_force[k] = v * (chi * dr * cos4) - project(unit, v) * (dc / r);
-        oh = oh + unit * (-bond.dchi * rad * cos4) + project(v, unit) * (dc / bond.length);
+        const Real rad = sw * term, dr = dsw * term + sw * slope;
+        const Real cs3 = cs * cs * cs, cs4 = cs3 * cs, dc = Real(-4) * chi * rad * cs3;
+        const Real f_rad = chi * dr * cs4, f_ang = dc * inv_r;
+        d.edge_force[k] = {
+            double(vx * f_rad - (ux - vx * cs) * f_ang),
+            double(vy * f_rad - (uy - vy * cs) * f_ang),
+            double(vz * f_rad - (uz - vz * cs) * f_ang),
+        };
+        const Real oh_rad = Real(-bond.dchi) * rad * cs4;
+        const Real oh_ang = dc / Real(bond.length);
+        oh.x += double(ux * oh_rad + (vx - ux * cs) * oh_ang);
+        oh.y += double(uy * oh_rad + (vy - uy * cs) * oh_ang);
+        oh.z += double(uz * oh_rad + (vz - uz * cs) * oh_ang);
     }
     if (donor.oxygen >= 0) {
-        // The first outgoing edge is the covalent OH. Write zero even when
-        // the last acceptor left the cutoff or the row was just rebuilt.
         oh = {reduce(oh.x), reduce(oh.y), reduce(oh.z)};
         if (!lane) d.edge_force[start - 1] = oh;
     }
@@ -462,23 +487,64 @@ template <bool Multiple> __global__ void pairs(Data d, Config c, EwaldGeometry g
 
 __global__ void response(Data d, Config c) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= c.n) return;
-    const auto& p = d.sites[i];
-    const auto& s = d.summary[i];
-    const double self_q = 1.1283791670955125739 * c.kappa;
-    const double self_mu = (2.0 / 3.0) * self_q * c.kappa * c.kappa;
-    const double chi = p.chi + s.core_phi + s.quad_phi + s.dipole_phi;
-    const double pot = chi + d.fields[i] + (p.eta - self_q) * d.q[i];
-    const V ext = load(s.dipole_field) + load(d.atoms[i].permanent) * self_mu + c.field;
-    const V g = load(d.fields + c.n + 3 * i) + load(d.mu[i]) * (1 / p.alpha - self_mu) - ext;
-    d.response[i] = {pot, g};
-    d.rhs[i] = chi + (p.eta - self_q) * p.formal + s.formal_phi;
-    const V b = ext - load(s.formal_gradient);
-    atomicAdd(&d.scratch->r2, dot(g, g));
-    atomicAdd(&d.scratch->b2, dot(b, b));
-    auto& deriv = d.deriv[i];
-    (load(deriv.dipole) - c.field - load(d.total[i]) * self_mu).store(deriv.dipole);
-    (load(deriv.gradient) - c.field * p.formal).store(deriv.gradient);
+    double r2_l = 0, b2_l = 0;
+    if (i < c.n) {
+        const auto& p = d.sites[i];
+        const auto& s = d.summary[i];
+        auto& deriv = d.deriv[i];
+        double field_phi = d.fields[i];
+        double field_mu[3] = {d.fields[c.n + 3 * i], d.fields[c.n + 3 * i + 1], d.fields[c.n + 3 * i + 2]};
+        double formal_phi = s.formal_phi;
+        double formal_grad[3] = {s.formal_gradient[0], s.formal_gradient[1], s.formal_gradient[2]};
+        if (d.mesh_fields) {
+            const auto& ms = d.mesh_summary[i];
+            const auto& md = d.mesh_deriv[i];
+            field_phi += d.mesh_fields[i];
+            formal_phi += ms.formal_phi;
+            for (int a = 0; a < 3; ++a) {
+                field_mu[a] += d.mesh_fields[c.n + 3 * i + a];
+                formal_grad[a] += ms.formal_gradient[a];
+                deriv.gradient[a] += md.gradient[a];
+                deriv.dipole[a] += md.dipole[a];
+                for (int b = 0; b < 3; ++b) deriv.quadrupole[a][b] += md.quadrupole[a][b];
+            }
+        }
+        const double self_q = 1.1283791670955125739 * c.kappa;
+        const double self_mu = (2.0 / 3.0) * self_q * c.kappa * c.kappa;
+        const double chi = p.chi + s.core_phi + s.quad_phi + s.dipole_phi;
+        double pot = chi + field_phi + (p.eta - self_q) * d.q[i];
+        double rhs_i = chi + (p.eta - self_q) * p.formal + formal_phi;
+        V e_tot = c.field;
+        V e_tot0 = c.field;
+        if (c.slab_axis >= 0) {
+            double rb[3];
+            (d.trial[i].r * c.ang_to_bohr).store(rb);
+            const double z_i = rb[c.slab_axis];
+            const double se = c.slab_alpha * d.scratch->moment;
+            const double se0 = c.slab_alpha * d.scratch->moment0;
+            pot += se * z_i;
+            rhs_i += se0 * z_i;
+            if (c.slab_axis == 0) { e_tot.x -= se; e_tot0.x -= se0; }
+            else if (c.slab_axis == 1) { e_tot.y -= se; e_tot0.y -= se0; }
+            else { e_tot.z -= se; e_tot0.z -= se0; }
+        }
+        const V ext = load(s.dipole_field) + load(d.atoms[i].permanent) * self_mu + e_tot;
+        const V ext0 = load(s.dipole_field) + load(d.atoms[i].permanent) * self_mu + e_tot0;
+        const V g = load(field_mu) + load(d.mu[i]) * (1 / p.alpha - self_mu) - ext;
+        d.response[i] = {pot, g};
+        d.rhs[i] = rhs_i;
+        const V b = ext0 - load(formal_grad);
+        r2_l = dot(g, g);
+        b2_l = dot(b, b);
+        (load(deriv.dipole) - e_tot - load(d.total[i]) * self_mu).store(deriv.dipole);
+        (load(deriv.gradient) - e_tot * p.formal).store(deriv.gradient);
+    }
+    r2_l = reduce(r2_l);
+    b2_l = reduce(b2_l);
+    if ((threadIdx.x & 31) == 0) {
+        atomicAdd(&d.scratch->r2, r2_l);
+        atomicAdd(&d.scratch->b2, b2_l);
+    }
 }
 
 __device__ inline double relaxed_split(Data d, int i, const Edge& e) {
@@ -488,6 +554,13 @@ __device__ inline double relaxed_split(Data d, int i, const Edge& e) {
 __global__ void edge_gradients(Data d, Config c) {
     const int i = blockIdx.x;
     if (d.sites[i].kind != 1) return;
+    V e_tot = c.field;
+    if (c.slab_axis >= 0) {
+        const double se = c.slab_alpha * d.scratch->moment;
+        if (c.slab_axis == 0) e_tot.x -= se;
+        else if (c.slab_axis == 1) e_tot.y -= se;
+        else e_tot.z -= se;
+    }
     double r2 = 0, b2 = 0;
     for (int k = d.rows[i].send + threadIdx.x; k < d.rows[i + 1].send; k += blockDim.x) {
         const auto& e = d.edges[k];
@@ -498,7 +571,7 @@ __global__ void edge_gradients(Data d, Config c) {
         r2 += e.sigma * (g - h) * (g - h);
         b2 += e.sigma * rhs * rhs;
         const double slope = h * (0.5 * h - g) * e.dsigma;
-        d.edge_force[k] = d.edge_force[k] + e.d * (slope / sqrt(dot(e.d, e.d))) + c.field * (e.sigma * g);
+        d.edge_force[k] = d.edge_force[k] + e.d * (slope / sqrt(dot(e.d, e.d))) + e_tot * (e.sigma * g);
     }
     r2 = reduce(r2);
     b2 = reduce(b2);

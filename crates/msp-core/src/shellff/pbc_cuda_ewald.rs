@@ -131,6 +131,7 @@ pub(super) struct Frame<'a> {
     pub multipoles: &'a [LocalAtomFrame],
     pub grid_spacing: f64,
     pub spline_order: usize,
+    pub recip_quadrupoles: bool,
 }
 
 // A fused submission has no host fence until finish or Drop. Keep all source
@@ -210,6 +211,7 @@ impl Prepared {
             multipoles,
             grid_spacing,
             spline_order,
+            recip_quadrupoles,
         } = frame;
         let n = c_int::try_from(positions.len()).map_err(|_| size_error())?;
         // The device indexes one lane count per atom and thread in a 64-thread block.
@@ -234,7 +236,7 @@ impl Prepared {
         let (mesh, moduli) = mesh_data(
             cell, grid_spacing, spline_order, kappa,
             multipoles.iter().any(|f| f.has_mu),
-            multipoles.iter().any(|f| f.has_q),
+            recip_quadrupoles && multipoles.iter().any(|f| f.has_q),
             sys.q_formal.iter().any(|&q| q != 0.0),
         )?;
         let slater = options.kernel == CoulombKernel::Slater;

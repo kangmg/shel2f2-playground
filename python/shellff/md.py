@@ -100,11 +100,20 @@ class ShellffCudaMD:
     def __init__(self, atoms, timestep, *, fragment_ids=None, formal_charges=None,
                  electric_field=(0., 0., 0.), spme_grid_spacing=0.45, mixed=False,
                  xl_charge_tol=1e-3, xl_kappa=0.8, pcg_tol=1e-10,
-                 friction=0., temperature_K=None, seed=0, inner_steps=1, water_predictor=False):
+                 friction=0., temperature_K=None, seed=0, inner_steps=1, water_predictor=False,
+                 overlay=None, atom_solid_types=None, slab_axis=None,
+                 r_cut_ewald=None, r_cut_disp=None, spme_order=6, fast_reciprocal=False):
+        from ase.constraints import FixAtoms
         from . import ShellffEngine
 
-        if not atoms.pbc.all() or atoms.constraints:
-            raise ValueError("ShellffCudaMD requires unconstrained atoms with 3D PBC")
+        if not atoms.pbc.all():
+            raise ValueError("ShellffCudaMD requires 3D PBC")
+        fixed_mask = np.zeros(len(atoms), dtype=np.uint8)
+        for cons in atoms.constraints:
+            if isinstance(cons, FixAtoms):
+                fixed_mask[np.asarray(cons.index, dtype=np.int64)] = 1
+            else:
+                raise ValueError("ShellffCudaMD supports only FixAtoms constraints")
         if not 0 < timestep < np.inf or not 0 <= friction < np.inf:
             raise ValueError("a positive timestep and nonnegative friction are required")
         if friction and (temperature_K is None or not 0 <= temperature_K < np.inf):
@@ -120,19 +129,30 @@ class ShellffCudaMD:
             fragment_ids = atoms.arrays.get("fragment_id")
         if formal_charges is None:
             formal_charges = atoms.arrays.get("formal_q")
-        engine = ShellffEngine.from_atoms(
+        if atom_solid_types is None and "shellff_type" in atoms.arrays:
+            atom_solid_types = [
+                None if (x is None or str(x).strip() in ("", "_", "None")) else str(x)
+                for x in atoms.arrays["shellff_type"]
+            ]
+        engine = ShellffEngine(overlay=overlay).setup(
             atoms.numbers, atoms.positions, cell=atoms.cell.array,
             fragment_ids=fragment_ids, formal_charges=formal_charges,
+            atom_solid_types=atom_solid_types,
         )
         if not hasattr(engine.model, "_water_md"):
             raise RuntimeError("ShellffCudaMD requires a CUDA build with cuda-skip-miri")
         inner_dt = timestep / self.inner_steps
         decay = np.exp(-friction * inner_dt)
         noise = np.sqrt(-np.expm1(-2 * friction * inner_dt) * units.kB * (temperature_K or 0.))
+        vels = atoms.get_velocities().copy()
+        vels[fixed_mask != 0] = 0.0
         self._md = engine.model._water_md(
-            atoms.positions, atoms.get_velocities(), atoms.get_masses(), atoms.cell.array,
+            atoms.positions, vels, atoms.get_masses(), atoms.cell.array,
             timestep, electric_field, mixed, spme_grid_spacing, pcg_tol, xl_charge_tol,
             xl_kappa, decay, noise, index(seed), self.inner_steps, water_predictor,
+            fixed=fixed_mask.tolist(), slab_axis=slab_axis,
+            r_cut_ewald=r_cut_ewald, r_cut_disp=r_cut_disp,
+            spme_order=index(spme_order), fast_reciprocal=bool(fast_reciprocal),
         )
         self._template = atoms.copy()
         self.nsteps = 0

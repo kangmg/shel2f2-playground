@@ -549,6 +549,11 @@ impl PyShellffModel {
     }
 
     #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+    #[pyo3(signature = (
+        pos, velocities, masses, cell, dt, field, mixed, spacing, pcg_tol, tolerance, xl,
+        decay, noise, seed, inner_steps, water_predictor,
+        *, fixed=None, slab_axis=None, r_cut_ewald=None, r_cut_disp=None, spme_order=6, fast_reciprocal=false
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn _water_md(
         &self, py: Python<'_>, pos: PyArrayLike2<'_, f64, AllowTypeChange>,
@@ -556,18 +561,27 @@ impl PyShellffModel {
         cell: &Bound<'_, PyAny>, dt: f64, field: [f64; 3], mixed: bool,
         spacing: f64, pcg_tol: f64, tolerance: f64, xl: f64,
         decay: f64, noise: f64, seed: u64, inner_steps: i32, water_predictor: bool,
+        fixed: Option<Vec<u8>>, slab_axis: Option<&Bound<'_, PyAny>>,
+        r_cut_ewald: Option<f64>, r_cut_disp: Option<f64>, spme_order: usize, fast_reciprocal: bool,
     ) -> PyResult<PyWaterMd> {
         use crate::shellff::water_md::{Runner, Settings};
         let pos = points(&pos, Some(self.z.len()), "positions")?;
         let vel = points(&velocities, Some(self.z.len()), "velocities")?;
         let cell = parse_cell(Some(cell))?.ok_or_else(|| verr("CUDA water MD requires a cell"))?;
-        let pbc = parse_pbc_options(None, None, None, Some("spme"), Some(spacing), Some(6), None)?;
+        let slab_ax = parse_slab_axis(slab_axis)?;
+        let pbc = parse_pbc_options(
+            r_cut_ewald, r_cut_disp, None, Some("spme"), Some(spacing), Some(spme_order), slab_ax,
+        )?;
+        let fixed_mask = fixed.unwrap_or_else(|| vec![0u8; self.z.len()]);
         let backend = if mixed { PbcBackend::CudaMixed } else { PbcBackend::Cuda };
-        let settings = Settings { cell, pbc, backend, field, dt, tolerance, xl, decay, noise, seed, inner_steps, water_predictor };
+        let settings = Settings {
+            cell, pbc, backend, field, dt, tolerance, xl, decay, noise, seed,
+            inner_steps, water_predictor, fast_reciprocal,
+        };
         py.allow_threads(|| {
             let mut model = self.inner.as_ref().clone();
             model.options.pcg_tol = pcg_tol;
-            Runner::new(model, &self.z, pos, vel, masses, settings)
+            Runner::new(model, &self.z, pos, vel, masses, fixed_mask, settings)
         }).map(PyWaterMd).map_err(verr)
     }
 

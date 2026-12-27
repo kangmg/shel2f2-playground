@@ -335,6 +335,8 @@ pub struct ShellffPbcResult {
     pub stats: SolveStats,
     /// Optional periodic predictor diagnostics. The residual is for the returned state.
     pub prediction: Option<ChargePrediction>,
+    #[cfg_attr(not(feature = "cuda-skip-miri"), allow(dead_code))]
+    pub(crate) rhs_norm_sq: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2699,6 +2701,23 @@ pub fn eval_model_pbc_with_dynamics(
     field_v_per_ang: [f64; 3],
     dynamics: Option<ChargeDynamics>,
 ) -> Result<ShellffPbcResult, ShellffError> {
+    eval_model_pbc_full(
+        model, pos_ang, cell_ang, pbc_opts, shell_opts, backend, field_v_per_ang, dynamics, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_model_pbc_full(
+    model: &ShellffModel,
+    pos_ang: &[[f64; 3]],
+    cell_ang: &[[f64; 3]; 3],
+    pbc_opts: PbcOptions,
+    shell_opts: ShellOptions,
+    backend: PbcBackend,
+    field_v_per_ang: [f64; 3],
+    dynamics: Option<ChargeDynamics>,
+    recip_quadrupoles: bool,
+) -> Result<ShellffPbcResult, ShellffError> {
     let (residual_limit, xl) = match dynamics {
         None => (None, None),
         Some(ChargeDynamics::Predictor { tolerance }) => (Some(tolerance), None),
@@ -2831,6 +2850,7 @@ pub fn eval_model_pbc_with_dynamics(
                     multipoles: &frames,
                     grid_spacing,
                     spline_order,
+                    recip_quadrupoles,
                 }, _trial)?)
             }
             PbcRecipMethod::Spme { grid_spacing, spline_order } => {
@@ -3042,13 +3062,32 @@ pub fn eval_model_pbc_with_dynamics(
         Some(geometry)
     };
 
+    let recip_frames_buf: Vec<LocalAtomFrame> = if has_mp && !recip_quadrupoles {
+        frames
+            .iter()
+            .map(|f| {
+                let mut g = f.clone();
+                g.has_q = false;
+                g.q_tens = [[0.0; 3]; 3];
+                g
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let recip_frames: &[LocalAtomFrame] = if !recip_frames_buf.is_empty() {
+        &recip_frames_buf
+    } else {
+        &frames
+    };
+
     let (pairs, phi_core, e_core, phi_q, phi_mu_perm, mut field_mu_perm) = match &mut recip {
         Electrostatics::Cpu(table) => {
             let (pairs, core, energy, mut q, mut mu, mut field) = build_ewald_real_pairs(
                 sys, &p_box, &shifts, &cell, opts, kappa, pbc_opts.r_cut_ewald, need_thole, &frames,
             )?;
             if has_mp {
-                table.add_perm_multipoles(&frames, &mut q, &mut mu, &mut field);
+                table.add_perm_multipoles(recip_frames, &mut q, &mut mu, &mut field);
             }
             (pairs, core, energy, q, mu, field)
         }
@@ -3213,6 +3252,7 @@ pub fn eval_model_pbc_with_dynamics(
         }
         SlabDipole { n_hat, alpha, m0, g }
     });
+    let rhs_norm_sq: f64 = rhs.iter().map(|&v| v * v).sum();
 
     let max_it = if opts.tcg_steps > 0 {
         opts.tcg_steps
@@ -3648,7 +3688,7 @@ pub fn eval_model_pbc_with_dynamics(
         Electrostatics::Cpu(table) => table.add_grad_and_virial(
             &q,
             if need_thole { &mu_tot } else { &[] },
-            &frames,
+            recip_frames,
             has_mp,
             &mut grad,
             &mut g_mu_perm,
@@ -3911,6 +3951,7 @@ pub fn eval_model_pbc_with_dynamics(
         dipoles: mu_tot.iter().map(|m| m.map(|x| x * BOHR_TO_ANGSTROM)).collect(),
         terms: terms.scaled(HARTREE_TO_EV),
         prediction,
+        rhs_norm_sq,
         stats: SolveStats {
             dense: false,
             pcg_iterations: iterations,

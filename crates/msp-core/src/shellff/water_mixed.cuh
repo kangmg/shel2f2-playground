@@ -1,23 +1,24 @@
 #pragma once
 #include <type_traits>
-// Four ShellFF site types give just sixteen ordered radial curves. Tabulate
-// them from the loaded model in double precision, then interpolate in float.
+// Up to max_species ShellFF site types give n_species^2 ordered radial curves.
+// Tabulate them from the loaded model in double precision, then interpolate in float.
 // Keep the home molecule exact: its exclusions change the polarization tensor.
 namespace water_md {
 constexpr int samples_per_bohr = 64;
-constexpr int table_size = 22 * samples_per_bohr + 4;
+constexpr int max_species = 16;
 struct TableEntry {
     float4 coulomb, tensor;
     float4 penetration;
 };
 struct Examples {
-    int idx[4];
+    int idx[max_species];
 };
 
-__global__ void tabulate(Data d, Examples types, EwaldGeometry geo, Geometry disp, TableEntry* table) {
+__global__ void tabulate(Data d, Examples types, int n_species, int table_size, EwaldGeometry geo, Geometry disp,
+                         TableEntry* table) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= table_size) return;
-    const int i = types.idx[blockIdx.y / 4], j = types.idx[blockIdx.y % 4];
+    const int i = types.idx[blockIdx.y / n_species], j = types.idx[blockIdx.y % n_species];
     if (i < 0 || j < 0) return;
     const auto& a = d.sites[i];
     const auto& b = d.sites[j];
@@ -43,9 +44,12 @@ __global__ void tabulate(Data d, Examples types, EwaldGeometry geo, Geometry dis
 
 // Cache one contiguous interpolation stencil per radius for the outer
 // shell. The full table also contains charge and dipole coefficients.
-__global__ void dispersion_table(Examples types, const TableEntry* table, float4* out) {
+__global__ void dispersion_table(Examples types, int n_species, int table_size, const TableEntry* table,
+                                 float4* out) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
-    if (k < 1 || k + 2 >= table_size || types.idx[blockIdx.y / 4] < 0 || types.idx[blockIdx.y % 4] < 0) return;
+    if (k < 1 || k + 2 >= table_size || types.idx[blockIdx.y / n_species] < 0 ||
+        types.idx[blockIdx.y % n_species] < 0)
+        return;
     const int idx = blockIdx.y * table_size + k;
     out[idx] = make_float4(table[idx - 1].tensor.w, table[idx].tensor.w, table[idx + 1].tensor.w,
                            table[idx + 2].tensor.w);
@@ -164,7 +168,7 @@ __global__ void packed_neighbors(Data d, Config c) {
             j < c.n && d.positions[j].fragment != fragment && inside(d, c, i, j, r2, c.rd + buffer_skin);
         const bool polar = pair && inside(d, c, i, j, r2, c.rc + buffer_skin);
         const bool transfer =
-            donor && pair && (b.w == 1 || b.w == 3) && inside(d, c, i, j, r2, c.r_off + buffer_skin);
+            donor && pair && d.sites[j].kind == -1 && inside(d, c, i, j, r2, c.r_off + buffer_skin);
         const unsigned near_mask = __ballot_sync(0xffffffff, polar);
         const unsigned far_mask = __ballot_sync(0xffffffff, pair && !polar);
         const unsigned ct_mask = __ballot_sync(0xffffffff, transfer);
@@ -255,7 +259,7 @@ __device__ inline void full_pair(Accumulator<Partial>& sum, Data d, Config c, in
     }
     const double x = sqrt(r2) * samples_per_bohr;
     const int k = int(x);
-    const auto* tab = table + (4 * d.positions[i].species + d.positions[j].species) * table_size + k;
+    const auto* tab = table + (c.n_species * d.positions[i].species + d.positions[j].species) * c.table_size + k;
     accumulate(sum, d, i, j, {float(delta.x), float(delta.y), float(delta.z)}, r2 < c.rc * c.rc, tab,
                weights(float(x - k)));
 }
@@ -277,7 +281,7 @@ __global__ void outer_forces(Data d, Config c, const float4* table) {
         if (!inside(d, c, i, j, r2, c.rd)) continue;
         const float x = sqrtf(r2) * samples_per_bohr;
         const int k = int(x);
-        const float4 p = table[(4 * a.w + b.w) * table_size + k];
+        const float4 p = table[(c.n_species * a.w + b.w) * c.table_size + k];
         const float f = cubic(p.x, p.y, p.z, p.w, weights(x - k));
         sum = sum + V{v.x * f, v.y * f, v.z * f};
     }
@@ -303,7 +307,7 @@ template <bool Multiple> __global__ void directed(Data d, Config c, const TableE
             }
             const float x = sqrtf(r2) * samples_per_bohr;
             const int bin = int(x);
-            const auto* tab = table + (4 * a.w + b.w) * table_size + bin;
+            const auto* tab = table + (c.n_species * a.w + b.w) * c.table_size + bin;
             accumulate(sum, d, i, j, delta, inside(d, c, i, j, r2, c.rc), tab, weights(x - bin));
         } else {
             const V v = between(d, c, i, j);

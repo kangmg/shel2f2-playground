@@ -264,3 +264,135 @@ def test_local_water_predictor_against_same_frame_pcg(mixed):
         assert f["force_evaluations"] == f["step"] + 1
         assert np.max(abs(f["charges"] - a.get_charges())) < 8e-4
         assert np.mean((f["forces"] - a.get_forces())**2)**0.5 < 4e-3
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_solid_overlay_slab_fixatoms_parity(tmp_path, mixed):
+    """GPU solid overlay + Yeh-Berkowitz slab_axis + FixAtoms matches exact CPU PCG."""
+    import json
+    from ase.constraints import FixAtoms
+
+    # Self-contained equilibrium ionic + SW3 MgO overlay in tmp_path (exercises replace_base=True & sw3)
+    ov = {
+        "format": "shellff-solid-overlay",
+        "format_version": 1,
+        "name": "mgo_test_overlay",
+        "solid_types": {
+            "Mg_s": {"z": 12, "q_formal": 1.15, "ct_class": 1, "bond_free": True, "slater_a": 1.35, "eta_extra": 0.2, "alpha": 0.48, "rep_k": 0.4, "c6": 4.0, "sqrt_q": 1.0, "ct_c": 0.05, "chi": -0.3},
+            "O_s": {"z": 8, "q_formal": -1.15, "ct_class": -1, "bond_free": True, "slater_a": 0.9, "eta_extra": 0.18, "alpha": 3.5, "rep_k": 0.6, "c6": 8.0, "sqrt_q": 1.5, "ct_c": 0.05, "chi": 0.3},
+        },
+        "element_map": {},
+        "pair_overrides": [
+            {"types": ["Mg_s", "O_s"], "a_ev": 1530.5, "rho_ang": 0.2742, "c6_ev_a6": 166.35, "r0_damp_ang": 1.7, "r_on_ang": 5.0, "r_cut_ang": 6.5, "replace_base": True},
+            {"types": ["Mg_s", "Mg_s"], "a_ev": 873.3, "rho_ang": 0.3165, "c6_ev_a6": 11.92, "r0_damp_ang": 1.7, "r_on_ang": 5.0, "r_cut_ang": 6.5, "replace_base": True},
+            {"types": ["O_s", "O_s"], "a_ev": 250.0, "rho_ang": 0.4734, "c6_ev_a6": 33.01, "r0_damp_ang": 1.7, "r_on_ang": 5.0, "r_cut_ang": 6.5, "replace_base": True},
+        ],
+        "three_body": [
+            {"center": "Mg_s", "nbr1": "O_s", "nbr2": "O_s", "lambda_ev": 0.5, "cos0": 0.0, "ang_coeffs_ev": [-0.2, 0.1], "gamma1_ang": 1.1, "rcut1_ang": 3.2, "gamma2_ang": 1.1, "rcut2_ang": 3.2},
+        ],
+    }
+    ov_path = tmp_path / "mgo_test_overlay.json"
+    ov_path.write_text(json.dumps(ov))
+
+    # Build 4x4x2 MgO(100) slab + 4 H2O in orthorhombic cell with Lx,Ly,Lz > 2*(rcut+skin)
+    a_lat = 4.21
+    nx, ny = 4, 4
+    z_n, pos, st = [], [], []
+    for L in range(2):
+        zz = 2.0 + L * 0.5 * a_lat
+        sh = 0.5 * a_lat if L % 2 else 0.0
+        for ix in range(nx):
+            for iy in range(ny):
+                for x, y in [(sh, 0.0), (0.5 * a_lat - sh, 0.5 * a_lat)]:
+                    z_n.append(12); pos.append([ix * a_lat + x % a_lat, iy * a_lat + y % a_lat, zz]); st.append("Mg_s")
+                for x, y in [(0.5 * a_lat - sh, 0.0), (sh, 0.5 * a_lat)]:
+                    z_n.append(8); pos.append([ix * a_lat + x % a_lat, iy * a_lat + y % a_lat, zz]); st.append("O_s")
+    n_solid = len(z_n)
+    for ix in range(2):
+        for iy in range(2):
+            cx, cy, cz = (ix + 0.5) * a_lat * 2, (iy + 0.5) * a_lat * 2, 7.2
+            z_n += [8, 1, 1]
+            pos += [[cx, cy, cz], [cx + 0.76, cy, cz + 0.59], [cx - 0.76, cy, cz + 0.59]]
+            st += ["_", "_", "_"]
+    atoms = Atoms(numbers=z_n, positions=pos, cell=np.diag([nx * a_lat, ny * a_lat, 19.0]), pbc=True)
+    atoms.arrays["shellff_type"] = np.array(st, dtype="U8")
+    fixed = [i for i in range(n_solid) if atoms.positions[i, 2] < 2.5]
+    atoms.set_constraint(FixAtoms(indices=fixed))
+    rng = np.random.default_rng(17)
+    vel = rng.normal(0.0, 0.015, (len(atoms), 3))
+    vel[fixed] = 0.0
+    atoms.set_velocities(vel)
+    p0_fixed = atoms.positions[fixed].copy()
+
+    inner = 2 if mixed else 1
+    dt = (0.50 if mixed else 0.25) * units.fs
+    sim = ShellffCudaMD(
+        atoms, dt, inner_steps=inner, water_predictor=mixed, mixed=mixed,
+        overlay=str(ov_path), slab_axis="z", electric_field=(0.0, 0.0, 0.20),
+        spme_grid_spacing=0.65, spme_order=6, r_cut_ewald=6.35, r_cut_disp=7.50,
+        pcg_tol=1e-10, xl_charge_tol=1e-3, xl_kappa=0.8,
+    )
+    r0 = sim.run(4)
+    r1 = sim.run(24)
+    assert r1["fallbacks"] == 0 and r1["max_residual"] <= 1e-3
+    assert float(np.abs(r1["positions"][fixed] - p0_fixed).max()) == 0.0
+
+    ref_calc = ShellffCalculator(
+        overlay=str(ov_path), pbc_method="spme", spme_grid_spacing=0.65, spme_order=6,
+        r_cut_ewald=6.35, r_cut_disp=7.50, slab_axis="z",
+        electric_field=(0.0, 0.0, 0.20), pcg_tol=1e-10,
+    )
+    masses = atoms.get_masses()
+    a0 = atoms.copy(); a0.set_positions(r0["positions"]); a0.calc = ref_calc
+    e0 = a0.get_potential_energy() + 0.5 * float(np.sum(masses[:, None] * r0["velocities"] ** 2))
+    a1 = atoms.copy(); a1.set_positions(r1["positions"]); a1.calc = ref_calc
+    f_ref = a1.get_forces(apply_constraint=False); q_ref = a1.get_charges()
+    e1 = a1.get_potential_energy() + 0.5 * float(np.sum(masses[:, None] * r1["velocities"] ** 2))
+    assert float(np.sqrt(np.mean((r1["forces"] - f_ref) ** 2))) < 6e-4
+    assert float(np.max(np.abs(r1["charges"] - q_ref))) < 5e-4
+    assert abs((e1 - e0) * 1000.0 / len(atoms)) < 0.25
+
+
+def test_spme_order4_custom_cutoffs_and_odd_n():
+    """Order-4 SPME with half-warp gather on odd atom count (3 H2O = 9 atoms) and rd <= rc outer-skip."""
+    a = molecule("H2O", cell=[20.0] * 3, pbc=True)
+    a.translate([1.0, 1.0, 1.0])
+    for shift in ([0.2, 2.9, -0.3], [3.1, 0.4, 2.2]):
+        m = molecule("H2O")
+        m.translate([1.0 + shift[0], 1.0 + shift[1], 1.0 + shift[2]])
+        a += m
+    a.wrap()
+    a.new_array("fragment_id", np.array([0, 0, 0, 1, 1, 1, 2, 2, 2]))
+    a.new_array("formal_q", np.zeros(9))
+    a.set_velocities(np.random.default_rng(13).normal(0, 0.05, (9, 3)))
+    sim = ShellffCudaMD(
+        a, 2 * DT, inner_steps=2, water_predictor=True, mixed=True,
+        electric_field=FIELD, spme_grid_spacing=0.65, spme_order=4,
+        r_cut_ewald=6.35, r_cut_disp=6.35,
+    )
+    r = sim.run(12)
+    assert r["fallbacks"] == 0 and r["max_residual"] <= 1e-3
+    assert abs(r["charges"].sum()) < 1e-12
+    assert np.all(np.isfinite(r["forces"]))
+    a.positions = r["positions"]
+    a.calc = ShellffCalculator(
+        fragment_ids=a.arrays["fragment_id"], formal_charges=a.arrays["formal_q"],
+        pbc_method="spme", pbc_backend="cuda", spme_grid_spacing=0.65, spme_order=4,
+        r_cut_ewald=6.35, r_cut_disp=6.35, pcg_tol=1e-10, electric_field=FIELD,
+    )
+    assert np.max(np.abs(r["charges"] - a.get_charges())) < 1e-3
+    assert float(np.sqrt(np.mean((r["forces"] - a.get_forces()) ** 2))) < 8e-3
+
+
+def test_fast_reciprocal_single_grid():
+    """1-grid dipole SPME (fast_reciprocal=True) runs with zero fallbacks and finite dynamics."""
+    a = solution(22.0)
+    sim = ShellffCudaMD(
+        a, 2 * DT, inner_steps=2, water_predictor=True, mixed=True,
+        electric_field=FIELD, spme_grid_spacing=0.65, spme_order=4,
+        r_cut_ewald=6.35, r_cut_disp=8.47, fast_reciprocal=True,
+    )
+    r = sim.run(20)
+    assert r["fallbacks"] == 0 and r["max_residual"] <= 1e-3
+    assert abs(r["charges"].sum()) < 1e-12
+    assert np.all(np.isfinite(r["forces"]))

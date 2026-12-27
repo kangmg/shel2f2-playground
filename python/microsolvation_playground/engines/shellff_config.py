@@ -455,9 +455,17 @@ class ShellffConfig:
         m = normalize_mode(mode)
         dev = canonical_device(device)
         on_cuda = dev.startswith("cuda") or (dev == "auto" and cuda_is_available())
+        resolved_dev = ("cuda:0" if on_cuda else "cpu") if dev == "auto" else dev
         if target in ("calculator", "engine"):
             base = calculator_preset(m, on_cuda=on_cuda)
-            merged = {**base, "device": dev, "mode": m}
+            if m == "accurate" and not on_cuda and normalize_pbc_method(overrides.get("pbc_method")) == "spme":
+                base = {
+                    **base,
+                    "ewald_tol": 1e-8,
+                    "r_cut_ewald": _RC_16_BOHR,
+                    "r_cut_disp": _RC_22_BOHR,
+                }
+            merged = {**base, "device": resolved_dev, "mode": m}
             for k, v in overrides.items():
                 if v is not None:
                     merged[k] = v
@@ -466,12 +474,15 @@ class ShellffConfig:
             return cls(**merged)
         if target == "md":
             base = md_preset(m, system_kind=system_kind, use_cuda_md=on_cuda, on_cuda=on_cuda, can_respa=True)
-            merged = {**base, "device": dev, "mode": m}
+            merged = {**base, "device": resolved_dev, "mode": m}
             for k, v in overrides.items():
                 if v is not None:
                     merged[k] = v
             if merged.get("hmr_mass") is False:
                 merged["hmr_mass"] = None
+            if merged.get("inner_steps") == 1 and merged.get("water_predictor") is True:
+                if overrides.get("water_predictor") is not True:
+                    merged["water_predictor"] = False
             return cls(**merged)
         raise ValueError(f"target must be 'calculator', 'engine', or 'md', got {target!r}")
 
@@ -1135,10 +1146,10 @@ def is_hmr_safe(z: np.ndarray, masses: np.ndarray, frag: np.ndarray, target_h: f
             continue
         if not heavies:
             return False  # e.g. H2 molecule
-        # Conservative bound: heaviest atom or lightest heavy atom with all H in small fragment
+        # Conservative bound: ensure light heavy atoms (e.g. Li/Be/B) keep > 1.5 amu under HMR
         min_heavy_mass = min(float(m_arr[i]) for i in heavies)
-        # If there is a light heavy atom like Li/Be/B (mass < 11.5), avoid automatic preset HMR
-        if min_heavy_mass < 11.5:
+        min_allowed = max(11.5, 4.0 * max(float(target_h) - 1.0, 0.0) + 1.5)
+        if min_heavy_mass < min_allowed:
             return False
     return True
 

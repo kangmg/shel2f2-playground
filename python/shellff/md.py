@@ -392,11 +392,22 @@ class ShellffMD:
         validated_explicit = ShellffConfig(device=req_device, mode=req_mode, **explicit)
         explicit_norm: dict[str, object] = {k: getattr(validated_explicit, k) for k in explicit}
 
-        # Validate atoms periodicity, masses, constraints
+        # Validate atoms count, periodicity, masses, constraints
+        if len(atoms) == 0:
+            raise ValueError("ShellffMD requires at least one atom")
         pbc = np.asarray(atoms.get_pbc(), dtype=bool)
         if pbc.any() and not pbc.all():
             raise ValueError("ShellffMD requires either 3D PBC (all True) or 0D (all False) pbc")
         is_pbc = bool(pbc.all())
+        if not is_pbc:
+            pbc_only = [
+                k for k in ("slab_axis", "electric_field", "xl_charge_tol", "xl_kappa")
+                if explicit_norm.get(k) is not None
+            ]
+            if pbc_only:
+                raise ValueError(
+                    f"{', '.join(pbc_only)} require 3D periodic boundary conditions (atoms.pbc = True)"
+                )
         masses = np.asarray(atoms.get_masses(), dtype=np.float64)
         if not np.all(np.isfinite(masses) & (masses > 0.0)):
             raise ValueError("masses must be finite and positive")
@@ -562,6 +573,10 @@ class ShellffMD:
                 raise ValueError("water_predictor=True requires inner_steps > 1")
             merged["water_predictor"] = False
 
+        # Validate xl_kappa requires xl_charge_tol
+        if merged.get("xl_kappa") is not None and merged.get("xl_charge_tol") is None:
+            raise ValueError("xl_kappa requires xl_charge_tol")
+
         # Validate precision on CPU
         if not on_cuda and merged.get("precision") == "mixed":
             raise ValueError(
@@ -589,8 +604,7 @@ class ShellffMD:
         self.dt = float(resolved_cfg.timestep)
         self._inner_steps = int(resolved_cfg.inner_steps or 1)
         self.nsteps = 0
-        self._observers: list[tuple] = []
-        self._obs_step0_done = False
+        self._observers: list[list] = []
 
         # Build execution engine
         self._md = None
@@ -732,11 +746,16 @@ class ShellffMD:
         iv = index(interval)
         if iv < 1:
             raise ValueError("observer interval must be >= 1")
-        self._observers.append((func, iv, args, kwargs))
+        self._observers.append([func, iv, args, kwargs, False])
 
     def _call_observers(self, step: int) -> None:
-        for func, iv, args, kwargs in self._observers:
-            if step % iv == 0:
+        for entry in self._observers:
+            func, iv, args, kwargs, step0_done = entry
+            if step == 0:
+                if not step0_done:
+                    entry[4] = True
+                    func(*args, **kwargs)
+            elif step % iv == 0:
                 func(*args, **kwargs)
 
     def _read_cuda_frame(self, steps: int) -> dict:
@@ -793,8 +812,7 @@ class ShellffMD:
         if steps < 0:
             raise ValueError("steps must be nonnegative")
 
-        if self._observers and self.nsteps == 0 and not self._obs_step0_done:
-            self._obs_step0_done = True
+        if self._observers and self.nsteps == 0:
             self._call_observers(0)
 
         if self._md is not None:
@@ -806,7 +824,7 @@ class ShellffMD:
             frame = None
             while remaining > 0:
                 # Batch up to the next step where any observer fires
-                next_delta = min(iv - (self.nsteps % iv) for _, iv, _, _ in self._observers)
+                next_delta = min(iv - (self.nsteps % iv) for _, iv, _, _, _ in self._observers)
                 chunk = min(remaining, next_delta)
                 frame = self._read_cuda_frame(chunk)
                 remaining -= chunk

@@ -562,3 +562,114 @@ def test_from_xyz_and_solid_slab_md():
         assert md_slab.config.slab_axis == 2
         assert md_slab.run(2)["step"] == 2
 
+
+# ---------------------------------------------------------------------------
+# 9. Edge-case & regression tests
+# ---------------------------------------------------------------------------
+
+def test_explicit_charge_overrides_atoms_info_and_detects_metadata_mutation():
+    atoms = molecule("H2O", cell=[10.0, 10.0, 10.0], pbc=True)
+    atoms.translate([3.0, 3.0, 3.0])
+    atoms.append(Atom("Na", (6.0, 3.0, 3.0)))
+    atoms.info["charge"] = 0
+
+    # Explicit charge=+1 overrides atoms.info["charge"]=0 on both Calculator and CPU MD
+    atoms.calc = ShellffCalculator(charge=+1, device="cpu", mode="accurate")
+    assert abs(float(atoms.get_charges().sum()) - 1.0) < 1e-10
+
+    md_cpu = ShellffMD(atoms, charge=+1, device="cpu", mode="accurate")
+    assert abs(float(md_cpu.run(1)["charges"].sum()) - 1.0) < 1e-10
+
+    # Dynamic in-place mutation of formal_q and atoms.info["charge"] without moving positions
+    mut = molecule("H2O", cell=[10.0, 10.0, 10.0], pbc=True)
+    mut.translate([3.0, 3.0, 3.0])
+    mut.append(Atom("Fe", (6.0, 3.0, 3.0)))
+    mut.new_array("fragment_id", np.array([0, 0, 0, 1], dtype=np.int64))
+    mut.new_array("formal_q", np.array([0.0, 0.0, 0.0, 2.0], dtype=np.float64))
+    mut.info["charge"] = 2
+    mut.calc = ShellffCalculator(device="cpu", mode="accurate")
+    e1 = mut.get_potential_energy()
+    assert abs(float(mut.get_charges().sum()) - 2.0) < 1e-10
+
+    mut.arrays["formal_q"][:] = [0.0, 0.0, 0.0, 3.0]
+    mut.info["charge"] = 3
+    e2 = mut.get_potential_energy()
+    assert abs(float(mut.get_charges().sum()) - 3.0) < 1e-10
+    assert e1 != e2
+
+
+def test_md_0d_pbc_only_validation_empty_atoms_and_from_mode_overrides():
+    mol = molecule("H2O")
+    # ShellffCalculator(..., atoms=mol) eagerly resolves 0D device="auto" -> "cpu"
+    calc_0d = ShellffCalculator(mode="accurate", atoms=mol)
+    assert calc_0d.resolved_device == "cpu"
+
+    # ShellffMD eagerly rejects PBC-only knobs on 0D systems
+    with pytest.raises(ValueError, match="slab_axis"):
+        ShellffMD(mol, slab_axis="z")
+    with pytest.raises(ValueError, match="electric_field"):
+        ShellffMD(mol, electric_field=(0.1, 0.0, 0.0))
+    with pytest.raises(ValueError, match="xl_charge_tol"):
+        ShellffMD(mol, xl_charge_tol=1e-3)
+
+    # ShellffMD rejects xl_kappa without xl_charge_tol on CPU
+    with pytest.raises(ValueError, match="xl_kappa"):
+        ShellffMD(_water_box(2), device="cpu", xl_kappa=0.8)
+
+    # Empty Atoms rejected consistently
+    with pytest.raises(ValueError, match="at least one atom"):
+        ShellffMD(Atoms(), device="cpu")
+    with pytest.raises(ValueError, match="at least one atom"):
+        ShellffMD(Atoms(cell=[12.0, 12.0, 12.0], pbc=True), device="auto")
+
+    # 1-atom periodic system works cleanly
+    ar = Atoms("Ar", positions=[[5.0, 5.0, 5.0]], cell=[12.0, 12.0, 12.0], pbc=True)
+    md_ar = ShellffMD(ar, device="auto", mode="default")
+    assert md_ar.system_kind == "pure_solid"
+    assert md_ar.run(2)["step"] == 2
+
+    # ShellffConfig.from_mode clears preset water_predictor on inner_steps=1 & resolves device="auto"
+    c_i1 = ShellffConfig.from_mode("fast", target="md", system_kind="water", inner_steps=1)
+    assert c_i1.inner_steps == 1 and c_i1.water_predictor is False
+    assert c_i1.device in ("cpu", "cuda:0")
+    c_auto = ShellffConfig.from_mode("default", target="calculator", device="auto")
+    assert c_auto.device == ("cuda:0" if cuda_is_available() else "cpu")
+
+
+def test_observers_coprime_intervals_and_late_step0_attachment():
+    box = _water_box(3) if HAS_CUDA else _water_box(2)
+    dev = "cuda:0" if HAS_CUDA else "cpu"
+    md = ShellffMD(box, device=dev, mode="default")
+    s3, s5 = [], []
+    md.attach(lambda: s3.append(md.nsteps), interval=3)
+    md.run(0)
+    md.attach(lambda: s5.append(md.nsteps), interval=5)
+    md.run(15)
+    assert s3 == [0, 3, 6, 9, 12, 15]
+    assert s5 == [0, 5, 10, 15]
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="needs a CUDA build and GPU")
+def test_light_heavy_atoms_bh3_hmr_safety_in_turbo_mode():
+    r = 1.19
+    bh3_pos = [
+        [0.0, 0.0, 0.0],
+        [r, 0.0, 0.0],
+        [-0.5 * r, 0.8660254 * r, 0.0],
+        [-0.5 * r, -0.8660254 * r, 0.0],
+    ]
+    box = Atoms(cell=[11.0, 11.0, 11.0], pbc=True)
+    for ix in range(2):
+        for iy in range(2):
+            for iz in range(2):
+                m = Atoms("BH3", positions=bh3_pos)
+                m.translate([(ix + 0.5) * 5.5, (iy + 0.5) * 5.5, (iz + 0.5) * 5.5])
+                box += m
+    md = ShellffMD(box, device="cuda:0", mode="turbo")
+    assert md.system_kind == "organic"
+    assert md.config.hmr_mass is None
+    assert md.config.constrain_xh is True
+    snap = md.run(3)
+    assert snap["step"] == 3 and np.all(np.isfinite(snap["forces"]))
+
+

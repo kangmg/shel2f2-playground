@@ -656,7 +656,14 @@ class ShellffCalculator(_ASECalculator):
             overrides=overrides,
             owner="ShellffCalculator()",
         )
-        cfg, resolved_dev, backend, eval_kwargs = self._config_spec.resolve(is_pbc=None)
+        init_atoms = ase_keys.get("atoms")
+        init_is_pbc = None
+        if init_atoms is not None:
+            pbc_a = np.asarray(init_atoms.get_pbc(), dtype=bool)
+            if pbc_a.any() and not pbc_a.all():
+                raise ValueError("ShellFF PBC requires either all-True (3D) or all-False (0D) pbc")
+            init_is_pbc = bool(pbc_a.all())
+        cfg, resolved_dev, backend, eval_kwargs = self._config_spec.resolve(is_pbc=init_is_pbc)
         self._config: ShellffConfig = cfg
         self._resolved_device: str = resolved_dev
         self._backend: str = backend
@@ -695,6 +702,45 @@ class ShellffCalculator(_ASECalculator):
         if self._config.xl_charge_tol is not None or self._eval_kwargs.get("xl_charge_tol") is not None:
             self.results.clear()
 
+    def _resolve_atoms_metadata(self, atoms, is_pbc: bool):
+        z = np.asarray(atoms.get_atomic_numbers(), dtype=np.int64)
+        frag = self._fragment_ids
+        if frag is None and "fragment_id" in atoms.arrays:
+            frag = atoms.arrays["fragment_id"]
+        fc = self._formal_charges
+        if fc is None and "formal_q" in atoms.arrays:
+            fc = atoms.arrays["formal_q"]
+        if self._charge_explicit:
+            q = self._charge
+        elif "charge" in atoms.info:
+            q = int(atoms.info["charge"])
+        elif fc is not None:
+            q = int(round(float(np.asarray(fc, dtype=np.float64).sum())))
+        else:
+            q = 0
+
+        ast = self._atom_solid_types
+        if ast is None and "shellff_type" in atoms.arrays:
+            ast = [
+                None if (x is None or str(x).strip() in ("", "_", "None")) else str(x)
+                for x in atoms.arrays["shellff_type"]
+            ]
+
+        frag_sig = None if frag is None else np.asarray(frag, dtype=np.int64).tobytes()
+        fc_sig = None if fc is None else np.asarray(fc, dtype=np.float64).tobytes()
+        sig = (z.tobytes(), q, is_pbc, tuple(ast) if ast is not None else None, frag_sig, fc_sig)
+        return z, q, frag, fc, ast, sig
+
+    def check_state(self, atoms, tol=1e-15):
+        changes = super().check_state(atoms, tol=tol)
+        if not changes and self._sig is not None and atoms is not None:
+            pbc = np.asarray(atoms.get_pbc(), dtype=bool)
+            if not (pbc.any() and not pbc.all()):
+                _, _, _, _, _, sig = self._resolve_atoms_metadata(atoms, bool(pbc.all()))
+                if sig != self._sig:
+                    changes.append("shellff_metadata")
+        return changes
+
     def calculate(self, atoms=None, properties=("energy",), system_changes=_ase_all_changes):
         import weakref
 
@@ -704,7 +750,6 @@ class ShellffCalculator(_ASECalculator):
             and self._atoms_ref() is atoms
         )
         super().calculate(atoms, properties, system_changes)
-        z = np.asarray(self.atoms.get_atomic_numbers(), dtype=np.int64)
         pos = np.asarray(self.atoms.get_positions(), dtype=np.float64)
         pbc = np.asarray(self.atoms.get_pbc(), dtype=bool)
         if pbc.any() and not pbc.all():
@@ -718,31 +763,7 @@ class ShellffCalculator(_ASECalculator):
         self._backend = backend
         self._eval_kwargs = msp_kwargs
 
-        frag = self._fragment_ids
-        if frag is None and "fragment_id" in self.atoms.arrays:
-            frag = self.atoms.arrays["fragment_id"]
-        fc = self._formal_charges
-        if fc is None and "formal_q" in self.atoms.arrays:
-            fc = self.atoms.arrays["formal_q"]
-        if "charge" in self.atoms.info:
-            q = int(self.atoms.info["charge"])
-        elif self._charge_explicit:
-            q = self._charge
-        elif fc is not None:
-            q = int(round(float(np.asarray(fc, dtype=np.float64).sum())))
-        else:
-            q = 0
-
-        ast = self._atom_solid_types
-        if ast is None and "shellff_type" in self.atoms.arrays:
-            ast = [
-                None if (x is None or str(x).strip() in ("", "_", "None")) else str(x)
-                for x in self.atoms.arrays["shellff_type"]
-            ]
-
-        frag_sig = None if frag is None else np.asarray(frag, dtype=np.int64).tobytes()
-        fc_sig = None if fc is None else np.asarray(fc, dtype=np.float64).tobytes()
-        sig = (z.tobytes(), q, is_pbc, tuple(ast) if ast is not None else None, frag_sig, fc_sig)
+        z, q, frag, fc, ast, sig = self._resolve_atoms_metadata(self.atoms, is_pbc)
         if (
             self._engine is None
             or self._sig != sig

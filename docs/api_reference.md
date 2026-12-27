@@ -161,7 +161,7 @@ All detailed parameters default to `None` (= inherit from `mode` preset).
 
 | Parameter | Type | Default | Description | Applies To |
 |---|---|---|---|---|
-| `charge` | `int \| None` | `None` | Total integer charge. Precedence: explicit `charge` > `atoms.info["charge"]` > `round(sum(formal_charges))` > `0`. (On `ShellffCalculator`, `atoms.info["charge"]` takes precedence if present, matching ASE convention.) | Calc, MD, Engine (`setup`) |
+| `charge` | `int \| None` | `None` | Total integer charge. Precedence: explicit `charge` > `atoms.info["charge"]` > `round(sum(formal_charges))` > `0`. | Calc, MD, Engine (`setup`) |
 | `fragment_ids` | `array-like[int] \| None` | `None` | Per-atom non-negative fragment IDs. Falls back to `atoms.arrays["fragment_id"]`, else automatic covalent perception (`msp_core.detect_fragments`). | Calc, MD, Engine (`setup`) |
 | `formal_charges` | `array-like[float] \| None` | `None` | Per-atom formal charges (e). Falls back to `atoms.arrays["formal_q"]`, else automatic assignment (`msp_core.formal_charges`). | Calc, MD, Engine (`setup`) |
 | `overlay` | `dict \| str \| Path \| None` | `None` | Solid/interface overlay JSON spec (`shellff-solid-overlay-1` dict, JSON text, or file path). | Calc, MD, Engine |
@@ -232,8 +232,8 @@ Both `ShellffCalculator` and `ShellffMD` symmetrically recognize the following A
 
 Immutable frozen dataclass holding all ShellFF settings.
 
-- `ShellffConfig(device="auto", mode="default", **overrides)` — validates all fields eagerly.
-- `ShellffConfig.from_mode(mode="default", *, device="auto", target="calculator", system_kind="water", **overrides)` — returns a fully resolved `ShellffConfig` for inspection or reuse.
+- `ShellffConfig(device="auto", mode="default", **overrides)` — validates all fields eagerly; fields left as `None` remain portable across 0D/3D and CPU/CUDA until resolved by a calculator, engine, or MD runner.
+- `ShellffConfig.from_mode(mode="default", *, device="auto", target="calculator", system_kind="water", **overrides)` — returns a concretely resolved `ShellffConfig` (resolving `device="auto"` to `"cuda:0"` or `"cpu"`) for inspection or device-pinned reuse.
 - `cfg.to_dict() -> dict` — plain dictionary of all fields.
 - `cfg.replace(**overrides) -> ShellffConfig` — returns a validated copy with selected fields replaced.
 
@@ -296,12 +296,14 @@ from shellff import ShellffCalculator, ShellffEngine
 # 0D molecule: device="auto" automatically selects CPU
 mol = molecule("H2O")
 mol.calc = ShellffCalculator(mode="accurate")
-print(mol.calc.resolved_device, mol.get_potential_energy())
+e_mol = mol.get_potential_energy()
+print(mol.calc.resolved_device, e_mol)
 
 # 3D PBC: device="auto" uses cuda:0 if available, else cpu
 box = molecule("H2O", cell=[3.1, 3.1, 3.1], pbc=True).repeat((4, 4, 4))
 box.calc = ShellffCalculator(mode="default")  # or mode="fast" / "turbo"
-print(box.calc.resolved_device, box.calc.backend, box.get_potential_energy())
+e_box = box.get_potential_energy()
+print(box.calc.resolved_device, box.calc.backend, e_box)
 
 # Native Rust L-BFGS optimization on GPU 0 (or CPU if no GPU)
 eng = ShellffEngine.from_atoms(box.numbers, box.positions, cell=box.cell.array, mode="default")

@@ -38,7 +38,7 @@ def test_cuda_forces_and_stress_match_cpu_across_periodic_images(
     atoms.wrap()
 
     options = dict(pbc_method="spme", spme_order=order, tcg_steps=tcg_steps)
-    atoms.calc = ShellffCalculator(**options)
+    atoms.calc = ShellffCalculator(device="cpu", **options)
     expected = atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress(), atoms.get_charges()
 
     atoms.calc = ShellffCalculator(pbc_backend=backend, **options)
@@ -93,7 +93,7 @@ def test_cuda_mixed_bulk_stress_has_no_systematic_width_bias() -> None:
     atoms.cell[2, 1] = -0.15
     atoms.positions += np.random.default_rng(42).normal(0, 0.024, (len(atoms), 3))
     options = dict(pbc_method="spme", spme_grid_spacing=0.65, pcg_tol=1e-9)
-    atoms.calc = ShellffCalculator(**options)
+    atoms.calc = ShellffCalculator(device="cpu", **options)
     energy, forces, stress = atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress()
     atoms.calc = ShellffCalculator(pbc_backend="cuda-mixed", **options)
     assert abs(atoms.get_potential_energy() - energy) / len(atoms) < 1e-8
@@ -115,7 +115,7 @@ def test_cuda_verlet_reuse_boundary_crossing_and_rebuild() -> None:
     gpu = box.copy()
     gpu.calc = ShellffCalculator(pbc_backend="cuda", **options)
     cpu = box.copy()
-    cpu.calc = ShellffCalculator(**options)
+    cpu.calc = ShellffCalculator(device="cpu", **options)
 
     # Reuse, then exceed the half-skin threshold and change the cell at fixed atom count.
     for step, delta in enumerate([0.0, -0.12, -0.04, 0.12, 0.57, -0.02]):

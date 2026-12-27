@@ -846,8 +846,8 @@ struct Release {
     void operator()(Engine* e) const {
         if (!e) return;
         int dev = e->device;
-        cudaGetDevice(&dev);
-        if (dev != e->device) cudaSetDevice(e->device);
+        const bool have_prev = (cudaGetDevice(&dev) == cudaSuccess);
+        if (have_prev && dev != e->device) cudaSetDevice(e->device);
         const auto stream = e->stream;
         const auto mstream = e->mesh_stream;
         const auto ev1 = e->ev_ready;
@@ -855,20 +855,23 @@ struct Release {
         if (stream) cudaStreamSynchronize(stream);
         if (mstream) cudaStreamSynchronize(mstream);
         if (e->graph) cudaGraphExecDestroy(e->graph);
+        const int engine_dev = e->device;
         delete e;
         if (ev1) cudaEventDestroy(ev1);
         if (ev2) cudaEventDestroy(ev2);
         if (mstream) cudaStreamDestroy(mstream);
         if (stream) cudaStreamDestroy(stream);
-        cudaSetDevice(dev);
+        if (have_prev && dev != engine_dev) cudaSetDevice(dev);
     }
 };
 
 extern "C" int shellff_water_create(const Config* config, const Site* sites, const Water* water,
                                     const MeshInput* input, const double* moduli, const Particle* initial,
-                                    const Extension* ext, const MolExtension* mol_ext, void** handle) {
-    int dev;
-    CUDA_OK(cudaGetDevice(&dev));
+                                    const Extension* ext, const MolExtension* mol_ext, int device, void** handle) {
+    shellff_cuda::DeviceGuard guard(device);
+    if (guard.err) return guard.err;
+    int dev = device;
+    if (dev < 0) CUDA_OK(cudaGetDevice(&dev));
     std::unique_ptr<Engine, Release> e(new (std::nothrow) Engine);
     if (!e) return int(cudaErrorMemoryAllocation);
     e->device = dev;
@@ -884,10 +887,14 @@ extern "C" void shellff_water_destroy(Engine* e) {
 }
 
 extern "C" int shellff_water_advance(Engine* e, int count, Status* out) {
+    shellff_cuda::DeviceGuard guard(e->device);
+    if (guard.err) return guard.err;
     return e->run(count, out);
 }
 
 extern "C" int shellff_water_read(Engine* e, int half_step, Particle* out) {
+    shellff_cuda::DeviceGuard guard(e->device);
+    if (guard.err) return guard.err;
     if (int rc = e->check_device()) return rc;
     const auto stream = e->stream;
     if (half_step) e->launch_drift();
@@ -899,6 +906,8 @@ extern "C" int shellff_water_read(Engine* e, int half_step, Particle* out) {
 
 extern "C" int shellff_water_seed(Engine* e, const Particle* state, const Aux* aux, const Aux* recent,
                                   const Status* s) {
+    shellff_cuda::DeviceGuard dev_guard(e->device);
+    if (dev_guard.err) return dev_guard.err;
     if (int rc = e->check_device()) return rc;
     const auto stream = e->stream;
     StreamGuard guard{stream};

@@ -9,11 +9,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::microsolv::{self, MicrosolvOptions, Progress};
-use crate::model::{
-    build_model_with_overlay, energy_forces, isolated_charges, total_dipole,
-};
+use crate::model::{build_model_with_overlay, isolated_charges, total_dipole};
 use crate::optimize::{Eval, Lbfgs, LbfgsOptions};
-use crate::shellff::pbc::{eval_model_pbc_with_dynamics, ChargeDynamics, PbcBackend};
+use crate::shellff::pbc::{
+    cuda_device_count, cuda_is_available, eval_model_pbc_with_dynamics, ChargeDynamics, PbcBackend,
+};
 use crate::shellff::units::ANGSTROM_TO_BOHR;
 use crate::shellff::{
     detect_fragments_pbc, unwrap_positions_pbc, FarFieldMode, GraphReference, PbcOptions,
@@ -232,6 +232,44 @@ fn parse_slab_axis(slab_axis: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usiz
             Err(verr("slab_axis must be None, 0/1/2, or 'x'/'y'/'z'"))
         }
     }
+}
+
+fn parse_pbc_backend(spec: &str) -> PyResult<PbcBackend> {
+    let s = spec.trim().to_ascii_lowercase();
+    if s == "cpu" {
+        return Ok(PbcBackend::Cpu);
+    }
+    if s == "cuda" {
+        return Ok(PbcBackend::cuda(0));
+    }
+    if s == "cuda-mixed" {
+        return Ok(PbcBackend::cuda_mixed(0));
+    }
+    if let Some(rest) = s.strip_prefix("cuda:") {
+        let dev: i32 = rest.parse().map_err(|_| {
+            verr(format!(
+                "invalid CUDA device in pbc_backend {spec:?}; expected 'cuda:N' with non-negative integer N"
+            ))
+        })?;
+        if dev < 0 {
+            return Err(verr("CUDA device index must be >= 0"));
+        }
+        return Ok(PbcBackend::cuda(dev));
+    }
+    if let Some(rest) = s.strip_prefix("cuda-mixed:") {
+        let dev: i32 = rest.parse().map_err(|_| {
+            verr(format!(
+                "invalid CUDA device in pbc_backend {spec:?}; expected 'cuda-mixed:N' with non-negative integer N"
+            ))
+        })?;
+        if dev < 0 {
+            return Err(verr("CUDA device index must be >= 0"));
+        }
+        return Ok(PbcBackend::cuda_mixed(dev));
+    }
+    Err(verr(format!(
+        "pbc_backend must be 'cpu', 'cuda', 'cuda:N', 'cuda-mixed', or 'cuda-mixed:N' (got {spec:?})"
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,7 +591,7 @@ impl PyShellffModel {
         pos, velocities, masses, cell, dt, field, mixed, spacing, pcg_tol, tolerance, xl,
         decay, noise, seed, inner_steps, water_predictor,
         *, fixed=None, slab_axis=None, r_cut_ewald=None, r_cut_disp=None, spme_order=6, fast_reciprocal=false,
-        constrain_xh=false, hmr_mass=None, corrector_steps=0
+        constrain_xh=false, hmr_mass=None, corrector_steps=0, device=0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn _water_md(
@@ -564,7 +602,7 @@ impl PyShellffModel {
         decay: f64, noise: f64, seed: u64, inner_steps: i32, water_predictor: bool,
         fixed: Option<Vec<u8>>, slab_axis: Option<&Bound<'_, PyAny>>,
         r_cut_ewald: Option<f64>, r_cut_disp: Option<f64>, spme_order: usize, fast_reciprocal: bool,
-        constrain_xh: bool, hmr_mass: Option<f64>, corrector_steps: i32,
+        constrain_xh: bool, hmr_mass: Option<f64>, corrector_steps: i32, device: i32,
     ) -> PyResult<PyWaterMd> {
         use crate::shellff::water_md::{Runner, Settings};
         let pos = points(&pos, Some(self.z.len()), "positions")?;
@@ -575,7 +613,7 @@ impl PyShellffModel {
             r_cut_ewald, r_cut_disp, None, Some("spme"), Some(spacing), Some(spme_order), slab_ax,
         )?;
         let fixed_mask = fixed.unwrap_or_else(|| vec![0u8; self.z.len()]);
-        let backend = if mixed { PbcBackend::CudaMixed } else { PbcBackend::Cuda };
+        let backend = if mixed { PbcBackend::cuda_mixed(device) } else { PbcBackend::cuda(device) };
         let settings = Settings {
             cell, pbc, backend, field, dt, tolerance, xl, decay, noise, seed,
             inner_steps, water_predictor, fast_reciprocal, constrain_xh, hmr_mass, corrector_steps,
@@ -676,12 +714,7 @@ impl PyShellffModel {
         xl_charge_tol: Option<f64>,
         xl_kappa: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let backend = match pbc_backend {
-            "cpu" => PbcBackend::Cpu,
-            "cuda" => PbcBackend::Cuda,
-            "cuda-mixed" => PbcBackend::CudaMixed,
-            _ => return Err(verr("pbc_backend must be 'cpu', 'cuda', or 'cuda-mixed'")),
-        };
+        let backend = parse_pbc_backend(pbc_backend)?;
         let pos = points(&pos, Some(self.z.len()), "pos")?;
         let dynamics = match (charge_predict_tol, xl_charge_tol) {
             (Some(_), Some(_)) => {
@@ -772,7 +805,33 @@ fn wants_stop(ret: &Bound<'_, PyAny>) -> bool {
 /// rows = a, b, c). The GIL is released between callback calls; `callback(step, energy, fmax, pos)`
 /// runs at step 0, every `report_every` steps and at the end, and stops the run by returning False.
 #[pyfunction]
-#[pyo3(signature = (model, pos, fmax=0.05, max_steps=500, report_every=1, callback=None, cell=None, *, r_cut_ewald=None, r_cut_disp=None, ewald_tol=None))]
+#[pyo3(signature = (
+    model,
+    pos,
+    fmax=0.05,
+    max_steps=500,
+    report_every=1,
+    callback=None,
+    cell=None,
+    *,
+    r_cut_ewald=None,
+    r_cut_disp=None,
+    ewald_tol=None,
+    pbc_method=None,
+    spme_grid_spacing=None,
+    spme_order=None,
+    far_field=None,
+    fmm_theta=None,
+    fmm_leaf_size=None,
+    cutoff_rcut=None,
+    cutoff_alpha=None,
+    warm_start_order=None,
+    pcg_tol=None,
+    tcg_steps=None,
+    pbc_backend="cpu",
+    electric_field=None,
+    slab_axis=None,
+))]
 #[allow(clippy::too_many_arguments)]
 fn optimize<'py>(
     py: Python<'py>,
@@ -786,40 +845,84 @@ fn optimize<'py>(
     r_cut_ewald: Option<f64>,
     r_cut_disp: Option<f64>,
     ewald_tol: Option<f64>,
+    pbc_method: Option<&str>,
+    spme_grid_spacing: Option<f64>,
+    spme_order: Option<usize>,
+    far_field: Option<&str>,
+    fmm_theta: Option<f64>,
+    fmm_leaf_size: Option<usize>,
+    cutoff_rcut: Option<f64>,
+    cutoff_alpha: Option<f64>,
+    warm_start_order: Option<usize>,
+    pcg_tol: Option<f64>,
+    tcg_steps: Option<usize>,
+    pbc_backend: &str,
+    electric_field: Option<[f64; 3]>,
+    slab_axis: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let pos0 = points(&pos, Some(model.z.len()), "pos")?;
     if !(fmax > 0.0 && fmax.is_finite()) {
         return Err(verr("fmax must be > 0"));
     }
+    let backend = parse_pbc_backend(pbc_backend)?;
+    let shell_opts = parse_shell_options_override(
+        model.inner.options,
+        far_field,
+        fmm_theta,
+        fmm_leaf_size,
+        cutoff_rcut,
+        cutoff_alpha,
+        warm_start_order,
+        pcg_tol,
+        tcg_steps,
+    )?;
+    let slab_ax = parse_slab_axis(slab_axis)?;
     let cell_mat = parse_cell(cell)?;
-    let mut pbc_opts = PbcOptions::default();
-    if let Some(v) = r_cut_ewald {
-        pbc_opts.r_cut_ewald = v * ANGSTROM_TO_BOHR;
-    }
-    if let Some(v) = r_cut_disp {
-        pbc_opts.r_cut_disp = v * ANGSTROM_TO_BOHR;
-    }
-    if let Some(v) = ewald_tol {
-        pbc_opts.ewald_tol = v;
-    }
-    if cell_mat.is_some() {
-        pbc_opts.validate().map_err(verr)?;
-    }
+    let pbc_opts = if cell_mat.is_some() {
+        parse_pbc_options(
+            r_cut_ewald,
+            r_cut_disp,
+            ewald_tol,
+            pbc_method,
+            spme_grid_spacing,
+            spme_order,
+            slab_ax,
+        )?
+    } else {
+        if slab_ax.is_some() {
+            return Err(verr("slab_axis requires a periodic cell"));
+        }
+        if electric_field.is_some() {
+            return Err(verr("electric_field requires a periodic cell"));
+        }
+        if backend != PbcBackend::Cpu {
+            return Err(verr("a CUDA pbc_backend requires a periodic cell"));
+        }
+        PbcOptions::default()
+    };
+    let field = electric_field.unwrap_or([0.0; 3]);
     let inner: &ShellffModel = &model.inner;
     let mut opt = py
         .allow_threads(|| {
             Lbfgs::new(
                 move |p: &[[f64; 3]]| -> Result<Eval, String> {
                     if let Some(c) = cell_mat {
-                        let r = inner
-                            .eval_pbc_with_options(p, &c, pbc_opts)
-                            .map_err(|e| e.to_string())?;
+                        let r = eval_model_pbc_with_dynamics(
+                            inner, p, &c, pbc_opts, shell_opts, backend, field, None,
+                        )
+                        .map_err(|e| e.to_string())?;
                         Ok(Eval {
                             energy: r.energy_ev,
                             forces: r.forces,
                         })
                     } else {
-                        energy_forces(inner, p)
+                        let r = inner
+                            .eval_with_options(p, shell_opts)
+                            .map_err(|e| e.to_string())?;
+                        Ok(Eval {
+                            energy: r.energy_ev,
+                            forces: r.forces,
+                        })
                     }
                 },
                 pos0,
@@ -881,9 +984,9 @@ fn optimize<'py>(
     }
     let fm = opt.fmax();
     let d = if let Some(c) = cell_mat {
-        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts, model.inner.options, PbcBackend::Cpu, [0.0; 3], None)?
+        model.eval_pbc_dict(py, &opt.pos, &c, pbc_opts, shell_opts, backend, field, None)?
     } else {
-        model.eval_dict(py, &opt.pos, model.inner.options)?
+        model.eval_dict(py, &opt.pos, shell_opts)?
     };
     d.set_item("pos", rows(py, &opt.pos)?)?;
     d.set_item("steps", opt.steps)?;
@@ -1079,6 +1182,18 @@ fn py_unwrap_fragments<'py>(
     rows(py, &unw)
 }
 
+/// Whether at least one CUDA device is available in this build and runtime.
+#[pyfunction(name = "cuda_is_available")]
+fn py_cuda_is_available() -> bool {
+    cuda_is_available()
+}
+
+/// Number of CUDA devices visible to this build and runtime (0 on CPU-only builds).
+#[pyfunction(name = "cuda_device_count")]
+fn py_cuda_device_count() -> i32 {
+    cuda_device_count()
+}
+
 #[pymodule]
 fn msp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyShellffTable>()?;
@@ -1089,6 +1204,8 @@ fn msp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_unwrap_fragments, m)?)?;
     m.add_function(wrap_pyfunction!(py_formal_charges, m)?)?;
     m.add_function(wrap_pyfunction!(py_atom_types, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cuda_is_available, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cuda_device_count, m)?)?;
     m.add("DEFAULT_TABLE_JSON", DEFAULT_TABLE_JSON)?;
     m.add("TYPING_VERSION", crate::shellff::typing::TYPING_VERSION)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

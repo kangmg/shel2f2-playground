@@ -411,6 +411,7 @@ unsafe extern "C" {
         state: *const Particle,
         ext: *const Extension,
         mol_ext: *const MolExtension,
+        device: i32,
         handle: *mut *mut c_void,
     ) -> i32;
     fn shellff_water_destroy(handle: *mut c_void);
@@ -1512,6 +1513,11 @@ impl Runner {
         let table_size = (s.pbc.r_cut_disp.max(s.pbc.r_cut_ewald).ceil() as usize) * SAMPLES_PER_BOHR + 4;
         let slab_axis = s.pbc.slab_axis.map_or(-1, |a| a as i32);
         let slab_alpha = if slab_axis >= 0 { 4.0 * PI / cell.volume } else { 0.0 };
+        let cuda_dev = pbc::validate_cuda_device(
+            s.backend.cuda_device().ok_or_else(|| {
+                ShellffError::InvalidInput("CUDA MD requires a CUDA backend".into())
+            })?,
+        )?;
         let initial = s.evaluate(&model, &pos)?;
         let c = Config {
             lengths: cell.perp_widths,
@@ -1542,7 +1548,7 @@ impl Runner {
             seed: s.seed,
             n: n as i32,
             waters: waters.len() as i32,
-            mixed: (s.backend == PbcBackend::CudaMixed).into(),
+            mixed: i32::from(s.backend.is_mixed()),
             capacity: n.min(2048) as i32,
             inner_steps: s.inner_steps,
             water_predictor: if mol_active { 0 } else { s.water_predictor.into() },
@@ -1575,6 +1581,7 @@ impl Runner {
                 frame.as_ptr(),
                 ext_ffi.as_ref().map_or(null(), |e| e as *const Extension),
                 mol_ffi.as_ref().map_or(null(), |m| m as *const MolExtension),
+                cuda_dev,
                 &mut handle,
             )
         })?;

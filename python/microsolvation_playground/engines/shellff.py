@@ -1,6 +1,7 @@
 """shellff force field through the Rust extension ``msp_core`` (released table 2026.12.10)."""
 from __future__ import annotations
 
+import warnings
 from functools import lru_cache
 from pathlib import Path
 
@@ -8,6 +9,12 @@ import numpy as np
 
 from .. import chem
 from .base import Engine
+from .shellff_config import (
+    CalculatorConfigSpec,
+    ShellffConfig,
+    cuda_device_count,
+    cuda_is_available,
+)
 
 TABLE_VERSION = "2026.12.10"
 TABLE_PATH = Path(__file__).resolve().parents[1] / "data" / f"shellff_table_{TABLE_VERSION}.json"
@@ -223,10 +230,75 @@ def _prepare_mixed_solid_topology(z, pos, charge, fragment_ids, formal_charges, 
 class ShellffEngine(Engine):
     name = "shellff"
 
-    def __init__(self, device: str = "cpu", overlay=None):
+    def __init__(
+        self,
+        device: str | None = None,
+        overlay=None,
+        *,
+        mode: str | None = None,
+        config: ShellffConfig | None = None,
+        precision: str | None = None,
+        pbc_method: str | None = None,
+        spme_order: int | None = None,
+        spme_grid_spacing: float | None = None,
+        ewald_tol: float | None = None,
+        r_cut_ewald: float | None = None,
+        r_cut_disp: float | None = None,
+        slab_axis: int | str | None = None,
+        electric_field=None,
+        pcg_tol: float | None = None,
+        warm_start_order: int | None = None,
+        tcg_steps: int | None = None,
+        far_field: str | None = None,
+        fmm_theta: float | None = None,
+        fmm_leaf_size: int | None = None,
+        cutoff_rcut: float | None = None,
+        cutoff_alpha: float | None = None,
+        charge_predict_tol: float | None = None,
+        xl_charge_tol: float | None = None,
+        xl_kappa: float | None = None,
+        pbc_backend: str | None = None,
+        **extra_kwargs,
+    ):
         import msp_core  # noqa: F401  (fail early when the extension is missing)
 
-        self.device = "cpu"
+        overrides = {
+            "precision": precision,
+            "pbc_method": pbc_method,
+            "spme_order": spme_order,
+            "spme_grid_spacing": spme_grid_spacing,
+            "ewald_tol": ewald_tol,
+            "r_cut_ewald": r_cut_ewald,
+            "r_cut_disp": r_cut_disp,
+            "slab_axis": slab_axis,
+            "electric_field": electric_field,
+            "pcg_tol": pcg_tol,
+            "warm_start_order": warm_start_order,
+            "tcg_steps": tcg_steps,
+            "far_field": far_field,
+            "fmm_theta": fmm_theta,
+            "fmm_leaf_size": fmm_leaf_size,
+            "cutoff_rcut": cutoff_rcut,
+            "cutoff_alpha": cutoff_alpha,
+            "charge_predict_tol": charge_predict_tol,
+            "xl_charge_tol": xl_charge_tol,
+            "xl_kappa": xl_kappa,
+            **extra_kwargs,
+        }
+        self._config_spec = CalculatorConfigSpec(
+            device=device,
+            mode=mode,
+            config=config,
+            pbc_backend=pbc_backend,
+            overrides=overrides,
+            owner="ShellffEngine()",
+        )
+        cfg, resolved_dev, backend, _ = self._config_spec.resolve(is_pbc=None)
+        self._config: ShellffConfig = cfg
+        self._resolved_device: str = resolved_dev
+        self._backend: str = backend
+        self.device: str = resolved_dev
+
         self.table = load_table()
         self._overlay_dict = None
         if overlay is not None:
@@ -234,8 +306,34 @@ class ShellffEngine(Engine):
             self.table = self.table.with_solid_overlay(ov_text)
             self._overlay_dict = ov_dict
 
+    @property
+    def config(self) -> ShellffConfig:
+        """Resolved immutable :class:`ShellffConfig` for this engine."""
+        return self._config
+
+    @property
+    def resolved_device(self) -> str:
+        """Resolved execution device (``'cpu'`` or ``'cuda:N'``)."""
+        return self._resolved_device
+
+    @property
+    def backend(self) -> str:
+        """Resolved evaluation backend label (``'cpu'``, ``'cuda'``, or ``'cuda-mixed'``)."""
+        return self._backend
+
     @classmethod
-    def from_xyz(cls, xyz_text_or_path: str | Path, charge: int | None = None, spin: int | None = None) -> "ShellffEngine":
+    def from_xyz(
+        cls,
+        xyz_text_or_path: str | Path,
+        charge: int | None = None,
+        spin: int | None = None,
+        *,
+        device: str | None = None,
+        mode: str | None = None,
+        config: ShellffConfig | None = None,
+        overlay=None,
+        **kwargs,
+    ) -> "ShellffEngine":
         """Zero-topology constructor: give only raw ``.xyz`` text or file path (+ optional total
         charge) and automatically perceive covalent fragments, valence-safe bonds, per-atom formal
         charges, isolated equilibrium ``ref_pos``, and universal ``shellff`` parameters."""
@@ -248,7 +346,9 @@ class ShellffEngine(Engine):
         parsed = chem.parse_xyz(text)
         q = int(parsed.get("charge", 0)) if charge is None else int(charge)
         spn = int(parsed.get("spin", 1)) if spin is None else int(spin)
-        return cls().setup(parsed["z"], parsed["pos"], charge=q, spin=spn)
+        return cls(device=device, mode=mode, config=config, overlay=overlay, **kwargs).setup(
+            parsed["z"], parsed["pos"], charge=q, spin=spn
+        )
 
     def setup(
         self,
@@ -279,6 +379,14 @@ class ShellffEngine(Engine):
         if len(pos_a) != len(z):
             raise ValueError("pos must have one row per atom")
         cell_a = None if cell is None else np.asarray(cell, dtype=np.float64).reshape(3, 3)
+
+        # Resolve device/config for this geometry (raises cleanly on explicit CUDA + 0D)
+        cfg, resolved_dev, backend, _ = self._config_spec.resolve(is_pbc=(cell_a is not None))
+        self._config = cfg
+        self._resolved_device = resolved_dev
+        self._backend = backend
+        self.device = resolved_dev
+
         resolved_solid = None
         if self._overlay_dict is not None or atom_solid_types is not None:
             frag, fc, resolved_solid, bf_mask = _prepare_mixed_solid_topology(
@@ -334,11 +442,10 @@ class ShellffEngine(Engine):
         )
         return self
 
-    def compute(self, pos, cell=None, **eval_kwargs) -> dict:
-        eff_cell = self.cell if cell is None else np.asarray(cell, dtype=np.float64).reshape(3, 3)
+    def _compute_resolved(self, pos, cell, msp_kwargs: dict) -> dict:
         pos_a = np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3)
-        if eff_cell is not None:
-            r = self.model.eval(pos_a, cell=np.ascontiguousarray(eff_cell, dtype=np.float64), **eval_kwargs)
+        if cell is not None:
+            r = self.model.eval(pos_a, cell=np.ascontiguousarray(cell, dtype=np.float64), **msp_kwargs)
             return {
                 "energy": float(r["energy"]),
                 "forces": np.asarray(r["forces"], dtype=np.float64),
@@ -349,7 +456,7 @@ class ShellffEngine(Engine):
                 "pcg_iters": int(r.get("pcg_iters", 0)),
                 **{k: r[k] for k in ("charge_prediction", "charge_residual") if k in r},
             }
-        r = self.model.eval(pos_a, **eval_kwargs)
+        r = self.model.eval(pos_a, **msp_kwargs)
         return {
             "energy": float(r["energy"]),
             "forces": np.asarray(r["forces"], dtype=np.float64),
@@ -358,6 +465,19 @@ class ShellffEngine(Engine):
             "induced_dipoles": np.asarray(r["dipoles"], dtype=np.float64) if r.get("dipoles") is not None else None,
             "pcg_iters": int(r.get("pcg_iters", 0)),
         }
+
+    def compute(self, pos, cell=None, **eval_kwargs) -> dict:
+        eff_cell = self.cell if cell is None else np.asarray(cell, dtype=np.float64).reshape(3, 3)
+        cfg, resolved_dev, backend, msp_kwargs = self._config_spec.resolve(
+            is_pbc=(eff_cell is not None),
+            call_overrides=eval_kwargs,
+        )
+        if not eval_kwargs:
+            self._config = cfg
+            self._resolved_device = resolved_dev
+            self._backend = backend
+            self.device = resolved_dev
+        return self._compute_resolved(pos, eff_cell, msp_kwargs)
 
     @classmethod
     def from_atoms(
@@ -371,9 +491,15 @@ class ShellffEngine(Engine):
         fragment_ids=None,
         formal_charges=None,
         ref_pos=None,
+        atom_solid_types=None,
+        device: str | None = None,
+        mode: str | None = None,
+        config: ShellffConfig | None = None,
+        overlay=None,
+        **kwargs,
     ) -> "ShellffEngine":
         """Zero-topology constructor from atomic numbers and coordinates (Angstrom)."""
-        return cls().setup(
+        return cls(device=device, mode=mode, config=config, overlay=overlay, **kwargs).setup(
             z,
             pos,
             charge=charge,
@@ -382,6 +508,7 @@ class ShellffEngine(Engine):
             fragment_ids=fragment_ids,
             formal_charges=formal_charges,
             ref_pos=ref_pos,
+            atom_solid_types=atom_solid_types,
         )
 
     def reset_warm_start(self) -> None:
@@ -389,11 +516,25 @@ class ShellffEngine(Engine):
         if getattr(self, "model", None) is not None and hasattr(self.model, "reset_warm_start"):
             self.model.reset_warm_start()
 
-    def optimize(self, pos, fmax=0.05, max_steps=500, callback=None, cell=None):
+    def optimize(self, pos, fmax=0.05, max_steps=500, callback=None, cell=None, **eval_kwargs):
         import msp_core
 
         eff_cell = self.cell if cell is None else np.asarray(cell, dtype=np.float64).reshape(3, 3)
         pos_a = np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3)
+        cfg, resolved_dev, backend, msp_kwargs = self._config_spec.resolve(
+            is_pbc=(eff_cell is not None),
+            call_overrides=eval_kwargs,
+        )
+        if not eval_kwargs:
+            self._config = cfg
+            self._resolved_device = resolved_dev
+            self._backend = backend
+            self.device = resolved_dev
+        # optimize does not accept MD charge-dynamics keywords
+        for dyn_key in ("charge_predict_tol", "xl_charge_tol", "xl_kappa"):
+            if dyn_key in eval_kwargs and eval_kwargs[dyn_key] is not None:
+                raise ValueError(f"{dyn_key!r} is not supported in optimize()")
+            msp_kwargs.pop(dyn_key, None)
         if eff_cell is not None:
             return msp_core.optimize(
                 self.model,
@@ -403,6 +544,7 @@ class ShellffEngine(Engine):
                 report_every=1,
                 callback=callback,
                 cell=np.ascontiguousarray(eff_cell, dtype=np.float64),
+                **msp_kwargs,
             )
         return msp_core.optimize(
             self.model,
@@ -411,6 +553,7 @@ class ShellffEngine(Engine):
             max_steps=max_steps,
             report_every=1,
             callback=callback,
+            **msp_kwargs,
         )
 
 
@@ -429,41 +572,127 @@ class ShellffCalculator(_ASECalculator):
     and 3D periodic cells (``energy``, ``forces``, exact analytical Voigt-6 ``stress`` in
     ``eV/A^3``, ``charges``).
 
-    Any extra keyword arguments (e.g. ``pbc_method="spme"``, ``far_field="fmm"``,
-    ``far_field="cutoff"``, ``warm_start_order=4``, ``pcg_tol=1e-9``, ``tcg_steps=3``) are
-    forwarded directly to ``ShellffEngine.compute()``.
+    Parameters
+    ----------
+    charge:
+        Optional total integer charge. Falls back to ``atoms.info["charge"]``, then
+        the sum of ``formal_charges`` / ``atoms.arrays["formal_q"]``, then ``0``.
+    device:
+        ``'auto'`` (default), ``'cpu'``, ``'cuda'``, or ``'cuda:N'``.
+    mode:
+        Accuracy/speed preset: ``'accurate'``, ``'default'`` (alias ``'standard'``),
+        ``'fast'``, or ``'turbo'``. Mutually exclusive with ``config``.
+    config:
+        Optional :class:`ShellffConfig`. Precedence: explicit kwarg > ``config`` > ``mode`` preset.
     """
 
     implemented_properties = ["energy", "free_energy", "forces", "stress", "charges", "dipole"]
 
     def __init__(
         self,
-        charge: int = 0,
+        charge: int | None = None,
         fragment_ids=None,
         formal_charges=None,
         overlay=None,
         atom_solid_types=None,
-        **eval_kwargs,
+        *,
+        device: str | None = None,
+        mode: str | None = None,
+        config: ShellffConfig | None = None,
+        precision: str | None = None,
+        pbc_method: str | None = None,
+        spme_order: int | None = None,
+        spme_grid_spacing: float | None = None,
+        ewald_tol: float | None = None,
+        r_cut_ewald: float | None = None,
+        r_cut_disp: float | None = None,
+        slab_axis: int | str | None = None,
+        electric_field=None,
+        pcg_tol: float | None = None,
+        warm_start_order: int | None = None,
+        tcg_steps: int | None = None,
+        far_field: str | None = None,
+        fmm_theta: float | None = None,
+        fmm_leaf_size: int | None = None,
+        cutoff_rcut: float | None = None,
+        cutoff_alpha: float | None = None,
+        charge_predict_tol: float | None = None,
+        xl_charge_tol: float | None = None,
+        xl_kappa: float | None = None,
+        pbc_backend: str | None = None,
+        **extra_kwargs,
     ):
         if _ASECalculator is object:
             raise ImportError("ShellffCalculator requires ASE (`pip install ase`)")
-        ase_keys = {k: eval_kwargs.pop(k) for k in ("restart", "label", "atoms", "directory") if k in eval_kwargs}
+        ase_keys = {k: extra_kwargs.pop(k) for k in ("restart", "label", "atoms", "directory") if k in extra_kwargs}
+        overrides = {
+            "precision": precision,
+            "pbc_method": pbc_method,
+            "spme_order": spme_order,
+            "spme_grid_spacing": spme_grid_spacing,
+            "ewald_tol": ewald_tol,
+            "r_cut_ewald": r_cut_ewald,
+            "r_cut_disp": r_cut_disp,
+            "slab_axis": slab_axis,
+            "electric_field": electric_field,
+            "pcg_tol": pcg_tol,
+            "warm_start_order": warm_start_order,
+            "tcg_steps": tcg_steps,
+            "far_field": far_field,
+            "fmm_theta": fmm_theta,
+            "fmm_leaf_size": fmm_leaf_size,
+            "cutoff_rcut": cutoff_rcut,
+            "cutoff_alpha": cutoff_alpha,
+            "charge_predict_tol": charge_predict_tol,
+            "xl_charge_tol": xl_charge_tol,
+            "xl_kappa": xl_kappa,
+            **extra_kwargs,
+        }
+        self._config_spec = CalculatorConfigSpec(
+            device=device,
+            mode=mode,
+            config=config,
+            pbc_backend=pbc_backend,
+            overrides=overrides,
+            owner="ShellffCalculator()",
+        )
+        cfg, resolved_dev, backend, eval_kwargs = self._config_spec.resolve(is_pbc=None)
+        self._config: ShellffConfig = cfg
+        self._resolved_device: str = resolved_dev
+        self._backend: str = backend
+        self._eval_kwargs: dict = eval_kwargs
+
         super().__init__(**ase_keys)
-        self._charge = int(charge)
+        self._charge_explicit = charge is not None
+        self._charge = 0 if charge is None else int(charge)
         self._fragment_ids = fragment_ids
         self._formal_charges = formal_charges
         self._overlay = overlay
         self._atom_solid_types = atom_solid_types
-        self._eval_kwargs = dict(eval_kwargs)
         self._engine: ShellffEngine | None = None
         self._sig: tuple | None = None
         self._atoms_ref = None
+
+    @property
+    def config(self) -> ShellffConfig:
+        """Resolved immutable :class:`ShellffConfig` for this calculator."""
+        return self._config
+
+    @property
+    def resolved_device(self) -> str:
+        """Resolved execution device (``'cpu'`` or ``'cuda:N'``)."""
+        return self._resolved_device
+
+    @property
+    def backend(self) -> str:
+        """Resolved evaluation backend label (``'cpu'``, ``'cuda'``, or ``'cuda-mixed'``)."""
+        return self._backend
 
     def reset_warm_start(self) -> None:
         """Clear solver history and invalidate any cached extended-dynamics frame."""
         if self._engine is not None:
             self._engine.reset_warm_start()
-        if self._eval_kwargs.get("xl_charge_tol") is not None:
+        if self._config.xl_charge_tol is not None or self._eval_kwargs.get("xl_charge_tol") is not None:
             self.results.clear()
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=_ase_all_changes):
@@ -482,32 +711,56 @@ class ShellffCalculator(_ASECalculator):
             raise ValueError("ShellFF PBC requires either all-True (3D) or all-False (0D) pbc")
         is_pbc = bool(pbc.all())
         cell = np.asarray(self.atoms.get_cell().array, dtype=np.float64) if is_pbc else None
-        q = int(self.atoms.info.get("charge", self._charge))
+
+        cfg, resolved_dev, backend, msp_kwargs = self._config_spec.resolve(is_pbc=is_pbc)
+        self._config = cfg
+        self._resolved_device = resolved_dev
+        self._backend = backend
+        self._eval_kwargs = msp_kwargs
+
+        frag = self._fragment_ids
+        if frag is None and "fragment_id" in self.atoms.arrays:
+            frag = self.atoms.arrays["fragment_id"]
+        fc = self._formal_charges
+        if fc is None and "formal_q" in self.atoms.arrays:
+            fc = self.atoms.arrays["formal_q"]
+        if "charge" in self.atoms.info:
+            q = int(self.atoms.info["charge"])
+        elif self._charge_explicit:
+            q = self._charge
+        elif fc is not None:
+            q = int(round(float(np.asarray(fc, dtype=np.float64).sum())))
+        else:
+            q = 0
+
         ast = self._atom_solid_types
         if ast is None and "shellff_type" in self.atoms.arrays:
             ast = [
                 None if (x is None or str(x).strip() in ("", "_", "None")) else str(x)
                 for x in self.atoms.arrays["shellff_type"]
             ]
-        sig = (z.tobytes(), q, is_pbc, tuple(ast) if ast is not None else None)
+
+        frag_sig = None if frag is None else np.asarray(frag, dtype=np.int64).tobytes()
+        fc_sig = None if fc is None else np.asarray(fc, dtype=np.float64).tobytes()
+        sig = (z.tobytes(), q, is_pbc, tuple(ast) if ast is not None else None, frag_sig, fc_sig)
         if (
             self._engine is None
             or self._sig != sig
             or "numbers" in system_changes
             or not same_atoms
         ):
-            self._engine = ShellffEngine(overlay=self._overlay).setup(
+            self._engine = ShellffEngine(device="cpu", mode="accurate", overlay=self._overlay).setup(
                 z,
                 pos,
                 charge=q,
-                fragment_ids=self._fragment_ids,
-                formal_charges=self._formal_charges,
+                fragment_ids=frag,
+                formal_charges=fc,
                 cell=cell,
                 atom_solid_types=ast,
             )
             self._sig = sig
             self._atoms_ref = weakref.ref(atoms) if atoms is not None else None
-        res = self._engine.compute(pos, cell=cell, **self._eval_kwargs)
+        res = self._engine._compute_resolved(pos, cell, msp_kwargs)
         self.results = {
             "energy": float(res["energy"]),
             "free_energy": float(res["energy"]),
@@ -529,14 +782,20 @@ class ShellffCalculator(_ASECalculator):
 
 
 def make_ase_calculator(
-    charge: int = 0,
+    charge: int | None = None,
     fragment_ids=None,
     formal_charges=None,
     overlay=None,
     atom_solid_types=None,
     **eval_kwargs,
 ) -> ShellffCalculator:
-    """Backward-compatible alias returning :class:`ShellffCalculator`."""
+    """Deprecated backward-compatible alias returning :class:`ShellffCalculator`."""
+    warnings.warn(
+        "make_ase_calculator() is deprecated and will be removed in a future release; "
+        "use ShellffCalculator() directly.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     return ShellffCalculator(
         charge=charge,
         fragment_ids=fragment_ids,
@@ -545,4 +804,5 @@ def make_ase_calculator(
         atom_solid_types=atom_solid_types,
         **eval_kwargs,
     )
+
 

@@ -1,7 +1,11 @@
 #include <cub/cub.cuh>
 #include <cmath>
 #include <cstddef>
+#include <memory>
+#include <new>
+#include <unordered_map>
 
+#include "cuda_device.cuh"
 #include "pbc_pcg_kernels.cuh"
 
 struct SolveInput {
@@ -26,6 +30,7 @@ static_assert(sizeof(SplitEdge) == 16);
 static_assert(sizeof(SolveInput) == 88 && sizeof(SolveOutput) == 8);
 
 extern "C" const RealPair* shellff_cuda_ewald_pairs(const void* handle);
+extern "C" int shellff_cuda_ewald_device(const void* handle);
 
 namespace {
 
@@ -88,12 +93,15 @@ struct Work {
     }
 };
 
-int select_work(Work& fallback, Work*& active) {
-    int device;
-    CUDA_OK(cudaGetDevice(&device));
-    thread_local Work cached;
-    active = cached.device < 0 || cached.device == device ? &cached : &fallback;
-    (*active).device = device;
+int select_work(int device, Work*& active) {
+    thread_local std::unordered_map<int, std::unique_ptr<Work>> cached_by_device;
+    auto& slot = cached_by_device[device];
+    if (!slot) {
+        slot.reset(new (std::nothrow) Work);
+        if (!slot) return int(cudaErrorMemoryAllocation);
+        slot->device = device;
+    }
+    active = slot.get();
     return 0;
 }
 
@@ -263,11 +271,13 @@ int solve(const SolveInput& v, double* x, SolveOutput& out, double* potential, d
         }
     }
     const double target = v.tolerance * std::sqrt(b2);
+    const int device = shellff_cuda_ewald_device(v.ewald);
+    shellff_cuda::DeviceGuard dev_guard(device);
+    if (dev_guard.err) return dev_guard.err;
     auto& mesh = shellff_cuda_ewald_mesh(v.ewald);
     const int nr = mesh.nr, nf = mesh.nf;
-    Work local;
-    Work* active;
-    if (int rc = select_work(local, active)) return rc;
+    Work* active = nullptr;
+    if (int rc = select_work(device, active)) return rc;
     Work& w = *active;
     w.stream = mesh.stream;
     w.forward = mesh.forward;

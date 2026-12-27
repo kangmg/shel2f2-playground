@@ -12,6 +12,7 @@ pub(super) struct ShortRange<'a> {
     pub shifts: &'a [[i32; 3]],
     pub cutoff: f64,
     pub mixed: bool,
+    pub device: i32,
 }
 
 #[repr(C)]
@@ -54,15 +55,23 @@ const _: () = {
 
 // SAFETY: these repr(C) layouts match the CUDA translation unit's types.
 unsafe extern "C" {
+    fn shellff_cuda_device_count() -> c_int;
     fn shellff_cuda_short_range_submit(
         atoms: *const Atom,
         size: c_int,
         geo: *const Geometry,
         mixed: c_int,
+        device: c_int,
         handle: *mut *mut c_void,
     ) -> c_int;
     fn shellff_cuda_short_range_wait(handle: *mut c_void, output: *mut PairSum) -> c_int;
     fn shellff_cuda_short_range_destroy(handle: *mut c_void);
+}
+
+pub(super) fn device_count() -> i32 {
+    // SAFETY: shellff_cuda_device_count calls cudaGetDeviceCount and returns 0 on error.
+    let count = unsafe { shellff_cuda_device_count() };
+    count.max(0)
 }
 
 pub(super) struct Job {
@@ -97,6 +106,7 @@ pub(super) fn submit(input: ShortRange<'_>) -> Result<Option<Job>, ShellffError>
         shifts,
         cutoff,
         mixed,
+        device,
     } = input;
     let size = i32::try_from(positions.len())
         .ok()
@@ -152,7 +162,14 @@ pub(super) fn submit(input: ShortRange<'_>) -> Result<Option<Job>, ShellffError>
     // the handle output live for the call. On success Job keeps atoms alive
     // until destroy synchronizes. The native error path synchronizes itself.
     let status = unsafe {
-        shellff_cuda_short_range_submit(atoms.as_ptr(), size, &geo, i32::from(mixed), &mut handle)
+        shellff_cuda_short_range_submit(
+            atoms.as_ptr(),
+            size,
+            &geo,
+            i32::from(mixed),
+            device,
+            &mut handle,
+        )
     };
     cuda_status(status)?;
     let handle = NonNull::new(handle)

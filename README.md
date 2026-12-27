@@ -1,6 +1,6 @@
 # ShellFF (`microsolvation-playground`)
 
-**ShellFF `2026.12.10`** is a zero-topology, polarizable, charge-transfer force field with a Rust core (`msp_core`), an ASE calculator, a native Python API and a local web playground. The general calculator supports H through Rn. The optional GPU-resident MD engine specializes in water and aqueous NaCl.
+**ShellFF `2026.12.10`** is a zero-topology, polarizable, charge-transfer force field with a Rust/CUDA core (`msp_core`), an ASE calculator, a unified MD engine (`ShellffMD`), a native Python API, and a local web playground. The general force field supports H through Rn (`Z = 1..86`), and the GPU-resident CUDA MD engine supports water, aqueous ions, solid/liquid interfaces, and general organic molecules.
 
 - **All 86 elements (`H..Rn`)**: `Z = 1..86` (133 universal atom types: 68 organic/electrolyte types + all transition metals, main-group metals, lanthanides, and noble gases including `Pd, Al, Cu, Sn, Cr, Os, Fe, Pt, Au, He..Rn`)
 - **Zero-topology**: runs directly from raw `.xyz` coordinates (+ optional total charge and 3×3 triclinic `cell`)
@@ -34,7 +34,7 @@ from ase.optimize import LBFGSLineSearch
 from shellff import ShellffCalculator  # or: from microsolvation_playground import ShellffCalculator
 
 atoms = read("cluster.xyz")
-atoms.calc = ShellffCalculator(charge=0)
+atoms.calc = ShellffCalculator(device="auto", mode="default")  # mode: accurate | default | fast | turbo
 
 energy = atoms.get_potential_energy()   # eV
 forces = atoms.get_forces()             # eV/A
@@ -44,39 +44,49 @@ dipole = atoms.get_dipole_moment()      # e*A (0D)
 LBFGSLineSearch(atoms, logfile=None).run(fmax=0.01)
 ```
 
-For **3D periodic cells** (`atoms.pbc = True`), `ShellffCalculator` automatically computes exact analytical Voigt-6 stress (`atoms.get_stress()` in `eV/Å³`). Opt-in scaling and MD options pass straight through:
+For **3D periodic cells** (`atoms.pbc = True`), `ShellffCalculator` automatically uses CUDA (`cuda:0`) when available (`device="auto"`), computes exact analytical Voigt-6 stress (`atoms.get_stress()` in `eV/Å³`), and lets any `None`-default parameter override the chosen `mode` preset:
 
 ```python
-# O(N log N) 3D PBC SPME + ASPC-4 MD warm-start
+# Override individual knobs on top of a preset (explicit kwarg > ShellffConfig > mode preset)
 atoms.calc = ShellffCalculator(
-    charge=0,
-    pbc_method="spme",
-    spme_grid_spacing=0.65,
-    warm_start_order=4,
-    pcg_tol=1e-9,
+    device="auto",          # "auto" | "cpu" | "cuda" | "cuda:N"
+    mode="fast",            # "accurate" | "default" | "fast" | "turbo"
+    spme_order=6,           # override only SPME spline order
+    pcg_tol=1e-10,          # override only PCG tolerance
 )
-
-# Large non-periodic systems: far_field="fmm" or far_field="cutoff"
-atoms.calc = ShellffCalculator(charge=0, far_field="fmm", fmm_theta=0.45)
 ```
 
-### 2. Native Python (No ASE Required)
+### 2. Unified Molecular Dynamics (`ShellffMD`)
+
+`ShellffMD` shares the same `device` and `mode` presets, automatically detects water/ions/solid+water vs general organic systems, and dispatches to the GPU-resident CUDA MD engine (with r-RESPA, SHAKE/RATTLE X–H constraints, HMR, and SC-XL-BOMD) or cleanly falls back to CPU/ASE dynamics:
+
+```python
+from ase.build import molecule
+from shellff import ShellffMD
+
+box = molecule("H2O", cell=[3.1, 3.1, 3.1], pbc=True).repeat((4, 4, 4))
+md = ShellffMD(box, device="auto", mode="fast", temperature_K=300.0)  # friction defaults to 0.01/fs
+snap = md.run(200)
+atoms_final = md.get_atoms()
+```
+
+### 3. Native Python (No ASE Required)
 
 ```python
 import numpy as np
 from shellff import ShellffEngine  # or: from microsolvation_playground import ShellffEngine
 
 # From .xyz file/string or raw (z, pos) arrays
-eng = ShellffEngine.from_xyz("water.xyz", charge=0)
-# eng = ShellffEngine.from_atoms(z, pos, charge=0, cell=cell)
+eng = ShellffEngine.from_xyz("water.xyz", charge=0, mode="accurate")
+# eng = ShellffEngine.from_atoms(z, pos, charge=0, cell=cell, device="auto", mode="default")
 
 res = eng.compute(eng.pos)              # energy, forces, charges, dipole, pcg_iters
-opt = eng.optimize(eng.pos, fmax=0.01)  # native Rust LBFGSLineSearch
+opt = eng.optimize(eng.pos, fmax=0.01)  # native Rust LBFGSLineSearch (CPU or CUDA)
 ```
 
-See [docs/shellff_guide.md](docs/shellff_guide.md) for the complete option table, NVE/Langevin MD, DACF IR spectra, and scope/limitations.
+See the **[Unified API & Parameter Reference](docs/api_reference.md)** for complete `device`, `mode` preset tables, `ShellffConfig`, every `None`-default overridable parameter, and migration notes, and [docs/shellff_guide.md](docs/shellff_guide.md) for physics, NVE/Langevin MD, DACF IR spectra, and scope/limitations.
 
-### 3. CUDA MD for water and NaCl
+### 4. CUDA MD CLI Example (Water & NaCl)
 
 [Build the CUDA backend](docs/shellff_guide.md#cuda-backend-for-3d-periodic-md) on Linux, then run this example from the repository root. It writes atomic partial charges to `trajectory.extxyz` and fragment charges to `charges.csv` for zero and ±0.01 V/Å fields. Use a new output directory for each run.
 

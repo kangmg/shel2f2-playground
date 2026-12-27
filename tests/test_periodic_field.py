@@ -18,7 +18,7 @@ FIELD = np.array([0.03, -0.02, 0.01])
 
 @pytest.fixture
 def engine():
-    return ShellffEngine().setup(
+    return ShellffEngine(device="cpu", mode="accurate").setup(
         [8, 1, 1, 11, 17], POS, cell=CELL, fragment_ids=[0, 0, 0, 1, 2],
         formal_charges=[0, 0, 0, 1, -1],
     )

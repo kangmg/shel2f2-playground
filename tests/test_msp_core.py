@@ -193,7 +193,7 @@ def test_pbc_triclinic_forces_stress_wrapping_and_engine(table):
     frag = msp_core.detect_fragments(z, pos_split, cell=cell)
     assert frag == [0, 0, 0, 1, 1, 1, 2, 2, 2]
 
-    eng = ShellffEngine().setup(z, pos_split, charge=0, cell=cell)
+    eng = ShellffEngine(device="cpu", mode="accurate").setup(z, pos_split, charge=0, cell=cell)
     r0 = eng.compute(pos)
     rs = eng.compute(pos_split)
     assert abs(r0["energy"] - rs["energy"]) < 1e-10
@@ -334,8 +334,8 @@ def test_linear_scaling_spme_fmm_cutoff_and_aspc_md():
     assert abs(r_ex["energy"] - r_cut["energy"]) < 0.5
 
     # 2. PBC SPME vs Direct Ewald on triclinic 81-atom water box (energy, forces, virial)
-    eng_pbc = ShellffEngine().setup(z, pos, charge=0, cell=cell)
-    r_dir = eng_pbc.compute(pos, r_cut_ewald=6.5, r_cut_disp=8.0, ewald_tol=1e-8)
+    eng_pbc = ShellffEngine(device="cpu", mode="accurate").setup(z, pos, charge=0, cell=cell)
+    r_dir = eng_pbc.compute(pos, pbc_method="direct", r_cut_ewald=6.5, r_cut_disp=8.0, ewald_tol=1e-8)
     r_spme = eng_pbc.compute(
         pos,
         pbc_method="spme",

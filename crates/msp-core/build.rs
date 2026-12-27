@@ -5,6 +5,7 @@ use std::process::Command;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     for source in [
+        "cuda_device.cuh",
         "pbc_short_range.cu",
         "pbc_short_pair.cuh",
         "water_md.cuh",

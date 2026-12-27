@@ -5,6 +5,8 @@
 #include <type_traits>
 #include <memory>
 #include <new>
+#include <unordered_map>
+#include "cuda_device.cuh"
 #include "pbc_verlet.cuh"
 
 #include "pbc_short_pair.cuh"
@@ -74,30 +76,48 @@ struct DeleteJob {
     void operator()(ShortRangeJob* job) const {
         if (!job) return;
         int previous = job->device;
-        cudaGetDevice(&previous);
-        if (previous != job->device) cudaSetDevice(job->device);
+        const bool have_prev = (cudaGetDevice(&previous) == cudaSuccess);
+        if (have_prev && previous != job->device) cudaSetDevice(job->device);
         if (job->stream) {
             cudaStreamSynchronize(job->stream);
             cudaStreamDestroy(job->stream);
         }
         const int device = job->device;
         delete job;
-        if (previous != device) cudaSetDevice(previous);
+        if (have_prev && previous != device) cudaSetDevice(previous);
     }
 };
 
 using JobPtr = std::unique_ptr<ShortRangeJob, DeleteJob>;
-thread_local JobPtr cached;
+thread_local std::unordered_map<int, JobPtr> cached_by_device;
 }  // namespace
 
+extern "C" int shellff_cuda_device_count() {
+    int count = 0;
+    const cudaError_t rc = cudaGetDeviceCount(&count);
+    if (rc != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return count;
+}
+
 extern "C" int shellff_cuda_short_range_submit(
-    const Atom* atoms, int size, const Geometry* geo, int mixed, void** handle
+    const Atom* atoms, int size, const Geometry* geo, int mixed, int device, void** handle
 ) {
-    int device;
-    CUDA_OK(cudaGetDevice(&device));
-    JobPtr job = cached && cached->device == device ? std::move(cached) : JobPtr(new (std::nothrow) ShortRangeJob);
+    shellff_cuda::DeviceGuard guard(device);
+    if (guard.err) return guard.err;
+    int dev = device;
+    if (dev < 0) CUDA_OK(cudaGetDevice(&dev));
+    JobPtr job;
+    auto it = cached_by_device.find(dev);
+    if (it != cached_by_device.end() && it->second) {
+        job = std::move(it->second);
+    } else {
+        job.reset(new (std::nothrow) ShortRangeJob);
+    }
     if (!job) return cudaErrorMemoryAllocation;
-    job->device = device;
+    job->device = dev;
     job->count = size;
     if (!job->stream) CUDA_OK(cudaStreamCreateWithFlags(&job->stream, cudaStreamNonBlocking));
     if (int rc = job->atoms.reserve(size)) return rc;
@@ -116,11 +136,18 @@ extern "C" int shellff_cuda_short_range_submit(
 
 extern "C" int shellff_cuda_short_range_wait(void* handle, PairSum* output) {
     auto& job = *static_cast<ShortRangeJob*>(handle);
+    shellff_cuda::DeviceGuard guard(job.device);
+    if (guard.err) return guard.err;
     CUDA_OK(job.output.download(output, job.count, job.stream));
     return cudaStreamSynchronize(job.stream);
 }
 
 extern "C" void shellff_cuda_short_range_destroy(void* handle) {
+    if (!handle) return;
     JobPtr job(static_cast<ShortRangeJob*>(handle));
-    if (cudaStreamSynchronize(job->stream) == cudaSuccess) cached = std::move(job);
+    const int dev = job->device;
+    shellff_cuda::DeviceGuard guard(dev);
+    if (!guard.err && cudaStreamSynchronize(job->stream) == cudaSuccess) {
+        cached_by_device[dev] = std::move(job);
+    }
 }

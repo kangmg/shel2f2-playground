@@ -2,6 +2,8 @@
 #include <climits>
 #include <memory>
 #include <new>
+#include <unordered_map>
+#include "cuda_device.cuh"
 #include "pbc_ewald_setup.cuh"
 #include "pbc_ewald_gradient.cuh"
 
@@ -36,18 +38,19 @@ struct DeleteWork {
     void operator()(Work* w) const {
         if (!w) return;
         int previous = w->device;
-        cudaGetDevice(&previous);
-        if (previous != w->device) cudaSetDevice(w->device);
+        const bool have_prev = (cudaGetDevice(&previous) == cudaSuccess);
+        if (have_prev && previous != w->device) cudaSetDevice(w->device);
         if (w->stream) cudaStreamSynchronize(w->stream);
         const auto stream = w->stream;
+        const int dev = w->device;
         delete w;
         if (stream) cudaStreamDestroy(stream);
-        cudaSetDevice(previous);
+        if (have_prev && previous != dev) cudaSetDevice(previous);
     }
 };
 
 using WorkPtr = std::unique_ptr<Work, DeleteWork>;
-thread_local WorkPtr cached;
+thread_local std::unordered_map<int, WorkPtr> cached_by_device;
 
 int build(
     Work& w, const EwaldGeometry& geo, const MeshInput& mesh, const double* moduli,
@@ -184,11 +187,19 @@ int differentiate(
 extern "C" int shellff_cuda_ewald_build(
     const EwaldGeometry* geo, const MeshInput* mesh, const double* moduli,
     const EwaldAtom* atoms, int n, const int* near_offsets,
-    const NearPair* near, int near_count, const double* trial, void** handle, int* count
+    const NearPair* near, int near_count, const double* trial, int device, void** handle, int* count
 ) {
-    int device;
-    CUDA_OK(cudaGetDevice(&device));
-    WorkPtr work = cached && cached->device == device ? std::move(cached) : WorkPtr(new (std::nothrow) Work(device));
+    shellff_cuda::DeviceGuard guard(device);
+    if (guard.err) return guard.err;
+    int dev = device;
+    if (dev < 0) CUDA_OK(cudaGetDevice(&dev));
+    WorkPtr work;
+    auto it = cached_by_device.find(dev);
+    if (it != cached_by_device.end() && it->second) {
+        work = std::move(it->second);
+    } else {
+        work.reset(new (std::nothrow) Work(dev));
+    }
     if (!work) return int(cudaErrorMemoryAllocation);
     if (int rc = build(*work, *geo, *mesh, moduli, atoms, n, near_offsets, near, near_count, trial)) return rc;
     *count = work->pair_count;
@@ -198,6 +209,8 @@ extern "C" int shellff_cuda_ewald_build(
 
 extern "C" int shellff_cuda_ewald_finish(void* handle, EwaldSummary* summary, double* fields) {
     auto& w = *static_cast<Work*>(handle);
+    shellff_cuda::DeviceGuard guard(w.device);
+    if (guard.err) return guard.err;
     if (!w.n) return 0;
     int invalid = 0;
     StreamGuard sync{w.stream};
@@ -216,6 +229,10 @@ const DeviceMesh& shellff_cuda_ewald_mesh(const void* handle) {
     return static_cast<const Work*>(handle)->mesh;
 }
 
+extern "C" int shellff_cuda_ewald_device(const void* handle) {
+    return static_cast<const Work*>(handle)->device;
+}
+
 extern "C" const RealPair* shellff_cuda_ewald_pairs(const void* handle) {
     return static_cast<const Work*>(handle)->buffers.pairs.data;
 }
@@ -224,12 +241,20 @@ extern "C" int shellff_cuda_ewald_gradient(
     void* handle, const double* q, const Vector* induced, const Vector* total,
     EwaldDerivatives* derivatives, EwaldVirial* virial
 ) {
-    return differentiate(*static_cast<Work*>(handle), q, induced, total, derivatives, virial);
+    auto& w = *static_cast<Work*>(handle);
+    shellff_cuda::DeviceGuard guard(w.device);
+    if (guard.err) return guard.err;
+    return differentiate(w, q, induced, total, derivatives, virial);
 }
 
 extern "C" void shellff_cuda_ewald_release(void* handle) {
+    if (!handle) return;
     WorkPtr job(static_cast<Work*>(handle));
-    if (!job->stream || cudaStreamSynchronize(job->stream) == cudaSuccess) cached = std::move(job);
+    const int dev = job->device;
+    shellff_cuda::DeviceGuard guard(dev);
+    if (!guard.err && (!job->stream || cudaStreamSynchronize(job->stream) == cudaSuccess)) {
+        cached_by_device[dev] = std::move(job);
+    }
 }
 
 #include "water_md.cuh"

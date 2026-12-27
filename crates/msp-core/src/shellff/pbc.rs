@@ -204,8 +204,73 @@ impl Cell {
 pub enum PbcBackend {
     #[default]
     Cpu,
-    Cuda,
-    CudaMixed,
+    Cuda { device: i32 },
+    CudaMixed { device: i32 },
+}
+
+impl PbcBackend {
+    pub const fn cuda(device: i32) -> Self {
+        Self::Cuda { device }
+    }
+
+    pub const fn cuda_mixed(device: i32) -> Self {
+        Self::CudaMixed { device }
+    }
+
+    pub const fn is_cuda(self) -> bool {
+        matches!(self, Self::Cuda { .. } | Self::CudaMixed { .. })
+    }
+
+    pub const fn is_mixed(self) -> bool {
+        matches!(self, Self::CudaMixed { .. })
+    }
+
+    pub const fn cuda_device(self) -> Option<i32> {
+        match self {
+            Self::Cpu => None,
+            Self::Cuda { device } | Self::CudaMixed { device } => Some(device),
+        }
+    }
+}
+
+/// Number of CUDA devices visible to the runtime (0 on CPU-only builds or when no GPU is present).
+pub fn cuda_device_count() -> i32 {
+    #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+    {
+        super::pbc_cuda::device_count()
+    }
+    #[cfg(not(all(feature = "cuda-skip-miri", not(miri))))]
+    {
+        0
+    }
+}
+
+/// Whether at least one CUDA device is available in this build and runtime environment.
+pub fn cuda_is_available() -> bool {
+    cuda_device_count() > 0
+}
+
+pub(super) fn validate_cuda_device(device: i32) -> Result<i32, ShellffError> {
+    #[cfg(not(all(feature = "cuda-skip-miri", not(miri))))]
+    {
+        let _ = device;
+        return Err(cuda_unavailable());
+    }
+    #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
+    {
+        let count = cuda_device_count();
+        if count <= 0 {
+            return Err(ShellffError::Backend(
+                "CUDA requested, but no CUDA devices are available".into(),
+            ));
+        }
+        if device < 0 || device >= count {
+            return Err(ShellffError::InvalidInput(format!(
+                "CUDA device cuda:{device} is out of range (available devices: 0..{count})"
+            )));
+        }
+        Ok(device)
+    }
 }
 
 #[cfg(not(all(feature = "cuda-skip-miri", not(miri))))]
@@ -2754,9 +2819,8 @@ pub(crate) fn eval_model_pbc_full(
     }
     let field = field_v_per_ang.map(|e| e * BOHR_TO_ANGSTROM / HARTREE_TO_EV);
     let field_on = field != [0.0; 3];
-    #[cfg(not(all(feature = "cuda-skip-miri", not(miri))))]
-    if matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed) {
-        return Err(cuda_unavailable());
+    if let Some(dev) = backend.cuda_device() {
+        validate_cuda_device(dev)?;
     }
     let sys = &model.system;
     let opts = &shell_opts;
@@ -2774,7 +2838,7 @@ pub(crate) fn eval_model_pbc_full(
         ));
     }
     pbc_opts.validate()?;
-    if pbc_opts.slab_axis.is_some() && matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed) {
+    if pbc_opts.slab_axis.is_some() && backend.is_cuda() {
         return Err(ShellffError::InvalidInput(
             "slab_axis 2D dipole correction currently requires pbc_backend='cpu' (supports both 'direct' and 'spme')".into(),
         ));
@@ -2789,7 +2853,7 @@ pub(crate) fn eval_model_pbc_full(
     #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
     let short_range = match backend {
         PbcBackend::Cpu => ShortRangeJob::Cpu,
-        PbcBackend::Cuda | PbcBackend::CudaMixed => {
+        PbcBackend::Cuda { device } | PbcBackend::CudaMixed { device } => {
             super::pbc_cuda::submit(super::pbc_cuda::ShortRange {
                 sys,
                 options: opts,
@@ -2797,7 +2861,8 @@ pub(crate) fn eval_model_pbc_full(
                 positions: &p_box,
                 shifts: &shifts,
                 cutoff: pbc_opts.r_cut_disp,
-                mixed: backend == PbcBackend::CudaMixed,
+                mixed: backend.is_mixed(),
+                device,
             })?
             .map_or(ShortRangeJob::Cpu, ShortRangeJob::Cuda)
         }
@@ -2825,7 +2890,7 @@ pub(crate) fn eval_model_pbc_full(
     let candidate = xl.and_then(|context| xl_slot.as_ref()?.xl.as_ref()?.candidate(context));
     // An XL candidate needs only one application of the electrostatic
     // operator. Reconstruct q first so CUDA can consume each pair immediately.
-    let cuda_spme = matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed)
+    let cuda_spme = backend.is_cuda()
         && matches!(pbc_opts.recip_method, PbcRecipMethod::Spme { .. });
     let fused = cuda_spme && candidate.is_some() && opts.dipoles && n != 0;
     let build_recip = |_trial: Option<Vec<f64>>| -> Result<Electrostatics, ShellffError> {
@@ -2835,7 +2900,7 @@ pub(crate) fn eval_model_pbc_full(
             )),
             #[cfg(all(feature = "cuda-skip-miri", not(miri)))]
             PbcRecipMethod::Spme { grid_spacing, spline_order }
-                if matches!(backend, PbcBackend::Cuda | PbcBackend::CudaMixed) =>
+                if backend.is_cuda() =>
             {
                 use super::pbc_cuda_ewald::{Frame, Prepared};
                 Electrostatics::Cuda(Prepared::build(Frame {
@@ -2851,6 +2916,7 @@ pub(crate) fn eval_model_pbc_full(
                     grid_spacing,
                     spline_order,
                     recip_quadrupoles,
+                    device: backend.cuda_device().unwrap_or(0),
                 }, _trial)?)
             }
             PbcRecipMethod::Spme { grid_spacing, spline_order } => {
@@ -4344,7 +4410,7 @@ mod tests {
             let cell = [[width, 0.0, 0.0], [0.0, width, 0.0], [0.0, 0.0, width]];
             let cpu = eval_model_pbc_with_backend(&model, &pos, &cell, pbc, options, PbcBackend::Cpu)
                 .unwrap();
-            let gpu = eval_model_pbc_with_backend(&model, &pos, &cell, pbc, options, PbcBackend::Cuda)
+            let gpu = eval_model_pbc_with_backend(&model, &pos, &cell, pbc, options, PbcBackend::cuda(0))
                 .unwrap();
 
             assert_eq!(gpu.stats.pcg_iterations, 0);

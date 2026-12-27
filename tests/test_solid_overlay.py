@@ -520,8 +520,8 @@ def test_slab_axis_xl_propagation_bool_rejection_and_fitter_edge_cases():
     pm1 = pos[:4].copy()
     perm = np.array([2, 3, 0, 1])
     zm2, pm2 = zm1[perm], pm1[perm]
-    rm1 = ShellffEngine(overlay=ov).setup(zm1, pm1, cell=cell).compute(pm1, cell=cell, pcg_tol=1e-11)
-    rm2 = ShellffEngine(overlay=ov).setup(zm2, pm2, cell=cell).compute(pm2, cell=cell, pcg_tol=1e-11)
+    rm1 = ShellffEngine(device="cpu", mode="accurate", overlay=ov).setup(zm1, pm1, cell=cell).compute(pm1, cell=cell, pcg_tol=1e-11)
+    rm2 = ShellffEngine(device="cpu", mode="accurate", overlay=ov).setup(zm2, pm2, cell=cell).compute(pm2, cell=cell, pcg_tol=1e-11)
     rs_re, _, _ = _eval_rust_frames([
         SolidFrame(z=zm1, pos=pm1, energy=rm1["energy"], forces=rm1["forces"], cell=cell),
         SolidFrame(z=zm2, pos=pm2, energy=rm2["energy"], forces=rm2["forces"], cell=cell),

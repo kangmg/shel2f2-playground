@@ -752,7 +752,7 @@ def _eval_rust_frames(
         key = (tuple(fr.z.tolist()), int(fr.charge), st_key, fr.cell is not None)
         eng = eng_cache.get(key)
         if eng is None:
-            eng = ShellffEngine(overlay=overlay).setup(
+            eng = ShellffEngine(device="cpu", mode="accurate", overlay=overlay).setup(
                 fr.z,
                 fr.pos,
                 charge=fr.charge,

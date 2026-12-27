@@ -97,6 +97,7 @@ unsafe extern "C" {
         near: *const NearPair,
         near_count: c_int,
         trial: *const f64,
+        device: c_int,
         handle: *mut *mut c_void,
         count: *mut c_int,
     ) -> c_int;
@@ -132,6 +133,7 @@ pub(super) struct Frame<'a> {
     pub grid_spacing: f64,
     pub spline_order: usize,
     pub recip_quadrupoles: bool,
+    pub device: i32,
 }
 
 // A fused submission has no host fence until finish or Drop. Keep all source
@@ -212,6 +214,7 @@ impl Prepared {
             grid_spacing,
             spline_order,
             recip_quadrupoles,
+            device,
         } = frame;
         let n = c_int::try_from(positions.len()).map_err(|_| size_error())?;
         // The device indexes one lane count per atom and thread in a 64-thread block.
@@ -331,6 +334,7 @@ impl Prepared {
                 near.as_ptr(),
                 near_count,
                 trial.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                device,
                 &mut handle,
                 &mut count,
             )
